@@ -244,6 +244,7 @@ public final class EmulatorActivity extends Activity {
         hudStats.setTextColor(Ui.TEXT_SECONDARY);
         hudStats.setTextSize(11f);
         hudStats.setTypeface(Typeface.MONOSPACE);
+        hudStats.setVisibility(SettingsScreen.showHud(this) ? View.VISIBLE : View.GONE);
         hud.addView(hudStats);
 
         pauseBtn = hudButton("Pause", new View.OnClickListener() {

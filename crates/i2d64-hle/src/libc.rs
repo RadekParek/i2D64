@@ -26,6 +26,9 @@ use i2d64_core::memory::{
 use i2d64_log::{log_error, log_once, log_warn};
 use std::collections::HashMap;
 use std::ffi::CString;
+
+#[path = "network.rs"]
+mod network;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
@@ -9646,34 +9649,13 @@ fn s_gethostname(_env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_i64(0);
 }
 
-fn s_socket(env: &mut Environment, regs: &mut Regs) {
-    // Return a non-blocking dummy socket fd or EAFNOSUPPORT/ENETUNREACH on connect
-    let domain = regs.arg_i32(0);
-    let ty = regs.arg_i32(1);
-    let proto = regs.arg_i32(2);
-    let linux_domain = match domain {
-        2 => libc::AF_INET,
-        30 => libc::AF_INET6,
-        1 => libc::AF_UNIX,
-        _ => libc::AF_INET,
-    };
-    let host_fd = unsafe { libc::socket(linux_domain, ty & 0xff, proto) };
-    if host_fd >= 0 {
-        let gfd = state(env).libc.alloc_guest_fd(host_fd);
-        regs.set_ret_i64(gfd as i64);
-    } else {
-        fail(env, regs, host_errno_darwin());
-    }
+fn s_unavailable_socket(env: &mut Environment, regs: &mut Regs) {
+    // Darwin ENOTSUP, or ENETUNREACH for an offline guest.
+    fail(env, regs, if env.settings.network_enabled { 45 } else { 51 });
 }
 
-fn s_socket_Offline(env: &mut Environment, regs: &mut Regs) {
-    // Offline sandbox: report ENETUNREACH (51 on Darwin)
-    fail(env, regs, 51);
-}
-
-fn s_getaddrinfo(_env: &mut Environment, regs: &mut Regs) {
-    // Return EAI_NONAME (8 on Darwin) so offline HTTP/analytics SDKs fail cleanly without hanging
-    regs.set_ret_i32(8);
+fn s_getnameinfo(_env: &mut Environment, regs: &mut Regs) {
+    regs.set_ret_i32(8); // EAI_NONAME
 }
 
 fn s_gai_strerror(_env: &mut Environment, regs: &mut Regs) {
@@ -10763,29 +10745,14 @@ pub fn register(table: &mut Vec<(&'static str, HostFn)>) {
     table.push(("getifaddrs", s_getifaddrs));
     table.push(("freeifaddrs", s_free));
     table.push(("gethostname", s_gethostname));
-    table.push(("socket", s_socket));
-    table.push(("socketpair", s_socket_Offline));
-    table.push(("bind", s_asl_noop));
-    table.push(("listen", s_asl_noop));
-    table.push(("accept", s_socket_Offline));
-    table.push(("connect", s_socket_Offline));
-    table.push(("setsockopt", s_asl_noop));
-    table.push(("getsockopt", s_asl_noop));
-    table.push(("getsockname", s_asl_noop));
-    table.push(("getpeername", s_socket_Offline));
-    table.push(("send", s_socket_Offline));
-    table.push(("sendto", s_socket_Offline));
-    table.push(("sendmsg", s_socket_Offline));
-    table.push(("recv", s_socket_Offline));
-    table.push(("recvfrom", s_socket_Offline));
-    table.push(("recvmsg", s_socket_Offline));
-    table.push(("shutdown", s_asl_noop));
-    table.push(("getaddrinfo", s_getaddrinfo));
-    table.push(("freeaddrinfo", s_asl_noop));
+    network::register(table);
+    table.push(("socketpair", s_unavailable_socket));
+    table.push(("sendmsg", s_unavailable_socket));
+    table.push(("recvmsg", s_unavailable_socket));
     table.push(("gai_strerror", s_gai_strerror));
     table.push(("gethostbyname", s_asl_noop));
     table.push(("gethostbyaddr", s_asl_noop));
-    table.push(("getnameinfo", s_getaddrinfo));
+    table.push(("getnameinfo", s_getnameinfo));
     table.push(("inet_addr", s_inet_addr));
     table.push(("inet_aton", s_inet_aton));
     table.push(("inet_ntoa", s_inet_ntoa));

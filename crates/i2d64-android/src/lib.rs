@@ -1617,6 +1617,7 @@ pub extern "system" fn Java_org_i2d64_NativeBridge_nativeCurrentSettings(
     out.push_str(&format!("refresh_rate={}\n", s.target_refresh_rate));
     out.push_str(&format!("log_level={}\n", sanitize(&s.log_level)));
     out.push_str(&format!("render_scale={}\n", s.render_scale));
+    out.push_str(&format!("network_enabled={}\n", s.network_enabled as u8));
     to_jstring(&mut env, &out)
 }
 
@@ -1643,6 +1644,7 @@ pub extern "system" fn Java_org_i2d64_NativeBridge_nativeApplySettings(
     trace_hle: jboolean,
     log_level: JString,
     render_scale: jni::sys::jdouble,
+    network_access: jboolean,
 ) -> jstring {
     let device_id = from_jstring(&mut env, &device_id);
     let log_level = from_jstring(&mut env, &log_level);
@@ -1653,6 +1655,7 @@ pub extern "system" fn Java_org_i2d64_NativeBridge_nativeApplySettings(
         }
         guard.auto_stub = auto_stub != 0;
         guard.trace_hle_calls = trace_hle != 0;
+        guard.network_enabled = network_access != 0;
         guard.render_scale = match render_scale {
             0.5 | 2.0 | 3.0 => render_scale,
             _ => 1.0,
@@ -1671,11 +1674,12 @@ pub extern "system" fn Java_org_i2d64_NativeBridge_nativeApplySettings(
     apply_logger(&effective);
     let model = effective.device_model();
     i2d64_log::log_info!(
-        "settings applied: device={} auto_stub={} trace_hle={} log_level={}",
+        "settings applied: device={} auto_stub={} trace_hle={} log_level={} network_enabled={}",
         model.marketing_name,
         effective.auto_stub,
         effective.trace_hle_calls,
-        effective.log_level
+        effective.log_level,
+        effective.network_enabled
     );
     to_jstring(
         &mut env,

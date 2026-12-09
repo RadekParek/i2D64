@@ -54,8 +54,13 @@ public final class SettingsScreen {
         boolean vsync = prefs.getBoolean("vsync", true);
         int refreshHz = prefs.getInt("refresh_rate_hz", 120);
         String logLevel = verboseLog ? "debug" : prefs.getString("log_level", "info");
-        NativeBridge.applySettings(deviceId, autoStub, traceHle, logLevel, SCALES[scaleChoice(prefs)]);
+        NativeBridge.applySettings(deviceId, autoStub, traceHle, logLevel, SCALES[scaleChoice(prefs)],
+                prefs.getBoolean("network_access", false));
         NativeBridge.setDisplayRefreshRate(vsync, refreshHz);
+    }
+
+    public static boolean showHud(Context context) {
+        return context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean("show_hud", true);
     }
 
     public static boolean isVsyncEnabled(Context c) {
@@ -176,6 +181,9 @@ public final class SettingsScreen {
                 "VSync & ProMotion (120Hz+)",
                 "Synchronize CADisplayLink & swap interval to the host display's native refresh rate (up to 120Hz/144Hz). Disable for uncapped FPS.",
                 vsyncSwitch));
+        final Switch showHudSwitch = new Switch(a);
+        showHudSwitch.setChecked(prefs.getBoolean("show_hud", true));
+        dispCard.addView(switchRow(a, "Show HUD", "Show FPS and draw calls in games.", showHudSwitch));
         dispCard.addView(Ui.subtitle(a, "Scalehack"));
         dispCard.addView(Ui.subtitle(a, "OpenGL ES render resolution. Applies when you relaunch a game."));
         final RadioGroup scaleOptions = new RadioGroup(a);
@@ -203,6 +211,10 @@ public final class SettingsScreen {
                 "Auto-Stub Unimplemented Symbols",
                 "When off (default), calling an unimplemented iOS symbol halts immediately and displays the exact missing symbol. Enable to return 0 and continue.",
                 autoStubSwitch));
+        final Switch networkSwitch = new Switch(a);
+        networkSwitch.setChecked(prefs.getBoolean("network_access", false));
+        execCard.addView(switchRow(a, "Network access",
+                "Allow games to connect to the network. Applies when you relaunch a game.", networkSwitch));
         root.addView(execCard);
 
         final Runnable persistAndApply = new Runnable() {
@@ -226,11 +238,14 @@ public final class SettingsScreen {
                         .putBoolean("trace_hle", traceHle)
                         .putBoolean("verbose_log", verbose)
                         .putBoolean("vsync", vsync)
+                        .putBoolean("network_access", networkSwitch.isChecked())
+                        .putBoolean("show_hud", showHudSwitch.isChecked())
                         .putString("log_level", level)
                         .putInt("scalehack", selected)
                         .apply();
 
-                NativeBridge.applySettings(devId, autoStub, traceHle, level, SCALES[selected]);
+                NativeBridge.applySettings(devId, autoStub, traceHle, level, SCALES[selected],
+                        networkSwitch.isChecked());
                 NativeBridge.setDisplayRefreshRate(vsync, prefs.getInt("refresh_rate_hz", 120));
             }
         };
@@ -260,6 +275,8 @@ public final class SettingsScreen {
         traceHleSwitch.setOnCheckedChangeListener(toggleListener);
         verboseSwitch.setOnCheckedChangeListener(toggleListener);
         vsyncSwitch.setOnCheckedChangeListener(toggleListener);
+        showHudSwitch.setOnCheckedChangeListener(toggleListener);
+        networkSwitch.setOnCheckedChangeListener(toggleListener);
         autoStubSwitch.setOnCheckedChangeListener(toggleListener);
         scaleOptions.setOnCheckedChangeListener((group, id) -> persistAndApply.run());
 
