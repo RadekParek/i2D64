@@ -1352,6 +1352,152 @@ fn hm_nsfilemanager_create_dir(
     regs.set_ret_int(1);
 }
 
+fn hm_nsfilemanager_copy(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
+    // copyItemAtPath:toPath:error:
+    let src = crate::state(env).objc.read_nsstring(regs.x[2]).unwrap_or_default();
+    let dst = crate::state(env).objc.read_nsstring(regs.x[3]).unwrap_or_default();
+    let err_out = regs.x[4];
+    if err_out >= 0x1000 {
+        unsafe { guest_write_u64(err_out, 0) };
+    }
+    let src = crate::libc::translate_guest_path(env, &src);
+    let dst = crate::libc::translate_guest_path(env, &dst);
+    if src.as_os_str().is_empty() || dst.as_os_str().is_empty() {
+        regs.set_ret_int(0);
+        return;
+    }
+    let ok = if src.is_dir() {
+        fn copy_tree(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
+            std::fs::create_dir_all(dst)?;
+            for e in std::fs::read_dir(src)? {
+                let e = e?;
+                let to = dst.join(e.file_name());
+                if e.file_type()?.is_dir() {
+                    copy_tree(&e.path(), &to)?;
+                } else {
+                    std::fs::copy(e.path(), &to)?;
+                }
+            }
+            Ok(())
+        }
+        if let Some(parent) = dst.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        copy_tree(&src, &dst).is_ok()
+    } else {
+        if let Some(parent) = dst.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        std::fs::copy(&src, &dst).is_ok()
+    };
+    regs.set_ret_int(ok as u64);
+}
+
+fn hm_nsfilemanager_move(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
+    // moveItemAtPath:toPath:error:
+    let src = crate::state(env).objc.read_nsstring(regs.x[2]).unwrap_or_default();
+    let dst = crate::state(env).objc.read_nsstring(regs.x[3]).unwrap_or_default();
+    let err_out = regs.x[4];
+    if err_out >= 0x1000 {
+        unsafe { guest_write_u64(err_out, 0) };
+    }
+    let src = crate::libc::translate_guest_path(env, &src);
+    let dst = crate::libc::translate_guest_path(env, &dst);
+    if src.as_os_str().is_empty() || dst.as_os_str().is_empty() {
+        regs.set_ret_int(0);
+        return;
+    }
+    if let Some(parent) = dst.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let ok = std::fs::rename(&src, &dst).is_ok();
+    regs.set_ret_int(ok as u64);
+}
+
+fn hm_nsfilemanager_remove(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
+    // removeItemAtPath:error:  (absent paths succeed — callers treat this
+    // as idempotent cleanup before re-creating the file).
+    let path = crate::state(env).objc.read_nsstring(regs.x[2]).unwrap_or_default();
+    let err_out = regs.x[3];
+    if err_out >= 0x1000 {
+        unsafe { guest_write_u64(err_out, 0) };
+    }
+    let path = crate::libc::translate_guest_path(env, &path);
+    let ok = if path.is_dir() {
+        std::fs::remove_dir_all(&path).is_ok()
+    } else if path.exists() {
+        std::fs::remove_file(&path).is_ok()
+    } else {
+        true
+    };
+    regs.set_ret_int(ok as u64);
+}
+
+fn hm_nsfilemanager_create_file(
+    env: &mut Environment,
+    regs: &mut Regs,
+    _recv: GuestUSize,
+    _sel: &str,
+) {
+    // createFileAtPath:contents:attributes:
+    let path = crate::state(env).objc.read_nsstring(regs.x[2]).unwrap_or_default();
+    let data_obj = regs.x[3];
+    let path = crate::libc::translate_guest_path(env, &path);
+    let bytes: Vec<u8> = if data_obj != 0 {
+        crate::state(env)
+            .objc
+            .objects
+            .get(&data_obj)
+            .map(|o| o.bytes_val.clone())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let ok = if path.as_os_str().is_empty() {
+        false
+    } else {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        std::fs::write(&path, &bytes).is_ok()
+    };
+    regs.set_ret_int(ok as u64);
+}
+
+fn hm_nsfilemanager_contents_dir(
+    env: &mut Environment,
+    regs: &mut Regs,
+    _recv: GuestUSize,
+    _sel: &str,
+) {
+    // contentsOfDirectoryAtPath:error: -> NSArray<NSString*>
+    let path = crate::state(env).objc.read_nsstring(regs.x[2]).unwrap_or_default();
+    let err_out = regs.x[3];
+    if err_out >= 0x1000 {
+        unsafe { guest_write_u64(err_out, 0) };
+    }
+    let path = crate::libc::translate_guest_path(env, &path);
+    let arr = crate::state(env).objc.alloc_object("NSMutableArray");
+    let mut items: Vec<GuestUSize> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(&path) {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if name == "." || name == ".." {
+                continue;
+            }
+            let s = crate::state(env).objc.alloc_object("NSString");
+            if let Some(o) = crate::state(env).objc.objects.get_mut(&s) {
+                o.str_val = Some(name);
+            }
+            items.push(s);
+        }
+    }
+    if let Some(o) = crate::state(env).objc.objects.get_mut(&arr) {
+        o.array_val = items;
+    }
+    regs.set_ret_int(arr);
+}
+
 fn hm_nsuserdefaults_standard(
     env: &mut Environment,
     regs: &mut Regs,
@@ -3594,6 +3740,36 @@ pub fn init(env: &mut Environment) {
         "NSFileManager",
         "createDirectoryAtPath:withIntermediateDirectories:attributes:error:",
         MethodImp::Host(hm_nsfilemanager_create_dir),
+    );
+    objc.add_instance_method(
+        "NSFileManager",
+        "copyItemAtPath:toPath:error:",
+        MethodImp::Host(hm_nsfilemanager_copy),
+    );
+    objc.add_instance_method(
+        "NSFileManager",
+        "moveItemAtPath:toPath:error:",
+        MethodImp::Host(hm_nsfilemanager_move),
+    );
+    objc.add_instance_method(
+        "NSFileManager",
+        "removeItemAtPath:error:",
+        MethodImp::Host(hm_nsfilemanager_remove),
+    );
+    objc.add_instance_method(
+        "NSFileManager",
+        "removeFileAtPath:handler:",
+        MethodImp::Host(hm_nsfilemanager_remove),
+    );
+    objc.add_instance_method(
+        "NSFileManager",
+        "createFileAtPath:contents:attributes:",
+        MethodImp::Host(hm_nsfilemanager_create_file),
+    );
+    objc.add_instance_method(
+        "NSFileManager",
+        "contentsOfDirectoryAtPath:error:",
+        MethodImp::Host(hm_nsfilemanager_contents_dir),
     );
 
     // NSUserDefaults

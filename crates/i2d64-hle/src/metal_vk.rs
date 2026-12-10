@@ -484,13 +484,20 @@ pub struct AlBufferData {
     pub samples: Vec<i16>,
 }
 
-/// OpenAL source: attached / queued buffers plus play state.
+/// OpenAL source: attached / queued buffers plus play state and the
+/// playback cursor the mixer advances each tick.
 #[derive(Clone, Default)]
 pub struct AlSourceState {
     pub buffer: u32,
     pub queue: Vec<u32>,
     pub playing: bool,
     pub looping: bool,
+    /// Playback position in source frames of the current buffer.
+    pub offset_frames: usize,
+    /// AL_GAIN (0 is treated as 1.0 for sources that never set it).
+    pub gain: f32,
+    /// AL_PITCH (rate multiplier; 0 is treated as 1.0).
+    pub pitch: f32,
 }
 
 pub struct GraphicsState {
@@ -3601,6 +3608,7 @@ fn tick_audio_callbacks(env: &mut Environment) {
         }
     }
     tick_audio_queues(env);
+    mix_al_sources(env);
     let callbacks = crate::state(env).graphics.audio_render_callbacks.clone();
     if callbacks.is_empty() {
         return;
@@ -4832,15 +4840,15 @@ pub fn s_AudioQueueGetCurrentTime(env: &mut Environment, regs: &mut Regs) {
 
 // ---- OpenAL ------------------------------------------------------------
 
-/// `alBufferData(buffer, freq, format, data, size)` — store PCM converted
-/// to interleaved s16.
+/// `alBufferData(buffer, format, data, size, freq)` — store PCM converted
+/// to interleaved s16. (The OpenAL ABI order: format before data.)
 pub fn s_alBufferData(_env: &mut Environment, regs: &mut Regs) {
-    let (buffer, freq, format, data, size) = (
+    let (buffer, format, data, size, freq) = (
         regs.x[0] as u32,
         regs.x[1] as u32,
-        regs.x[2] as u32,
-        regs.x[3],
-        regs.x[4] as usize,
+        regs.x[2],
+        regs.x[3] as usize,
+        regs.x[4] as u32,
     );
     if data < 0x10000 {
         regs.set_ret_int(0);
@@ -4901,6 +4909,14 @@ pub fn s_alSourcei(env: &mut Environment, regs: &mut Regs) {
 }
 
 pub fn s_alSourcef(env: &mut Environment, regs: &mut Regs) {
+    let (source_id, param) = (regs.x[0] as u32, regs.x[1] as u32);
+    let value = f32::from_bits(regs.x[2] as u32);
+    let entry = crate::state(env).graphics.al_sources.entry(source_id).or_default();
+    match param {
+        0x100A => entry.gain = value,   // AL_GAIN
+        0x1003 => entry.pitch = value,  // AL_PITCH
+        _ => {}
+    }
     regs.set_ret_int(0);
 }
 
@@ -4933,42 +4949,128 @@ pub fn s_alSourceUnqueueBuffers(env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(0);
 }
 
-/// `alSourcePlay(source)` — dump the attached/queued PCM into the ring.
+/// `alSourcePlay(source)` — (re)start playback; `mix_al_sources` renders
+/// it into the PCM ring a tick at a time. Dumping whole buffers into the
+/// ring at play time drowned every OpenAL game in silence: the ring cap
+/// dropped everything past ~0.5 s and nothing looped or mixed.
 pub fn s_alSourcePlay(env: &mut Environment, regs: &mut Regs) {
     let source_id = regs.x[0] as u32;
-    let (buffer, queue, looping) = {
-        let entry = crate::state(env).graphics.al_sources.entry(source_id).or_default();
-        entry.playing = true;
-        (entry.buffer, entry.queue.clone(), entry.looping)
-    };
-    let mut ids = queue;
-    if buffer != 0 {
-        ids.insert(0, buffer);
-    }
-    for id in ids {
-        if let Some(pcm) = crate::state(env).graphics.al_buffers.get(&id) {
-            push_pcm_samples(&pcm.samples);
-            if looping {
-                push_pcm_samples(&pcm.samples);
-            }
-        }
-    }
+    let entry = crate::state(env).graphics.al_sources.entry(source_id).or_default();
+    entry.playing = true;
+    entry.offset_frames = 0;
     regs.set_ret_int(0);
 }
 
 pub fn s_alSourceStop(env: &mut Environment, regs: &mut Regs) {
     if let Some(entry) = crate::state(env).graphics.al_sources.get_mut(&(regs.x[0] as u32)) {
         entry.playing = false;
+        entry.offset_frames = 0;
     }
     regs.set_ret_int(0);
 }
 
 pub fn s_alSourcePause(env: &mut Environment, regs: &mut Regs) {
-    s_alSourceStop(env, regs);
+    // Pause keeps the cursor so Play resumes where it left off.
+    if let Some(entry) = crate::state(env).graphics.al_sources.get_mut(&(regs.x[0] as u32)) {
+        entry.playing = false;
+    }
+    regs.set_ret_int(0);
 }
 
 pub fn s_alSourceRewind(env: &mut Environment, regs: &mut Regs) {
+    if let Some(entry) = crate::state(env).graphics.al_sources.get_mut(&(regs.x[0] as u32)) {
+        entry.offset_frames = 0;
+    }
     regs.set_ret_int(0);
+}
+
+/// Mix one 60 Hz tick (735 frames) of every playing OpenAL source into
+/// the PCM ring: linear resampling for buffer rates, AL_GAIN/AL_PITCH,
+/// AL_LOOPING, and queued-buffer streaming that returns finished buffers
+/// to the unqueue pool.
+fn mix_al_sources(env: &mut Environment) {
+    const FRAMES: usize = 735; // 44100 / 60
+    const OUT_RATE: f64 = 44_100.0;
+    let mut mix = vec![0.0f32; FRAMES * 2];
+    let mut any = false;
+    let g = &mut crate::state(env).graphics;
+    let (buffers, sources) = (&g.al_buffers, &mut g.al_sources);
+    for entry in sources.values_mut() {
+        if !entry.playing {
+            continue;
+        }
+        any = true;
+        let gain = if entry.gain > 0.0 { entry.gain } else { 1.0 };
+        let pitch = if entry.pitch > 0.0 { entry.pitch as f64 } else { 1.0 };
+        let mut off = entry.offset_frames as f64;
+        let mut cur_id = if entry.buffer != 0 {
+            entry.buffer
+        } else {
+            entry.queue.first().copied().unwrap_or(0)
+        };
+        'frames: for f in 0..FRAMES {
+            // Advance across buffer boundaries within the tick.
+            loop {
+                let Some(pcm) = buffers.get(&cur_id) else {
+                    entry.playing = false;
+                    break 'frames;
+                };
+                let ch = pcm.channels.max(1) as usize;
+                let len_frames = pcm.samples.len() / ch;
+                if len_frames == 0 {
+                    entry.playing = false;
+                    break 'frames;
+                }
+                if off < len_frames as f64 {
+                    break;
+                }
+                // Current buffer finished.
+                if entry.looping && entry.buffer != 0 {
+                    off %= len_frames as f64;
+                } else if !entry.queue.is_empty() {
+                    if entry.buffer == 0 {
+                        entry.queue.remove(0);
+                    }
+                    off = 0.0;
+                    cur_id = entry.queue.first().copied().unwrap_or(0);
+                    if cur_id == 0 {
+                        entry.playing = false;
+                        break 'frames;
+                    }
+                } else {
+                    entry.playing = false;
+                    entry.offset_frames = 0;
+                    break 'frames;
+                }
+            }
+            let pcm = buffers.get(&cur_id).unwrap();
+            let ch = pcm.channels.max(1) as usize;
+            let len_frames = pcm.samples.len() / ch;
+            let i0 = off as usize;
+            let i1 = (i0 + 1).min(len_frames - 1);
+            let frac = (off - i0 as f64) as f32;
+            let (l0, r0) = (
+                pcm.samples[i0 * ch] as f32,
+                if ch > 1 { pcm.samples[i0 * ch + 1] as f32 } else { pcm.samples[i0 * ch] as f32 },
+            );
+            let (l1, r1) = (
+                pcm.samples[i1 * ch] as f32,
+                if ch > 1 { pcm.samples[i1 * ch + 1] as f32 } else { pcm.samples[i1 * ch] as f32 },
+            );
+            mix[f * 2] += (l0 + (l1 - l0) * frac) * gain;
+            mix[f * 2 + 1] += (r0 + (r1 - r0) * frac) * gain;
+            off += (pcm.rate as f64) * pitch / OUT_RATE;
+        }
+        entry.offset_frames = off as usize;
+    }
+    if !any {
+        return;
+    }
+    let out: Vec<i16> = mix
+        .iter()
+        .map(|s| s.clamp(i16::MIN as f32, i16::MAX as f32) as i16)
+        .collect();
+    push_pcm_samples(&out);
 }
 
 pub fn s_alDeleteBuffers(env: &mut Environment, regs: &mut Regs) {
@@ -7157,8 +7259,12 @@ mod audio_keyboard_tests {
     use super::*;
     use i2d64_core::settings::Settings;
 
+    /// Serializes tests that touch the shared PCM ring.
+    static RING_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn pull_audio_pcm_drains_ring_and_caps() {
+        let _guard = RING_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         {
             let mut fb = display_buffer().lock().unwrap();
             fb.audio_pcm.clear();
@@ -7172,6 +7278,88 @@ mod audio_keyboard_tests {
         let mut tail = [0i16; 16];
         assert_eq!(pull_audio_pcm(&mut tail), 6);
         assert_eq!(&tail[..6], &[4, 5, 6, 7, 8, 9]);
+    }
+
+    #[test]
+    fn openal_mixer_streams_pcm_with_gain_and_loop() {
+        let _guard = RING_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut env = Environment::new(Settings::default());
+        {
+            let mut fb = display_buffer().lock().unwrap();
+            fb.audio_pcm.clear();
+        }
+        // Upload 8 mono frames (AL_FORMAT_MONO16 = 0x1101) at 44.1 kHz
+        // through the REAL ABI order: (buffer, format, data, size, freq).
+        let pcm: Vec<i16> = (1..=8).map(|i| i * 1000).collect();
+        let data = guest_malloc(16).to_bits();
+        let bytes: Vec<u8> = pcm.iter().flat_map(|s| s.to_le_bytes()).collect();
+        unsafe { crate::guest_write(data, &bytes) };
+        let mut regs = Regs::new();
+        regs.x[0] = 1;
+        regs.x[1] = 0x1101;
+        regs.x[2] = data;
+        regs.x[3] = 16;
+        regs.x[4] = 44_100;
+        s_alBufferData(&mut env, &mut regs);
+        assert_eq!(
+            crate::state(&mut env).graphics.al_buffers.get(&1).map(|b| b.samples.clone()),
+            Some(pcm.clone())
+        );
+
+        // Attach + loop + gain 0.5 + play.
+        regs = Regs::new();
+        regs.x[0] = 2;
+        regs.x[1] = 0x1009; // AL_BUFFER
+        regs.x[2] = 1;
+        s_alSourcei(&mut env, &mut regs);
+        regs = Regs::new();
+        regs.x[0] = 2;
+        regs.x[1] = 0x1007; // AL_LOOPING
+        regs.x[2] = 1;
+        s_alSourcei(&mut env, &mut regs);
+        regs = Regs::new();
+        regs.x[0] = 2;
+        regs.x[1] = 0x100A; // AL_GAIN
+        regs.x[2] = 0.5f32.to_bits() as u64;
+        s_alSourcef(&mut env, &mut regs);
+        regs = Regs::new();
+        regs.x[0] = 2;
+        s_alSourcePlay(&mut env, &mut regs);
+
+        // One tick of the mixer: 735 frames of a looping 8-frame buffer.
+        mix_al_sources(&mut env);
+        let mut out = vec![0i16; 735 * 2];
+        assert_eq!(pull_audio_pcm(&mut out), 735 * 2);
+        // Gain 0.5 on frames 1000..=8000 => 500..=4000, looping.
+        assert_eq!(out[0], 500);
+        assert_eq!(out[2], 1000);
+        assert_eq!(out[14], 4000);
+        assert_eq!(out[16], 500); // wrapped back to frame 0
+
+        // Source state reports PLAYING and unqueue-safe bookkeeping.
+        regs = Regs::new();
+        regs.x[0] = 2;
+        regs.x[1] = 0x1010; // AL_SOURCE_STATE
+        regs.x[2] = 0x1234;
+        // out pointer: use a real guest slot.
+        let out_ptr = guest_malloc(8).to_bits();
+        regs.x[2] = out_ptr;
+        s_alGetSourcei(&mut env, &mut regs);
+        assert_eq!(unsafe { crate::guest_read_u32(out_ptr) }, 0x1012); // AL_PLAYING
+
+        // Stop silences future mixes.
+        regs = Regs::new();
+        regs.x[0] = 2;
+        s_alSourceStop(&mut env, &mut regs);
+        {
+            let mut fb = display_buffer().lock().unwrap();
+            fb.audio_pcm.clear();
+        }
+        mix_al_sources(&mut env);
+        {
+            let fb = display_buffer().lock().unwrap();
+            assert!(fb.audio_pcm.is_empty());
+        }
     }
 
     #[test]

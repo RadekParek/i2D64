@@ -6438,10 +6438,14 @@ fn s_sysconf(env: &mut Environment, regs: &mut Regs) {
         1 => Some(1_048_576),                     // _SC_ARG_MAX
         3 => Some(100),                           // _SC_CLK_TCK
         5 => Some(1024),                          // _SC_OPEN_MAX
-        30 => Some(16_384),                       // _SC_PAGESIZE (arm64 iOS)
+        // Darwin (not Linux!) unistd.h numbering: _SC_PAGESIZE is 29 with
+        // 30 as the legacy _SC_PAGE_SIZE alias, and the page-count queries
+        // live at 200/201 — NOT 59/60. Wrong constants answered EINVAL to
+        // every memory-size probe and aborted allocators that require one.
+        29 | 30 => Some(16_384),                  // _SC_PAGESIZE (arm64 iOS)
         57 | 58 => Some(host_ncpu() as i64),      // _SC_NPROCESSORS_CONF/ONLN
-        59 => Some((12u64 * 1024 * 1024 * 1024 / 16384) as i64), // _SC_PHYS_PAGES
-        60 => Some((6u64 * 1024 * 1024 * 1024 / 16384) as i64),  // _SC_AVPHYS_PAGES
+        200 | 59 => Some((12u64 * 1024 * 1024 * 1024 / 16384) as i64), // _SC_PHYS_PAGES
+        201 | 60 => Some((6u64 * 1024 * 1024 * 1024 / 16384) as i64),  // _SC_AVPHYS_PAGES
         _ => None,
     };
     match v {
@@ -11873,5 +11877,35 @@ mod path_tests {
         let sandbox = std::path::Path::new("/tmp/i2d64_test_sandbox");
         let p = resolve_guest_path(sandbox, "/", "/var/mobile/Documents/x.txt");
         assert_eq!(p, sandbox.join("Documents/x.txt"));
+    }
+}
+
+#[cfg(test)]
+mod sysconf_tests {
+    use super::*;
+    use i2d64_core::settings::Settings;
+    use i2d64_core::abi::Regs;
+
+    fn sysconf_value(name: u64) -> u64 {
+        let mut env = Environment::new(Settings::default());
+        let mut regs = Regs::new();
+        regs.x[0] = name;
+        s_sysconf(&mut env, &mut regs);
+        regs.x[0]
+    }
+
+    #[test]
+    fn darwin_sysconf_numbers_return_real_values() {
+        // _SC_PAGESIZE (29) and the legacy _SC_PAGE_SIZE alias (30).
+        assert_eq!(sysconf_value(29), 16_384);
+        assert_eq!(sysconf_value(30), 16_384);
+        // _SC_PHYS_PAGES = 200 and _SC_AVPHYS_PAGES = 201 on Darwin —
+        // answering EINVAL here aborted memory managers.
+        let phys = sysconf_value(200) as i64;
+        let av = sysconf_value(201) as i64;
+        assert!(phys > 65_536, "phys pages {phys}");
+        assert!(av > 0 && av <= phys, "av {av} phys {phys}");
+        // _SC_NPROCESSORS_ONLN.
+        assert!(sysconf_value(58) >= 1);
     }
 }

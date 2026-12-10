@@ -53,6 +53,7 @@ pub struct DispatchPthreadState {
     num_put: GuestUSize,
     num_get: GuestUSize,
     numpunct: GuestUSize,
+    collate: GuestUSize,
     fallback_facet: GuestUSize,
     locale_classic: GuestUSize,
     /// Counting primitives behind `dispatch_semaphore`, `dispatch_group`
@@ -89,6 +90,7 @@ impl DispatchPthreadState {
             num_put: 0,
             num_get: 0,
             numpunct: 0,
+            collate: 0,
             fallback_facet: 0,
             locale_classic: 0,
             sems: HashMap::new(),
@@ -2539,6 +2541,10 @@ const NUMPUT_CHAR_ID: &str =
 const NUMGET_CHAR_ID: &str =
     "_ZNSt3__17num_getIcNS_19istreambuf_iteratorIcNS_11char_traitsIcEEEEE2idE";
 const NUMPUNCT_CHAR_ID: &str = "_ZNSt3__18numpunctIcE2idE";
+const COLLATE_CHAR_ID: &str = "_ZNSt3__17collateIcE2idE";
+/// Some titles carry the doubled-underscore alias of the same
+/// `collate<char>::id` variable in their symbol tables.
+const COLLATE_CHAR_ID_ALT: &str = "__ZNSt3__17collateIcE2idE";
 
 const CODECVT_VTABLE: &[&str] = &[
     "i2d64_facet_keep_alive", // complete and deleting destructors
@@ -2618,6 +2624,17 @@ const NUMPUNCT_VTABLE: &[&str] = &[
     "i2d64_numpunct_false",
 ];
 
+// libc++ `collate<char>`: do_compare (lexicographic), do_transform
+// (identity for the C locale) and do_hash.
+const COLLATE_VTABLE: &[&str] = &[
+    "i2d64_facet_keep_alive",
+    "i2d64_facet_keep_alive",
+    "i2d64_facet_keep_alive",
+    "i2d64_collate_compare",
+    "i2d64_collate_transform",
+    "i2d64_collate_hash",
+];
+
 // Unknown `locale::facet` subclasses get an empty generic facet instead of a
 // fatal error; 32 slots cover every classic-library facet's virtuals.
 const FALLBACK_VTABLE: &[&str] = &["i2d64_facet_default"; 32];
@@ -2629,6 +2646,7 @@ enum CharFacet {
     NumPut,
     NumGet,
     Numpunct,
+    Collate,
 }
 
 fn char_facet(env: &Environment, id: u64) -> Option<CharFacet> {
@@ -2638,6 +2656,8 @@ fn char_facet(env: &Environment, id: u64) -> Option<CharFacet> {
         (NUMPUT_CHAR_ID, CharFacet::NumPut),
         (NUMGET_CHAR_ID, CharFacet::NumGet),
         (NUMPUNCT_CHAR_ID, CharFacet::Numpunct),
+        (COLLATE_CHAR_ID, CharFacet::Collate),
+        (COLLATE_CHAR_ID_ALT, CharFacet::Collate),
     ]
     .into_iter()
     .find_map(|(name, kind)| (env.hle_variables.get(name) == Some(&id)).then_some(kind))
@@ -2749,6 +2769,7 @@ fn s_libcpp_use_facet(env: &mut Environment, regs: &mut Regs) {
         CharFacet::NumPut => (dispatch.num_put, NUMPUT_VTABLE, 16, 0),
         CharFacet::NumGet => (dispatch.num_get, NUMGET_VTABLE, 16, 0),
         CharFacet::Numpunct => (dispatch.numpunct, NUMPUNCT_VTABLE, 16, 0),
+        CharFacet::Collate => (dispatch.collate, COLLATE_VTABLE, 16, 0),
     };
     if current != 0 {
         regs.set_ret_int(current);
@@ -2771,6 +2792,7 @@ fn s_libcpp_use_facet(env: &mut Environment, regs: &mut Regs) {
         CharFacet::NumPut => dispatch.num_put = facet,
         CharFacet::NumGet => dispatch.num_get = facet,
         CharFacet::Numpunct => dispatch.numpunct = facet,
+        CharFacet::Collate => dispatch.collate = facet,
     }
     regs.set_ret_int(facet);
 }
@@ -3411,6 +3433,55 @@ fn s_numpunct_true(_env: &mut Environment, regs: &mut Regs) {
 
 fn s_numpunct_false(_env: &mut Environment, regs: &mut Regs) {
     sret_string(regs, "false");
+}
+
+/// `collate<char>::do_compare` — C-locale lexicographic compare of
+/// [lo1,hi1) against [lo2,hi2): -1, 0 or 1.
+fn s_facet_collate_compare(_env: &mut Environment, regs: &mut Regs) {
+    let (lo1, hi1, lo2, hi2) = (regs.x[1], regs.x[2], regs.x[3], regs.x[4]);
+    let a: Vec<u8> = if hi1 > lo1 && hi1 - lo1 <= 1 << 20 {
+        unsafe { crate::guest_read(lo1, (hi1 - lo1) as usize) }
+    } else {
+        Vec::new()
+    };
+    let b: Vec<u8> = if hi2 > lo2 && hi2 - lo2 <= 1 << 20 {
+        unsafe { crate::guest_read(lo2, (hi2 - lo2) as usize) }
+    } else {
+        Vec::new()
+    };
+    let v = a.cmp(&b);
+    regs.set_ret_int(match v {
+        std::cmp::Ordering::Less => (-1i64) as u64,
+        std::cmp::Ordering::Equal => 0,
+        std::cmp::Ordering::Greater => 1,
+    });
+}
+
+/// `collate<char>::do_transform` — identity transform for the C locale;
+/// returns the range as a `std::string` through `x8` sret.
+fn s_facet_collate_transform(_env: &mut Environment, regs: &mut Regs) {
+    let (lo, hi) = (regs.x[1], regs.x[2]);
+    let s = if hi > lo && hi - lo <= 1 << 20 {
+        let bytes: Vec<u8> = unsafe { crate::guest_read(lo, (hi - lo) as usize) };
+        String::from_utf8_lossy(&bytes).into_owned()
+    } else {
+        String::new()
+    };
+    sret_string(regs, &s);
+}
+
+/// `collate<char>::do_hash` — FNV-1a over the range, returned as `long`.
+fn s_facet_collate_hash(_env: &mut Environment, regs: &mut Regs) {
+    let (lo, hi) = (regs.x[1], regs.x[2]);
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    if hi > lo && hi - lo <= 1 << 24 {
+        let bytes: Vec<u8> = unsafe { crate::guest_read(lo, (hi - lo) as usize) };
+        for b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    regs.set_ret_int(h as i64 as u64);
 }
 
 /// Generic stub for unknown `locale::facet` virtuals: returns 0, marks a
@@ -5431,6 +5502,9 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
         ("i2d64_codecvt_one", |_, regs| regs.set_ret_i32(1)),
         ("i2d64_codecvt_length", s_codecvt_length),
         ("i2d64_facet_default", s_facet_default),
+        ("i2d64_collate_compare", s_facet_collate_compare),
+        ("i2d64_collate_transform", s_facet_collate_transform),
+        ("i2d64_collate_hash", s_facet_collate_hash),
         ("i2d64_num_put_bool", s_num_put_bool),
         ("i2d64_num_put_i64", s_num_put_i64),
         ("i2d64_num_put_u64", s_num_put_u64),
@@ -5542,6 +5616,9 @@ pub fn init(env: &mut Environment) {
         }
         for sym in [NUMPUNCT_CHAR_ID, "__ZNSt3__18numpunctIcE2idE"] {
             env.register_hle_variable(sym, cpp_globals + 208);
+        }
+        for sym in [COLLATE_CHAR_ID, COLLATE_CHAR_ID_ALT] {
+            env.register_hle_variable(sym, cpp_globals + 240);
         }
         for sym in [
             "__ZNSt3__14coutE",
@@ -5725,6 +5802,59 @@ mod facet_tests {
         assert!(fallback != 0 && fallback != num_put && fallback != ctype);
         s_libcpp_use_facet(&mut env, &mut regs);
         assert_eq!(regs.x[0], fallback);
+    }
+
+    #[test]
+    fn collate_facet_compares_transforms_and_hashes() {
+        let mut env = facet_env();
+        let collate = fetch_facet(&mut env, COLLATE_CHAR_ID);
+        assert!(collate != 0);
+        // The doubled-underscore alias resolves to the same cached facet.
+        assert_eq!(fetch_facet(&mut env, COLLATE_CHAR_ID_ALT), collate);
+        // Distinct from the generic fallback.
+        assert_ne!(collate, fetch_facet(&mut env, CTYPE_CHAR_ID));
+
+        // do_compare: "apple" < "banana", equal ranges compare equal.
+        let a = guest_malloc(16).to_bits();
+        let b = guest_malloc(16).to_bits();
+        unsafe {
+            crate::guest_write(a, b"apple");
+            crate::guest_write(b, b"banana");
+        }
+        let mut regs = Regs::new();
+        regs.x[1] = a;
+        regs.x[2] = a + 5;
+        regs.x[3] = b;
+        regs.x[4] = b + 6;
+        s_facet_collate_compare(&mut env, &mut regs);
+        assert_eq!(regs.x[0], (-1i64) as u64);
+        regs.x[3] = a;
+        regs.x[4] = a + 5;
+        s_facet_collate_compare(&mut env, &mut regs);
+        assert_eq!(regs.x[0], 0);
+
+        // do_transform is the C-locale identity.
+        let sret = guest_malloc(32).to_bits();
+        unsafe { crate::guest_zero(sret, 32) };
+        regs = Regs::new();
+        regs.x[1] = a;
+        regs.x[2] = a + 5;
+        regs.x[8] = sret;
+        s_facet_collate_transform(&mut env, &mut regs);
+        let bytes = unsafe { libcpp_string_read_bytes(sret) };
+        assert_eq!(bytes, b"apple");
+
+        // do_hash is deterministic and range-sensitive.
+        regs = Regs::new();
+        regs.x[1] = a;
+        regs.x[2] = a + 5;
+        s_facet_collate_hash(&mut env, &mut regs);
+        let h1 = regs.x[0];
+        s_facet_collate_hash(&mut env, &mut regs);
+        assert_eq!(regs.x[0], h1);
+        regs.x[2] = a + 4;
+        s_facet_collate_hash(&mut env, &mut regs);
+        assert_ne!(regs.x[0], h1);
     }
 
     /// streambuf with a 64-byte put area; returns (sbuf address, output buffer).
