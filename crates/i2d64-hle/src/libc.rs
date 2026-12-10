@@ -93,6 +93,12 @@ pub struct StdioFile {
     pub readable: bool,
     pub writable: bool,
     pub line_buffered: bool,
+    /// Guest path (or pseudo-name) this FILE wraps - crash-report evidence.
+    pub path: String,
+    /// Bytes delivered by fread/fgets/getc - write->read round-trip evidence.
+    pub bytes_read: u64,
+    /// Bytes accepted by fwrite - write->read round-trip evidence.
+    pub bytes_written: u64,
     pub binary: bool,
 }
 
@@ -111,6 +117,9 @@ impl StdioFile {
             writable: false,
             line_buffered: guest_fd == 1 || guest_fd == 2,
             binary: false,
+            path: String::new(),
+            bytes_read: 0,
+            bytes_written: 0,
         }
     }
 }
@@ -2647,6 +2656,7 @@ fn make_stdio_file(
     readable: bool,
     writable: bool,
     append: bool,
+    path: &str,
 ) -> GuestUSize {
     let ptr = guest_malloc(GUEST_FILE_SIZE as GuestUSize);
     if ptr.is_null() {
@@ -2662,6 +2672,7 @@ fn make_stdio_file(
     f.readable = readable;
     f.writable = writable;
     f.append = append;
+    f.path = path.to_string();
     st.stdio_files.insert(addr, Box::new(f));
     addr
 }
@@ -2947,7 +2958,7 @@ fn s_fopen(env: &mut Environment, regs: &mut Regs) {
                     mode_text
                 );
             }
-            finish_fopen(env, regs, file, &mode);
+            finish_fopen(env, regs, file, &mode, &path);
         }
         Err(e) => {
             // Two ENOENT fallbacks for read modes. First: games that ship
@@ -2962,7 +2973,7 @@ fn s_fopen(env: &mut Environment, regs: &mut Regs) {
                     || create_empty_state_registry(&host_path);
                 if seeded {
                     if let Ok(file) = open_host_file(&host_path, &mode) {
-                        finish_fopen(env, regs, file, &mode);
+                        finish_fopen(env, regs, file, &mode, &path);
                         return;
                     }
                 }
@@ -2980,12 +2991,12 @@ fn s_fopen(env: &mut Environment, regs: &mut Regs) {
 }
 
 /// Register an opened host file as a guest stdio FILE object.
-fn finish_fopen(env: &mut Environment, regs: &mut Regs, file: std::fs::File, mode: &OpenMode) {
+fn finish_fopen(env: &mut Environment, regs: &mut Regs, file: std::fs::File, mode: &OpenMode, path: &str) {
     let host_fd = file.into_raw_fd();
     let s = state(env);
     let guest_fd = s.libc.alloc_guest_fd(host_fd);
     let file_ptr =
-        make_stdio_file(&mut s.libc, guest_fd, mode.readable, mode.writable, mode.append);
+        make_stdio_file(&mut s.libc, guest_fd, mode.readable, mode.writable, mode.append, path);
     if file_ptr == 0 {
         host_close_fd(host_fd);
         s.libc.remove_guest_fd(guest_fd);
@@ -3077,6 +3088,18 @@ fn s_fclose(env: &mut Environment, regs: &mut Regs) {
     // Flush while the entry still exists, then tear down.
     let flush_result = flush_stdio_file(&mut s.libc, file_ptr);
     let f = s.libc.stdio_files.remove(&file_ptr).unwrap();
+    // State-file round-trip evidence: one summary line per close proves what
+    // flowed through fusion.registry and friends (AB SW2 JSON corruption).
+    if (f.path.contains("registry") || f.path.ends_with(".json"))
+        && (f.bytes_written > 0 || f.bytes_read > 0)
+    {
+        log_warn!(
+            "fclose '{}': wrote {} bytes, read {} bytes",
+            f.path,
+            f.bytes_written,
+            f.bytes_read
+        );
+    }
     if let Some(host_fd) = s.libc.remove_guest_fd(f.guest_fd) {
         host_close_fd(host_fd);
     }
@@ -3106,6 +3129,9 @@ fn s_fread(env: &mut Environment, regs: &mut Regs) {
     }
     let data = stdio_read_bytes(&mut s.libc, file_ptr, want);
     let n = data.len();
+    if let Some(f) = s.libc.stdio_files.get_mut(&file_ptr) {
+        f.bytes_read += n as u64;
+    }
     // SAFETY: fread contract (dst holds size*nmemb bytes).
     unsafe { guest_write(dst, &data) };
     regs.set_ret_int((n / size.max(1)) as u64);
@@ -3131,6 +3157,9 @@ fn s_fwrite(env: &mut Environment, regs: &mut Regs) {
         return;
     }
     let n = stdio_write_bytes(&mut s.libc, file_ptr, &data);
+    if let Some(f) = s.libc.stdio_files.get_mut(&file_ptr) {
+        f.bytes_written += n as u64;
+    }
     regs.set_ret_int((n / size.max(1)) as u64);
 }
 
@@ -3438,7 +3467,8 @@ fn s_fdopen(env: &mut Environment, regs: &mut Regs) {
         fail_ptr(env, regs, DARWIN_EBADF);
         return;
     }
-    let file_ptr = make_stdio_file(&mut s.libc, guest_fd, mode.readable, mode.writable, mode.append);
+    let file_ptr = make_stdio_file(&mut s.libc, guest_fd, mode.readable, mode.writable, mode.append,
+        &format!("<fdopen:{guest_fd}>"));
     if file_ptr == 0 {
         fail_ptr(env, regs, DENOMEM);
         return;
@@ -3527,7 +3557,7 @@ fn s_tmpfile(env: &mut Environment, regs: &mut Regs) {
     let created = cpath.to_string_lossy().into_owned();
     let _ = std::fs::remove_file(&created);
     let guest_fd = s.libc.alloc_guest_fd(host_fd);
-    let file_ptr = make_stdio_file(&mut s.libc, guest_fd, true, true, false);
+    let file_ptr = make_stdio_file(&mut s.libc, guest_fd, true, true, false, "<tmpfile>");
     regs.set_ret_int(file_ptr);
 }
 
@@ -3597,7 +3627,16 @@ fn s_rename(env: &mut Environment, regs: &mut Regs) {
         )
     };
     match std::fs::rename(&old_host, &new_host) {
-        Ok(()) => regs.set_ret_i64(0),
+        Ok(()) => {
+            let size = std::fs::metadata(&new_host).map(|m| m.len()).unwrap_or(0);
+            log_warn!(
+                "rename '{}' -> '{}' ok ({} bytes)",
+                old_host.display(),
+                new_host.display(),
+                size
+            );
+            regs.set_ret_i64(0);
+        }
         Err(e) => {
             // Retry once after creating the destination parent chain —
             // "write tmp + rename" flows die silently without it.
@@ -3605,7 +3644,16 @@ fn s_rename(env: &mut Environment, regs: &mut Regs) {
                 let _ = std::fs::create_dir_all(parent);
             }
             match std::fs::rename(&old_host, &new_host) {
-                Ok(()) => regs.set_ret_i64(0),
+                Ok(()) => {
+                    let size = std::fs::metadata(&new_host).map(|m| m.len()).unwrap_or(0);
+                    log_warn!(
+                        "rename '{}' -> '{}' ok after mkdirp ({} bytes)",
+                        old_host.display(),
+                        new_host.display(),
+                        size
+                    );
+                    regs.set_ret_i64(0);
+                }
                 Err(e) => {
                     log_warn!(
                         "rename '{}' -> '{}' failed: {}",
@@ -6239,6 +6287,11 @@ fn s_pipe(env: &mut Environment, regs: &mut Regs) {
 /// (kinfo_proc etc.). Mismatched values trip the game-side sanity check
 /// `kinfo.kp_proc.p_pid == getpid()` and abort.
 pub(crate) const GUEST_PID: i32 = 1000;
+/// Guest identity: iOS apps run as the mobile user (uid 501), and every
+/// identity API must agree (getuid family vs kinfo_proc e_uid/e_gid) —
+/// same class of abort as the pid mismatch fixed earlier.
+const GUEST_UID: u32 = 501;
+const GUEST_GID: u32 = 501;
 
 fn s_getpid(_env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_i64(GUEST_PID as i64);
@@ -6375,23 +6428,19 @@ fn s_freelocale(env: &mut Environment, regs: &mut Regs) {
 }
 
 fn s_getuid(_env: &mut Environment, regs: &mut Regs) {
-    // SAFETY: plain query.
-    regs.set_ret_i64(unsafe { libc::getuid() } as i64);
+    regs.set_ret_i64(GUEST_UID as i64);
 }
 
 fn s_geteuid(_env: &mut Environment, regs: &mut Regs) {
-    // SAFETY: plain query.
-    regs.set_ret_i64(unsafe { libc::geteuid() } as i64);
+    regs.set_ret_i64(GUEST_UID as i64);
 }
 
 fn s_getgid(_env: &mut Environment, regs: &mut Regs) {
-    // SAFETY: plain query.
-    regs.set_ret_i64(unsafe { libc::getgid() } as i64);
+    regs.set_ret_i64(GUEST_GID as i64);
 }
 
 fn s_getegid(_env: &mut Environment, regs: &mut Regs) {
-    // SAFETY: plain query.
-    regs.set_ret_i64(unsafe { libc::getegid() } as i64);
+    regs.set_ret_i64(GUEST_GID as i64);
 }
 
 fn s_getpgrp(_env: &mut Environment, regs: &mut Regs) {
@@ -7755,6 +7804,10 @@ fn sysctl_lookup(env: &mut Environment, mib: &[i32]) -> Option<Vec<u8>> {
             kp[243..243 + take].copy_from_slice(&comm[..take]);
             // kp_eproc.e_ppid at offset 560
             kp[560..564].copy_from_slice(&1i32.to_le_bytes());
+            // kp_eproc.e_uid / e_gid right after e_ppid — must equal getuid()
+            // family (GUEST_UID/GUEST_GID) or same-thread sanity checks abort.
+            kp[564..568].copy_from_slice(&GUEST_UID.to_le_bytes());
+            kp[568..572].copy_from_slice(&GUEST_GID.to_le_bytes());
             out.extend_from_slice(&kp);
         }
         [1, 5] => out.extend_from_slice(&100_000i32.to_le_bytes()),   // KERN_MAXVNODES
@@ -8860,9 +8913,9 @@ pub fn init(env: &mut Environment) {
     // stdio FILEs wrapping host fds 0/1/2.
     let (stdin_file, stdout_file, stderr_file) = {
         let s = state(env);
-        let stdin_file = make_stdio_file(&mut s.libc, 0, true, false, false);
-        let stdout_file = make_stdio_file(&mut s.libc, 1, false, true, false);
-        let stderr_file = make_stdio_file(&mut s.libc, 2, false, true, false);
+        let stdin_file = make_stdio_file(&mut s.libc, 0, true, false, false, "<stdin>");
+        let stdout_file = make_stdio_file(&mut s.libc, 1, false, true, false, "<stdout>");
+        let stderr_file = make_stdio_file(&mut s.libc, 2, false, true, false, "<stderr>");
         s.libc.stdin_file = stdin_file;
         s.libc.stdout_file = stdout_file;
         s.libc.stderr_file = stderr_file;
@@ -10027,8 +10080,10 @@ fn s_mach_port_allocate(_env: &mut Environment, regs: &mut Regs) {
 }
 
 /// `mach_port_t mach_thread_self(void)`
-fn s_mach_thread_self(_env: &mut Environment, regs: &mut Regs) {
-    regs.set_ret_int(0x203);
+fn s_mach_thread_self(env: &mut Environment, regs: &mut Regs) {
+    // Same identity space as pthread_mach_thread_np/pthread_self — one
+    // stable per-thread handle (was a constant 0x203 for all threads).
+    regs.set_ret_int(crate::dispatch_pthread::pthread_handle(env));
 }
 
 // ---- Network interfaces (`<net/if.h>`, `<ifaddrs.h>`) & POSIX sockets -----------
@@ -12182,6 +12237,78 @@ mod pid_consistency_tests {
         assert_eq!(regs.x[0] as i64, 0, "sysctl(KERN_PROC) must succeed");
         let p_pid = unsafe { crate::guest_read_u32(out + 40) };
         assert_eq!(p_pid as i32, GUEST_PID, "kinfo p_pid must equal getpid()");
+    }
+
+    #[test]
+    fn uid_matches_kinfo_proc_uid() {
+        let mut env = Environment::new(Settings::default());
+        let mut regs = Regs::new();
+        s_getuid(&mut env, &mut regs);
+        assert_eq!(regs.x[0] as i64, GUEST_UID as i64);
+        s_geteuid(&mut env, &mut regs);
+        assert_eq!(regs.x[0] as i64, GUEST_UID as i64);
+        s_getgid(&mut env, &mut regs);
+        assert_eq!(regs.x[0] as i64, GUEST_GID as i64);
+
+        let mib = guest_malloc(16).to_bits();
+        let out = guest_malloc(800).to_bits();
+        let lenp = guest_malloc(8).to_bits();
+        unsafe {
+            for (i, v) in [1i32, 14, 1, GUEST_PID].iter().enumerate() {
+                crate::guest_write_u32(mib + (i as u64) * 4, *v as u32);
+            }
+            crate::guest_write_u32(lenp, 800);
+            crate::guest_zero(out, 800);
+        }
+        regs = Regs::new();
+        regs.x[0] = mib;
+        regs.x[1] = 4;
+        regs.x[2] = out;
+        regs.x[3] = lenp;
+        s_sysctl(&mut env, &mut regs);
+        assert_eq!(regs.x[0] as i64, 0);
+        let e_uid = unsafe { crate::guest_read_u32(out + 564) };
+        let e_gid = unsafe { crate::guest_read_u32(out + 568) };
+        assert_eq!(e_uid, GUEST_UID, "kinfo e_uid must equal getuid()");
+        assert_eq!(e_gid, GUEST_GID, "kinfo e_gid must equal getgid()");
+    }
+
+    #[test]
+    fn thread_identity_apis_agree() {
+        use crate::dispatch_pthread::{
+            s_pthread_mach_thread_np, s_pthread_self, s_pthread_threadid_np, s_thread_selfid,
+        };
+        let mut env = Environment::new(Settings::default());
+
+        let call = |env: &mut Environment, f: fn(&mut Environment, &mut Regs), a0: u64, a1: u64| -> u64 {
+            let mut regs = Regs::new();
+            regs.x[0] = a0;
+            regs.x[1] = a1;
+            f(env, &mut regs);
+            regs.x[0]
+        };
+
+        let self_id = call(&mut env, s_pthread_self, 0, 0);
+        let mach = call(&mut env, s_pthread_mach_thread_np, 0, 0);
+        let mach_arg = call(&mut env, s_pthread_mach_thread_np, self_id, 0);
+        let kern = call(&mut env, s_thread_selfid, 0, 0);
+        let tid_out;
+        let slot = guest_malloc(8).to_bits();
+        let r = call(&mut env, s_pthread_threadid_np, 0, slot);
+        assert_eq!(r as i64, 0);
+        tid_out = unsafe { crate::guest_read_u64(slot) };
+        let mach_thread_self_val = {
+            let mut regs = Regs::new();
+            s_mach_thread_self(&mut env, &mut regs);
+            regs.x[0]
+        };
+
+        assert_ne!(self_id, 0);
+        assert_eq!(mach, self_id, "pthread_mach_thread_np must be the thread handle");
+        assert_eq!(mach_arg, self_id, "explicit pthread_t resolves to same port");
+        assert_eq!(kern, self_id, "__thread_selfid must agree with pthread_self");
+        assert_eq!(tid_out, self_id, "pthread_threadid_np must agree");
+        assert_eq!(mach_thread_self_val, self_id, "mach_thread_self must agree");
     }
 
     #[test]
