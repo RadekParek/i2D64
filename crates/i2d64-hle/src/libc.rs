@@ -2876,7 +2876,18 @@ fn open_host_file(path: &Path, mode: &OpenMode) -> std::io::Result<std::fs::File
     if mode.exclusive && mode.create {
         opts.custom_flags(libc::O_EXCL);
     }
-    opts.open(path)
+    match opts.open(path) {
+        Ok(f) => Ok(f),
+        Err(e) if mode.create && e.kind() == std::io::ErrorKind::NotFound => {
+            // Sandbox-style create: build the whole parent chain first, the
+            // way iOS games expect after mapping /var/mobile/... paths.
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            opts.open(path)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 fn s_fopen(env: &mut Environment, regs: &mut Regs) {
@@ -2906,7 +2917,14 @@ fn s_fopen(env: &mut Environment, regs: &mut Regs) {
             regs.set_ret_int(file_ptr);
         }
         Err(e) => {
-            fail_ptr(env, regs, translate_errno(e.raw_os_error().unwrap_or(5)));
+            let errno = translate_errno(e.raw_os_error().unwrap_or(5));
+            log_warn!(
+                "fopen failed: guest '{}' mode '{}' -> {}",
+                path,
+                mode_text,
+                darwin_strerror(errno)
+            );
+            fail_ptr(env, regs, errno);
         }
     }
 }
@@ -4853,14 +4871,30 @@ fn open_guest_path(env: &mut Environment, regs: &mut Regs, guest_path: &str, fla
     // O_SHLOCK/O_EXLOCK/O_EVTONLY/O_ASYNC have no useful host
     // equivalent inside the sandbox; they are accepted and ignored.
     let _ = (DO_SHLOCK, DO_EXLOCK, DO_EVTONLY);
-    match opts.open(&host_path) {
+    let mut result = opts.open(&host_path);
+    if let Err(e) = &result {
+        if e.kind() == std::io::ErrorKind::NotFound && flags & DO_CREAT != 0 {
+            if let Some(parent) = host_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            result = opts.open(&host_path);
+        }
+    }
+    match result {
         Ok(file) => {
             let host_fd = file.into_raw_fd();
             let guest_fd = state(env).libc.alloc_guest_fd(host_fd);
             regs.set_ret_i64(guest_fd as i64);
         }
         Err(e) => {
-            fail(env, regs, translate_errno(e.raw_os_error().unwrap_or(5)));
+            let errno = translate_errno(e.raw_os_error().unwrap_or(5));
+            log_warn!(
+                "open failed: guest '{}' flags {:#x} -> {}",
+                guest_path,
+                flags,
+                darwin_strerror(errno)
+            );
+            fail(env, regs, errno);
         }
     }
 }
@@ -9413,7 +9447,7 @@ fn s_task_info(_env: &mut Environment, regs: &mut Regs) {
 
 // ---- <libkern/OSAtomic.h> & <os/lock.h> ------------------------------------
 
-fn s_OSSpinLockLock(_env: &mut Environment, regs: &mut Regs) {
+pub(crate) fn s_OSSpinLockLock(_env: &mut Environment, regs: &mut Regs) {
     let lock = regs.arg_int(0);
     if lock >= 0x1000 {
         unsafe { crate::guest_write_u32(lock, 1) };
@@ -9421,7 +9455,7 @@ fn s_OSSpinLockLock(_env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(0);
 }
 
-fn s_OSSpinLockTry(_env: &mut Environment, regs: &mut Regs) {
+pub(crate) fn s_OSSpinLockTry(_env: &mut Environment, regs: &mut Regs) {
     let lock = regs.arg_int(0);
     if lock >= 0x1000 {
         unsafe { crate::guest_write_u32(lock, 1) };

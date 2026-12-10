@@ -113,6 +113,14 @@ pub struct ObjCState {
     pub pending_load_classes: Vec<String>,
     /// Block-backed IMPs created via `imp_implementationWithBlock`: stub symbol -> block ptr.
     pub imp_blocks: HashMap<String, GuestUSize>,
+    /// `NSNotificationCenter` observers (selector-style registration).
+    pub notif_observers: Vec<NotifObserver>,
+    /// Singleton `[NSNotificationCenter defaultCenter]` object.
+    pub notif_center: GuestUSize,
+    /// Minted `NSNotification` objects -> payload.
+    pub notif_data: HashMap<GuestUSize, NotifData>,
+    /// NSNotification name text (kept for `[note name]` matching).
+    pub notif_name_strings: HashMap<GuestUSize, String>,
     /// Reverse lookup for `imp_getBlock` / `imp_removeBlock`: IMP address -> block ptr.
     pub imp_addr_to_block: HashMap<GuestUSize, GuestUSize>,
     /// `Method` (`struct objc_method *`) pointers returned by `class_getInstanceMethod` / `class_getClassMethod`.
@@ -150,6 +158,10 @@ impl ObjCState {
             initialized_classes,
             pending_load_classes: Vec::new(),
             imp_blocks: HashMap::new(),
+            notif_observers: Vec::new(),
+            notif_center: 0,
+            notif_data: HashMap::new(),
+            notif_name_strings: HashMap::new(),
             imp_addr_to_block: HashMap::new(),
             methods: HashMap::new(),
             host_imp_stubs: HashMap::new(),
@@ -2042,6 +2054,232 @@ fn dispatch_method(
 // Built-in NSObject methods
 // ---------------------------------------------------------------------------
 
+/// A registered `-[NSNotificationCenter addObserver:selector:name:object:]`.
+#[derive(Clone)]
+pub struct NotifObserver {
+    pub observer: GuestUSize,
+    pub selector: String,
+    /// Block-style observer (`addObserverForName:...usingBlock:`): the
+    /// block is invoked with the NSNotification instead of a selector.
+    pub block: GuestUSize,
+    /// Notification-name filter (`None` = observe everything).
+    pub name: Option<String>,
+    /// Object filter (`None` = observe every object).
+    pub object: Option<GuestUSize>,
+}
+
+/// Payload of a minted `NSNotification`.
+#[derive(Clone)]
+pub struct NotifData {
+    pub name: GuestUSize,
+    pub name_text: String,
+    pub object: GuestUSize,
+    pub user_info: GuestUSize,
+}
+
+/// Post a local notification to every matching selector-based observer.
+/// Used for the UIApplication lifecycle notifications so engines and SDKs
+/// that observe them (instead of delegate callbacks) actually boot.
+pub fn post_local_notification(
+    env: &mut Environment,
+    name: &str,
+    object: GuestUSize,
+    user_info: GuestUSize,
+) {
+    let notif = {
+        let objc = &mut crate::state(env).objc;
+        let notif = objc.alloc_object("NSNotification");
+        if notif == 0 {
+            return;
+        }
+        let name_str = objc.alloc_nsstring(name);
+        objc.notif_data.insert(
+            notif,
+            NotifData {
+                name: name_str,
+                name_text: name.to_string(),
+                object,
+                user_info,
+            },
+        );
+        notif
+    };
+    let targets: Vec<(GuestUSize, String, GuestUSize)> = crate::state(env)
+        .objc
+        .notif_observers
+        .iter()
+        .filter(|o| o.observer != 0 && (!o.selector.is_empty() || o.block != 0))
+        .filter(|o| o.name.as_deref().is_none_or(|n| n == name))
+        .filter(|o| o.object.is_none_or(|ob| ob == object))
+        .map(|o| (o.observer, o.selector.clone(), o.block))
+        .collect();
+    for (observer, selector, block) in targets {
+        if !selector.is_empty() {
+            msg_send_1(env, observer, &selector, notif);
+        } else {
+            invoke_block_with_arg(env, block, notif);
+        }
+    }
+}
+
+/// Invoke a guest Objective-C block with one object argument.
+fn invoke_block_with_arg(env: &mut Environment, block: GuestUSize, arg: GuestUSize) {
+    if block < 0x10000 {
+        return;
+    }
+    let invoke_fn = unsafe { guest_read_u64(block + 16) };
+    if invoke_fn >= 0x10000 {
+        let mut regs = Regs::new();
+        regs.x[0] = block;
+        regs.x[1] = arg;
+        let stack_top = env.threads.current_stack_top();
+        let _ = i2d64_core::abi::call_guest_function(env, invoke_fn, &mut regs, &[], stack_top);
+    }
+}
+
+fn hm_notif_default_center(env: &mut Environment, regs: &mut Regs, _receiver: GuestUSize, _sel: &str) {
+    let center = {
+        let objc = &mut crate::state(env).objc;
+        if objc.notif_center == 0 {
+            objc.notif_center = objc.alloc_object("NSNotificationCenter");
+        }
+        objc.notif_center
+    };
+    regs.set_ret_int(center);
+}
+
+fn hm_notif_add_observer(env: &mut Environment, regs: &mut Regs, _receiver: GuestUSize, _sel: &str) {
+    let (observer, sel_ptr, name_ptr, object) = (regs.x[2], regs.x[3], regs.x[4], regs.x[5]);
+    let selector = crate::state(env).objc.sel_name(sel_ptr);
+    let name = if name_ptr != 0 {
+        crate::state(env).objc.read_nsstring(name_ptr)
+    } else {
+        None
+    };
+    crate::state(env)
+        .objc
+        .notif_observers
+        .push(NotifObserver {
+            observer,
+            selector,
+            block: 0,
+            name,
+            object: if object != 0 { Some(object) } else { None },
+        });
+    regs.set_ret_int(0);
+}
+
+fn hm_notif_add_observer_block(
+    env: &mut Environment,
+    regs: &mut Regs,
+    _receiver: GuestUSize,
+    _sel: &str,
+) {
+    // -[NSNotificationCenter addObserverForName:object:queue:usingBlock:]
+    // returns an opaque token used with removeObserver:.
+    let (name_ptr, object, block) = (regs.x[2], regs.x[3], regs.x[5]);
+    let name = if name_ptr != 0 {
+        crate::state(env).objc.read_nsstring(name_ptr)
+    } else {
+        None
+    };
+    let token = crate::state(env).objc.alloc_object("NSObject");
+    crate::state(env)
+        .objc
+        .notif_observers
+        .push(NotifObserver {
+            observer: token,
+            selector: String::new(),
+            block,
+            name,
+            object: if object != 0 { Some(object) } else { None },
+        });
+    regs.set_ret_int(token);
+}
+
+fn hm_notif_remove_observer(env: &mut Environment, regs: &mut Regs, _receiver: GuestUSize, sel: &str) {
+    let observer = regs.x[2];
+    let (name, object) = if sel.starts_with("removeObserver:name:object:") {
+        let n = if regs.x[3] != 0 {
+            crate::state(env).objc.read_nsstring(regs.x[3])
+        } else {
+            None
+        };
+        (n, if regs.x[4] != 0 { Some(regs.x[4]) } else { None })
+    } else {
+        (None, None)
+    };
+    let objc = &mut crate::state(env).objc;
+    objc.notif_observers.retain(|o| {
+        !(o.observer == observer
+            && name.as_deref().is_none_or(|n| o.name.as_deref() == Some(n))
+            && object.is_none_or(|ob| o.object == Some(ob)))
+    });
+    regs.set_ret_int(0);
+}
+
+fn hm_notif_post(env: &mut Environment, regs: &mut Regs, _receiver: GuestUSize, sel: &str) {
+    if sel.starts_with("postNotification:") {
+        let notif = regs.x[2];
+        let data = crate::state(env).objc.notif_data.get(&notif).cloned();
+        if let Some(data) = data {
+            post_local_notification(env, &data.name_text, data.object, data.user_info);
+        }
+        regs.set_ret_int(0);
+        return;
+    }
+    let name = if regs.x[2] != 0 {
+        crate::state(env).objc.read_nsstring(regs.x[2]).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let object = regs.x[3];
+    let user_info = regs.x[4];
+    post_local_notification(env, &name, object, user_info);
+    regs.set_ret_int(0);
+}
+
+fn hm_notif_name(env: &mut Environment, regs: &mut Regs, receiver: GuestUSize, _sel: &str) {
+    let name = crate::state(env)
+        .objc
+        .notif_data
+        .get(&receiver)
+        .map(|d| d.name)
+        .unwrap_or(0);
+    regs.set_ret_int(name);
+}
+
+fn hm_notif_object(env: &mut Environment, regs: &mut Regs, receiver: GuestUSize, _sel: &str) {
+    let obj = crate::state(env)
+        .objc
+        .notif_data
+        .get(&receiver)
+        .map(|d| d.object)
+        .unwrap_or(0);
+    regs.set_ret_int(obj);
+}
+
+fn hm_notif_user_info(env: &mut Environment, regs: &mut Regs, receiver: GuestUSize, _sel: &str) {
+    let info = crate::state(env)
+        .objc
+        .notif_data
+        .get(&receiver)
+        .map(|d| d.user_info)
+        .unwrap_or(0);
+    regs.set_ret_int(info);
+}
+
+fn hm_notif_description(env: &mut Environment, regs: &mut Regs, receiver: GuestUSize, _sel: &str) {
+    let text = crate::state(env)
+        .objc
+        .notif_data
+        .get(&receiver)
+        .map(|d| format!("<NSNotification: {}>", d.name_text))
+        .unwrap_or_else(|| "<NSNotification>".to_string());
+    let s = crate::state(env).objc.alloc_nsstring(&text);
+    regs.set_ret_int(s);
+}
+
 fn hm_nsobject_alloc(env: &mut Environment, regs: &mut Regs, receiver: GuestUSize, _sel: &str) {
     let class_name = crate::state(env)
         .objc
@@ -2814,6 +3052,42 @@ pub fn init(env: &mut Environment) {
     objc.add_class_method("NSObject", "new", MethodImp::Host(hm_nsobject_new));
     objc.add_class_method("NSObject", "class", MethodImp::Host(hm_nsobject_self));
     objc.add_class_method("NSObject", "self", MethodImp::Host(hm_nsobject_self));
+    // NSNotificationCenter: selector-based observation + posting. Engine
+    // boot gates (Unity, Cocos, ad/analytics SDKs) commonly wait on
+    // UIApplication lifecycle *notifications*, not delegate callbacks.
+    objc.add_class_method(
+        "NSNotificationCenter",
+        "defaultCenter",
+        MethodImp::Host(hm_notif_default_center),
+    );
+    for sel in [
+        "addObserver:selector:name:object:",
+        "addObserverForName:object:queue:usingBlock:",
+        "removeObserver:",
+        "removeObserver:name:object:",
+        "postNotificationName:object:",
+        "postNotificationName:object:userInfo:",
+        "postNotification:",
+    ] {
+        let imp = if sel.starts_with("addObserverForName") {
+            hm_notif_add_observer_block as HostMethod
+        } else if sel.starts_with("addObserver") {
+            hm_notif_add_observer as HostMethod
+        } else if sel.starts_with("removeObserver") {
+            hm_notif_remove_observer as HostMethod
+        } else {
+            hm_notif_post as HostMethod
+        };
+        objc.add_instance_method("NSNotificationCenter", sel, MethodImp::Host(imp));
+    }
+    for (sel, imp) in [
+        ("name", hm_notif_name as HostMethod),
+        ("object", hm_notif_object as HostMethod),
+        ("userInfo", hm_notif_user_info as HostMethod),
+        ("description", hm_notif_description as HostMethod),
+    ] {
+        objc.add_instance_method("NSNotification", sel, MethodImp::Host(imp));
+    }
     objc.add_instance_method("NSObject", "init", MethodImp::Host(hm_nsobject_init));
     objc.add_instance_method("NSObject", "self", MethodImp::Host(hm_nsobject_self));
     objc.add_instance_method("NSObject", "class", MethodImp::Host(hm_nsobject_class));
@@ -3004,5 +3278,130 @@ mod protocol_tests {
         regs.x[1] = protocol;
         s_class_conformsToProtocol(&mut env, &mut regs);
         assert_eq!(regs.x[0], 1);
+    }
+}
+
+#[cfg(test)]
+mod notif_tests {
+    use super::*;
+    use i2d64_core::settings::Settings;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    // Per-test counters: the module statics are process-wide and the tests
+    // run in parallel threads.
+    static PINGED_A: AtomicU32 = AtomicU32::new(0);
+    static SEEN_NAME_A: AtomicU32 = AtomicU32::new(0);
+    static PINGED_B: AtomicU32 = AtomicU32::new(0);
+
+    fn ping_into(counter: &AtomicU32, seen: Option<&AtomicU32>, env: &mut Environment, regs: &Regs) {
+        let note = regs.x[2];
+        let name = crate::state(env)
+            .objc
+            .notif_data
+            .get(&note)
+            .map(|d| d.name_text.clone())
+            .unwrap_or_default();
+        if name == "UIApplicationDidBecomeActiveNotification" {
+            if let Some(s) = seen {
+                s.store(1, Ordering::SeqCst);
+            }
+        }
+        counter.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn hm_test_ping_a(env: &mut Environment, regs: &mut Regs, receiver: GuestUSize, _sel: &str) {
+        ping_into(&PINGED_A, Some(&SEEN_NAME_A), env, regs);
+        let _ = receiver;
+        regs.set_ret_int(0);
+    }
+
+    fn hm_test_ping_b(env: &mut Environment, regs: &mut Regs, receiver: GuestUSize, _sel: &str) {
+        ping_into(&PINGED_B, None, env, regs);
+        let _ = receiver;
+        regs.set_ret_int(0);
+    }
+
+    #[test]
+    fn lifecycle_notification_reaches_selector_observer() {
+        let mut env = Environment::new(Settings::default());
+        env.ensure_host_pool(0x6000_0000).expect("trampoline pool");
+        crate::register_all(&mut env);
+
+        PINGED_A.store(0, Ordering::SeqCst);
+        SEEN_NAME_A.store(0, Ordering::SeqCst);
+
+        // Observer target with a host "ping:" method.
+        crate::state(&mut env)
+            .objc
+            .add_instance_method("TestTarget", "ping:", MethodImp::Host(hm_test_ping_a));
+        let target = crate::state(&mut env).objc.alloc_object("TestTarget");
+
+        // addObserver:selector:name:object: through the real handler.
+        let sel_ptr = crate::state(&mut env).objc.intern_sel("ping:");
+        let name = crate::state(&mut env)
+            .objc
+            .alloc_nsstring("UIApplicationDidBecomeActiveNotification");
+        let mut regs = Regs::new();
+        regs.x[2] = target;
+        regs.x[3] = sel_ptr;
+        regs.x[4] = name;
+        regs.x[5] = 0;
+        hm_notif_add_observer(&mut env, &mut regs, 0, "");
+        assert_eq!(crate::state(&mut env).objc.notif_observers.len(), 1);
+
+        // A different notification must NOT reach this observer.
+        post_local_notification(&mut env, "UIApplicationDidEnterBackgroundNotification", 0, 0);
+        assert_eq!(PINGED_A.load(Ordering::SeqCst), 0);
+
+        // The observed notification must.
+        post_local_notification(&mut env, "UIApplicationDidBecomeActiveNotification", 0, 0);
+        assert_eq!(PINGED_A.load(Ordering::SeqCst), 1);
+        assert_eq!(SEEN_NAME_A.load(Ordering::SeqCst), 1);
+
+        // removeObserver: clears it.
+        let mut regs = Regs::new();
+        regs.x[2] = target;
+        hm_notif_remove_observer(&mut env, &mut regs, 0, "removeObserver:");
+        post_local_notification(&mut env, "UIApplicationDidBecomeActiveNotification", 0, 0);
+        assert_eq!(PINGED_A.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn default_center_singleton_and_post_via_handler() {
+        let mut env = Environment::new(Settings::default());
+        env.ensure_host_pool(0x6000_0000).expect("trampoline pool");
+        crate::register_all(&mut env);
+
+        let mut regs = Regs::new();
+        hm_notif_default_center(&mut env, &mut regs, 0, "defaultCenter");
+        let center_a = regs.x[0];
+        assert!(center_a != 0);
+        let mut regs = Regs::new();
+        hm_notif_default_center(&mut env, &mut regs, 0, "defaultCenter");
+        assert_eq!(regs.x[0], center_a);
+
+        // postNotificationName:object: through the handler drives observers.
+        PINGED_B.store(0, Ordering::SeqCst);
+        crate::state(&mut env)
+            .objc
+            .add_instance_method("TestTarget", "ping:", MethodImp::Host(hm_test_ping_b));
+        let target = crate::state(&mut env).objc.alloc_object("TestTarget");
+        let sel_ptr = crate::state(&mut env).objc.intern_sel("ping:");
+        let mut regs = Regs::new();
+        regs.x[2] = target;
+        regs.x[3] = sel_ptr;
+        regs.x[4] = 0;
+        regs.x[5] = 0;
+        hm_notif_add_observer(&mut env, &mut regs, 0, "");
+
+        let name = crate::state(&mut env)
+            .objc
+            .alloc_nsstring("UIApplicationDidBecomeActiveNotification");
+        let mut regs = Regs::new();
+        regs.x[2] = name;
+        regs.x[3] = 0;
+        regs.x[4] = 0;
+        hm_notif_post(&mut env, &mut regs, center_a, "postNotificationName:object:");
+        assert_eq!(PINGED_B.load(Ordering::SeqCst), 1);
     }
 }
