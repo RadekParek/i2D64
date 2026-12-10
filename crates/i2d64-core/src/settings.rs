@@ -30,6 +30,13 @@ pub struct DeviceModel {
     pub native_pixels: (u32, u32),
 }
 
+/// How many `abort()` calls a run may ignore before it is stopped.
+///
+/// Each ignored abort returns into a frame that assumed `abort()` would
+/// never come back, so the budget is deliberately small: enough to let
+/// a third-party SDK's startup check pass, not enough to spin forever.
+pub const ABORT_RETURN_LIMIT: u32 = 8;
+
 /// Devices the user can pick. Ordered roughly newest first; the first
 /// entry is the default.
 pub const DEVICE_MODELS: &[DeviceModel] = &[
@@ -421,6 +428,16 @@ pub struct Settings {
     /// guest draws GL. Fixes games whose overlays/dialogs disappear behind
     /// the GL layer; costs fill-rate, so it is off by default.
     pub force_composition: bool,
+    /// Keep running when the guest calls `abort()` instead of stopping.
+    ///
+    /// `abort()` is `noreturn`, so the guest's stack frame after the
+    /// call is only "safe" for the callers that treat it as a guard
+    /// (`if (!cond) abort();`). Returning is therefore a gamble: many
+    /// apps are fine because the abort came from a third-party SDK's
+    /// startup check, and some fall over a few instructions later.
+    /// To keep the gamble bounded, the run is stopped with a report
+    /// after [ABORT_RETURN_LIMIT] ignored aborts.
+    pub ignore_guest_abort: bool,
 }
 
 impl Default for Settings {
@@ -450,6 +467,7 @@ impl Default for Settings {
             graphics_backend: "vulkan".to_string(),
             software_rendering: false,
             force_composition: false,
+            ignore_guest_abort: false,
         }
     }
 }
@@ -511,6 +529,9 @@ impl Settings {
         if let Some(v) = overrides.crash_reports_enabled {
             self.crash_reports_enabled = v;
         }
+        if let Some(v) = overrides.ignore_guest_abort {
+            self.ignore_guest_abort = v;
+        }
     }
 }
 
@@ -527,6 +548,7 @@ pub struct SettingsOverrides {
     pub unimplemented_behavior: Option<UnimplementedBehavior>,
     pub auto_stub: Option<bool>,
     pub crash_reports_enabled: Option<bool>,
+    pub ignore_guest_abort: Option<bool>,
 }
 
 impl fmt::Display for OutputScaling {

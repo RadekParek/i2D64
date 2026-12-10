@@ -1,3 +1,17 @@
+## Round 58 — guest abort() policy (contributed by KlugKlugTG)
+
+- `Settings::ignore_guest_abort` (Settings → EXECUTION → "Ignore guest abort()"):
+  a guest `abort()` or `raise(SIGABRT)` is logged and returned from instead of
+  ending the session, so a third-party SDK's startup check no longer closes a
+  game that is otherwise playable. Bounded by `ABORT_RETURN_LIMIT` (8 per run)
+  because `abort()` is `noreturn` — the caller resumes in a state it considers
+  impossible, and the run is stopped with a report once the budget is spent
+  (originally reported with Bad Piggies). Off by default, so nothing changes
+  unless the player opts in. Adopted from KlugKlugTG's commit `2d3b17a` and
+  merged onto the current 13-argument settings pipeline and settings UI; the
+  session's abort diagnostics (frame walk + argument dumps) are preserved and
+  run before the ignore/report decision.
+
 ## Round 57 — Minecraft mid-game crashes and freezes: dead-initializer recovery + throw-site coverage guard
 
 R57 tackles the user report "games like minecraft 1.17.0 or 0.10.4 crash mid gameplay or just like freeze or get stucked" - two concrete mechanisms, both fixed with tests:

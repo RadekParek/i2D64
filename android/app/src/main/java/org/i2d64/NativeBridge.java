@@ -135,12 +135,13 @@ public final class NativeBridge {
                                       String language, int ramLimitMb, String graphicsBackend,
                                       boolean softwareRendering,
                                       boolean forceComposition,
-                                      int renderWidth, int renderHeight) {
+                                      int renderWidth, int renderHeight,
+                                      boolean ignoreAbort) {
         if (!LOADED) return "";
         try {
             return nativeApplySettings(deviceId, autoStub, logging, renderScale, networkAccess,
                     language, ramLimitMb, graphicsBackend, softwareRendering,
-                    forceComposition, renderWidth, renderHeight);
+                    forceComposition, renderWidth, renderHeight, ignoreAbort);
         } catch (Throwable t) {
             return "";
         }
@@ -335,7 +336,8 @@ public final class NativeBridge {
             String deviceId, boolean autoStub, String logging, double renderScale, boolean networkAccess,
             String language, int ramLimitMb, String graphicsBackend, boolean softwareRendering,
             boolean forceComposition,
-            int renderWidth, int renderHeight);
+            int renderWidth, int renderHeight,
+            boolean ignoreAbort);
 
     public static native void nativeSetDisplayRefreshRate(boolean vsync, int refreshRateHz);
     private static native void nativeSetUncappedFps(boolean uncapped);

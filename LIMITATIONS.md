@@ -48,6 +48,11 @@ clearly — nothing silently fakes success (unless the opt-in
   with a guest handler installed log a warning and drop the signal;
   default-action fatal signals terminate the guest with
   `128 + signo` (SIGABRT writes a crash report instead).
+- `Settings::ignore_guest_abort` turns `abort()` and a default-action
+  SIGABRT into a logged, budgeted no-op (`ABORT_RETURN_LIMIT` per run,
+  8 by default) instead of ending the session. The guest resumes in a
+  frame that assumed `abort()` never returns, so it can fall over a few
+  instructions later; the budget bounds that gamble, it does not remove it.
 - Byte-range record locking (`F_GETLK`/`F_SETLK`) returns ENOSYS.
 - `sigsuspend` returns EINTR immediately (no signal can wake it).
 
