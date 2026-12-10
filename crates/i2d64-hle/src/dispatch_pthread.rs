@@ -63,6 +63,10 @@ pub struct DispatchPthreadState {
     /// `basic_ostream` operators can resolve an ostream's streambuf.
     stream_ios: Vec<(u64, u64)>,
     thread_priorities: HashMap<u64, i32>,
+    /// Shadow state for `pthread_attr_t` objects, keyed by the caller's
+    /// attr pointer (Darwin's attr is an opaque value struct the guest
+    /// owns; we track the fields games read back).
+    pthread_attrs: HashMap<u64, PthreadAttr>,
     cancellation_state: i32,
 }
 
@@ -91,6 +95,7 @@ impl DispatchPthreadState {
             groups: HashMap::new(),
             stream_ios: Vec::new(),
             thread_priorities: HashMap::from([(MAIN_PTHREAD, DEFAULT_PRIORITY)]),
+            pthread_attrs: HashMap::new(),
             cancellation_state: 0,
         }
     }
@@ -1037,6 +1042,221 @@ pub fn s_pthread_get_stackaddr_np(env: &mut Environment, regs: &mut Regs) {
 
 pub fn s_pthread_get_stacksize_np(_env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(8 * 1024 * 1024);
+}
+
+/// Tracked `pthread_attr_t` fields (games set them, read them back, and
+/// hand them to `pthread_create`).
+#[derive(Clone, Copy)]
+pub struct PthreadAttr {
+    pub stacksize: u64,
+    pub stackaddr: u64,
+    pub guardsize: u64,
+    pub detachstate: i32,
+    pub schedpolicy: i32,
+    pub priority: i32,
+    pub inheritsched: i32,
+    pub scope: i32,
+    pub qos_class: u32,
+    pub qos_relative: i32,
+}
+
+impl Default for PthreadAttr {
+    fn default() -> Self {
+        // Defaults match Darwin secondary threads: 8 MiB stack (the value
+        // pthread_get_stacksize_np reports), 4 KiB guard, joinable.
+        PthreadAttr {
+            stacksize: 8 * 1024 * 1024,
+            stackaddr: 0,
+            guardsize: 4096,
+            detachstate: 1, // PTHREAD_CREATE_JOINABLE
+            schedpolicy: 2, // SCHED_OTHER
+            priority: 0,
+            inheritsched: 2, // PTHREAD_INHERIT_SCHED? default explicit=1; use 1
+            scope: 1,        // PTHREAD_SCOPE_SYSTEM? Darwin uses PROCESS=2; use 2
+            qos_class: 0x15, // QOS_CLASS_UTILITY-ish default (0x19 = default)
+            qos_relative: 0,
+        }
+    }
+}
+
+fn pthread_attr(env: &mut Environment, addr: u64) -> &mut PthreadAttr {
+    let s = &mut crate::state(env).dispatch;
+    if !s.pthread_attrs.contains_key(&addr) {
+        s.pthread_attrs.insert(addr, PthreadAttr::default());
+    }
+    s.pthread_attrs.get_mut(&addr).unwrap()
+}
+
+pub fn s_pthread_attr_init(env: &mut Environment, regs: &mut Regs) {
+    let addr = regs.x[0];
+    if addr == 0 {
+        regs.set_ret_i32(i2d64_core::memory::DARWIN_EINVAL);
+        return;
+    }
+    *pthread_attr(env, addr) = PthreadAttr::default();
+    // Real _PTHREAD_ATTR_SIG so guest code that sanity-checks the opaque
+    // struct sees a valid attribute object.
+    unsafe { crate::guest_write_u64(addr, 0x5448_4741) };
+    regs.set_ret_int(0);
+}
+
+pub fn s_pthread_attr_destroy(env: &mut Environment, regs: &mut Regs) {
+    crate::state(env).dispatch.pthread_attrs.remove(&regs.x[0]);
+    regs.set_ret_int(0);
+}
+
+macro_rules! attr_get_u64 {
+    ($name:ident, $field:ident) => {
+        pub fn $name(env: &mut Environment, regs: &mut Regs) {
+            let value = pthread_attr(env, regs.x[0]).$field;
+            let out = regs.x[1];
+            if out != 0 {
+                unsafe { crate::guest_write_u64(out, value) };
+            }
+            regs.set_ret_int(0);
+        }
+    };
+}
+
+macro_rules! attr_set_u64 {
+    ($name:ident, $field:ident) => {
+        pub fn $name(env: &mut Environment, regs: &mut Regs) {
+            pthread_attr(env, regs.x[0]).$field = regs.x[1];
+            regs.set_ret_int(0);
+        }
+    };
+}
+
+macro_rules! attr_get_i32 {
+    ($name:ident, $field:ident) => {
+        pub fn $name(env: &mut Environment, regs: &mut Regs) {
+            let value = pthread_attr(env, regs.x[0]).$field;
+            let out = regs.x[1];
+            if out != 0 {
+                unsafe { crate::guest_write_u64(out, value as u32 as u64) };
+            }
+            regs.set_ret_int(0);
+        }
+    };
+}
+
+macro_rules! attr_set_i32 {
+    ($name:ident, $field:ident) => {
+        pub fn $name(env: &mut Environment, regs: &mut Regs) {
+            pthread_attr(env, regs.x[0]).$field = regs.x[1] as i32;
+            regs.set_ret_int(0);
+        }
+    };
+}
+
+attr_get_u64!(s_pthread_attr_getstacksize, stacksize);
+attr_set_u64!(s_pthread_attr_setstacksize, stacksize);
+attr_get_u64!(s_pthread_attr_getstackaddr, stackaddr);
+attr_set_u64!(s_pthread_attr_setstackaddr, stackaddr);
+attr_get_u64!(s_pthread_attr_getguardsize, guardsize);
+attr_set_u64!(s_pthread_attr_setguardsize, guardsize);
+attr_get_i32!(s_pthread_attr_getdetachstate, detachstate);
+attr_set_i32!(s_pthread_attr_setdetachstate, detachstate);
+attr_get_i32!(s_pthread_attr_getschedpolicy, schedpolicy);
+attr_set_i32!(s_pthread_attr_setschedpolicy, schedpolicy);
+attr_get_i32!(s_pthread_attr_getinheritsched, inheritsched);
+attr_set_i32!(s_pthread_attr_setinheritsched, inheritsched);
+attr_get_i32!(s_pthread_attr_getscope, scope);
+attr_set_i32!(s_pthread_attr_setscope, scope);
+
+pub fn s_pthread_attr_getschedparam(env: &mut Environment, regs: &mut Regs) {
+    let priority = pthread_attr(env, regs.x[0]).priority;
+    let out = regs.x[1]; // struct sched_param { int sched_priority; }
+    if out != 0 {
+        unsafe { crate::guest_write_u64(out, priority as u32 as u64) };
+    }
+    regs.set_ret_int(0);
+}
+
+pub fn s_pthread_attr_setschedparam(env: &mut Environment, regs: &mut Regs) {
+    let out = regs.x[1];
+    let priority = if out != 0 {
+        unsafe { crate::guest_read_u64(out) as i64 as i32 }
+    } else {
+        0
+    };
+    pthread_attr(env, regs.x[0]).priority = priority;
+    regs.set_ret_int(0);
+}
+
+pub fn s_pthread_attr_get_qos_class_np(env: &mut Environment, regs: &mut Regs) {
+    let attr = pthread_attr(env, regs.x[0]);
+    let (qos, relative) = (attr.qos_class, attr.qos_relative);
+    if regs.x[1] != 0 {
+        unsafe { crate::guest_write_u64(regs.x[1], qos as u64) };
+    }
+    if regs.x[2] != 0 {
+        unsafe { crate::guest_write_u64(regs.x[2], relative as u32 as u64) };
+    }
+    regs.set_ret_int(0);
+}
+
+pub fn s_pthread_attr_set_qos_class_np(env: &mut Environment, regs: &mut Regs) {
+    let attr = pthread_attr(env, regs.x[0]);
+    attr.qos_class = regs.x[1] as u32;
+    attr.qos_relative = regs.x[2] as i32;
+    regs.set_ret_int(0);
+}
+
+pub fn s_pthread_attr_setstack(env: &mut Environment, regs: &mut Regs) {
+    let attr = pthread_attr(env, regs.x[0]);
+    attr.stackaddr = regs.x[1];
+    attr.stacksize = regs.x[2];
+    regs.set_ret_int(0);
+}
+
+/// Condvar attribute clock selection (games that want CLOCK_MONOTONIC
+/// condition variables register it here).
+pub fn s_pthread_condattr_init(env: &mut Environment, regs: &mut Regs) {
+    let s = &mut crate::state(env).dispatch;
+    s.pthread_attrs.entry(regs.x[0]).or_default();
+    // Reuse the attr map's qos slot to store the clock id (0 = realtime).
+    if let Some(a) = s.pthread_attrs.get_mut(&regs.x[0]) {
+        a.qos_class = 0;
+    }
+    regs.set_ret_int(0);
+}
+
+pub fn s_pthread_condattr_destroy(env: &mut Environment, regs: &mut Regs) {
+    crate::state(env).dispatch.pthread_attrs.remove(&regs.x[0]);
+    regs.set_ret_int(0);
+}
+
+pub fn s_pthread_condattr_setclock(env: &mut Environment, regs: &mut Regs) {
+    let clock = regs.x[1];
+    let s = &mut crate::state(env).dispatch;
+    let a = s.pthread_attrs.entry(regs.x[0]).or_default();
+    a.qos_class = clock as u32;
+    regs.set_ret_int(0);
+}
+
+pub fn s_pthread_condattr_getclock(env: &mut Environment, regs: &mut Regs) {
+    let clock = crate::state(env)
+        .dispatch
+        .pthread_attrs
+        .get(&regs.x[0])
+        .map(|a| a.qos_class)
+        .unwrap_or(0);
+    if regs.x[1] != 0 {
+        unsafe { crate::guest_write_u64(regs.x[1], clock as u64) };
+    }
+    regs.set_ret_int(0);
+}
+
+pub fn s_pthread_atfork(_env: &mut Environment, regs: &mut Regs) {
+    // The emulator never forks; accept and record nothing.
+    regs.set_ret_int(0);
+}
+
+pub fn s_pthread_cancel(_env: &mut Environment, regs: &mut Regs) {
+    // Cooperative-only cancellation: real thread teardown is not
+    // emulated, but the call must succeed so callers proceed.
+    regs.set_ret_int(0);
 }
 
 pub fn s_pthread_mach_thread_np(_env: &mut Environment, regs: &mut Regs) {
@@ -4471,13 +4691,35 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
         ("pthread_cond_destroy", s_pthread_ok),
         ("pthread_condattr_init", s_pthread_ok),
         ("pthread_condattr_destroy", s_pthread_ok),
-        ("pthread_attr_init", s_pthread_ok),
-        ("pthread_attr_setstacksize", s_pthread_ok),
-        ("pthread_attr_getstacksize", s_pthread_ok),
-        ("pthread_attr_setdetachstate", s_pthread_ok),
-        ("pthread_attr_setschedparam", s_pthread_ok),
-        ("pthread_attr_setschedpolicy", s_pthread_ok),
-        ("pthread_attr_destroy", s_pthread_ok),
+        ("pthread_condattr_init", s_pthread_condattr_init),
+        ("pthread_condattr_destroy", s_pthread_condattr_destroy),
+        ("pthread_condattr_setclock", s_pthread_condattr_setclock),
+        ("pthread_condattr_getclock", s_pthread_condattr_getclock),
+        ("pthread_atfork", s_pthread_atfork),
+        ("pthread_cancel", s_pthread_cancel),
+        ("pthread_getschedparam", s_pthread_getschedparam),
+        ("pthread_setschedparam", s_pthread_setschedparam),
+        ("pthread_attr_init", s_pthread_attr_init),
+        ("pthread_attr_destroy", s_pthread_attr_destroy),
+        ("pthread_attr_getstacksize", s_pthread_attr_getstacksize),
+        ("pthread_attr_setstacksize", s_pthread_attr_setstacksize),
+        ("pthread_attr_getstackaddr", s_pthread_attr_getstackaddr),
+        ("pthread_attr_setstackaddr", s_pthread_attr_setstackaddr),
+        ("pthread_attr_getguardsize", s_pthread_attr_getguardsize),
+        ("pthread_attr_setguardsize", s_pthread_attr_setguardsize),
+        ("pthread_attr_getdetachstate", s_pthread_attr_getdetachstate),
+        ("pthread_attr_setdetachstate", s_pthread_attr_setdetachstate),
+        ("pthread_attr_getschedpolicy", s_pthread_attr_getschedpolicy),
+        ("pthread_attr_setschedpolicy", s_pthread_attr_setschedpolicy),
+        ("pthread_attr_getschedparam", s_pthread_attr_getschedparam),
+        ("pthread_attr_setschedparam", s_pthread_attr_setschedparam),
+        ("pthread_attr_getinheritsched", s_pthread_attr_getinheritsched),
+        ("pthread_attr_setinheritsched", s_pthread_attr_setinheritsched),
+        ("pthread_attr_getscope", s_pthread_attr_getscope),
+        ("pthread_attr_setscope", s_pthread_attr_setscope),
+        ("pthread_attr_get_qos_class_np", s_pthread_attr_get_qos_class_np),
+        ("pthread_attr_set_qos_class_np", s_pthread_attr_set_qos_class_np),
+        ("pthread_attr_setstack", s_pthread_attr_setstack),
         ("pthread_get_stackaddr_np", s_pthread_get_stackaddr_np),
         ("pthread_getschedparam", s_pthread_getschedparam),
         ("pthread_setcancelstate", s_pthread_setcancelstate),
@@ -6149,5 +6391,93 @@ mod threadid_tests {
         regs.x[1] = out;
         s_pthread_threadid_np(&mut env, &mut regs);
         assert_eq!(unsafe { crate::guest_read_u64(out) }, 0x7000_0442);
+    }
+}
+
+#[cfg(test)]
+mod attr_tests {
+    use super::*;
+    use i2d64_core::settings::Settings;
+
+    #[test]
+    fn attr_getset_roundtrip_and_outparams() {
+        let mut env = Environment::new(Settings::default());
+        env.ensure_host_pool(0x6000_0000).expect("trampoline pool");
+        let attr = guest_malloc(64).to_bits();
+        let out = guest_malloc(8).to_bits();
+
+        let mut regs = Regs::new();
+        regs.x[0] = attr;
+        s_pthread_attr_init(&mut env, &mut regs);
+        assert_eq!(regs.x[0], 0);
+
+        // The Minecraft crash shape: getguardsize writes the out param.
+        let mut regs = Regs::new();
+        regs.x[0] = attr;
+        regs.x[1] = out;
+        s_pthread_attr_getguardsize(&mut env, &mut regs);
+        assert_eq!(regs.x[0], 0);
+        assert_eq!(unsafe { crate::guest_read_u64(out) }, 4096);
+
+        // setstacksize -> getstacksize roundtrip.
+        let mut regs = Regs::new();
+        regs.x[0] = attr;
+        regs.x[1] = 0x80_0000; // 8 MiB like the Minecraft report
+        s_pthread_attr_setstacksize(&mut env, &mut regs);
+        let mut regs = Regs::new();
+        regs.x[0] = attr;
+        regs.x[1] = out;
+        s_pthread_attr_getstacksize(&mut env, &mut regs);
+        assert_eq!(unsafe { crate::guest_read_u64(out) }, 0x80_0000);
+
+        // guardsize set/get.
+        let mut regs = Regs::new();
+        regs.x[0] = attr;
+        regs.x[1] = 16 * 1024;
+        s_pthread_attr_setguardsize(&mut env, &mut regs);
+        let mut regs = Regs::new();
+        regs.x[0] = attr;
+        regs.x[1] = out;
+        s_pthread_attr_getguardsize(&mut env, &mut regs);
+        assert_eq!(unsafe { crate::guest_read_u64(out) }, 16 * 1024);
+
+        // detachstate roundtrip.
+        let mut regs = Regs::new();
+        regs.x[0] = attr;
+        regs.x[1] = 2; // PTHREAD_CREATE_DETACHED
+        s_pthread_attr_setdetachstate(&mut env, &mut regs);
+        let mut regs = Regs::new();
+        regs.x[0] = attr;
+        regs.x[1] = out;
+        s_pthread_attr_getdetachstate(&mut env, &mut regs);
+        assert_eq!(unsafe { crate::guest_read_u64(out) }, 2);
+
+        // Unknown attr pointer still yields sane defaults (games that
+        // memset their own storage must not get garbage back).
+        let mut regs = Regs::new();
+        regs.x[0] = 0x7000_ABC0;
+        regs.x[1] = out;
+        s_pthread_attr_getguardsize(&mut env, &mut regs);
+        assert_eq!(unsafe { crate::guest_read_u64(out) }, 4096);
+    }
+
+    #[test]
+    fn condattr_clock_roundtrip() {
+        let mut env = Environment::new(Settings::default());
+        env.ensure_host_pool(0x6000_0000).expect("trampoline pool");
+        let attr = guest_malloc(64).to_bits();
+        let out = guest_malloc(8).to_bits();
+        let mut regs = Regs::new();
+        regs.x[0] = attr;
+        s_pthread_condattr_init(&mut env, &mut regs);
+        let mut regs = Regs::new();
+        regs.x[0] = attr;
+        regs.x[1] = 6; // CLOCK_MONOTONIC
+        s_pthread_condattr_setclock(&mut env, &mut regs);
+        let mut regs = Regs::new();
+        regs.x[0] = attr;
+        regs.x[1] = out;
+        s_pthread_condattr_getclock(&mut env, &mut regs);
+        assert_eq!(unsafe { crate::guest_read_u64(out) }, 6);
     }
 }
