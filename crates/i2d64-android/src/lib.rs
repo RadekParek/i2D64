@@ -1700,6 +1700,18 @@ pub extern "system" fn Java_org_i2d64_NativeBridge_nativeSetDisplayRefreshRate(
 }
 
 #[no_mangle]
+pub extern "system" fn Java_org_i2d64_NativeBridge_nativeSetUncappedFps(
+    _env: JNIEnv,
+    _class: JClass,
+    uncapped: jboolean,
+) {
+    let on = uncapped != 0;
+    let mut guard = settings_lock().lock().unwrap_or_else(|e| e.into_inner());
+    guard.uncapped_fps = on;
+    i2d64_hle::metal_vk::LIVE_UNCAPPED_FPS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[no_mangle]
 pub extern "system" fn Java_org_i2d64_NativeBridge_nativeApplySettings(
     mut env: JNIEnv,
     _class: JClass,

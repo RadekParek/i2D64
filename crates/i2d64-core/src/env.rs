@@ -363,6 +363,12 @@ pub struct Environment {
     pub exit_code: Mutex<Option<i32>>,
     /// Type-erased HLE state (i2d64-hle's `State`).
     pub hle_state: Option<Box<dyn Any + Send>>,
+    /// Safe-point hook invoked at every host dispatch (HLE attaches its
+    /// async signal pump here: guest signal handlers run between guest
+    /// calls, never in the middle of one).
+    pub dispatch_hook: Option<fn(&mut Environment)>,
+    /// Re-entrancy guard for [Self::dispatch_hook].
+    pub in_dispatch_hook: bool,
     /// The dispatch lock (see module docs).
     pub lock: Arc<ReentrantMutex>,
     worker_session: Option<Weak<GuestSession>>,
@@ -407,6 +413,8 @@ impl Environment {
             exit_requested: std::sync::atomic::AtomicBool::new(false),
             exit_code: Mutex::new(None),
             hle_state: None,
+            dispatch_hook: None,
+            in_dispatch_hook: false,
             lock: Arc::new(ReentrantMutex::new()),
             worker_session: None,
             app_name: String::new(),
@@ -520,6 +528,16 @@ impl Environment {
     }
 
     fn dispatch_locked(&mut self, index: u32, regs: &mut Regs) {
+        // Async signal delivery safe point: run queued guest handlers
+        // between guest calls (skipped while a handler is already running,
+        // so handlers execute with delivery blocked - like real sigmasks).
+        if let Some(hook) = self.dispatch_hook {
+            if !self.in_dispatch_hook {
+                self.in_dispatch_hook = true;
+                hook(self);
+                self.in_dispatch_hook = false;
+            }
+        }
         if index & PATCH_INDEX_TAG != 0 {
             let site_id = index & !PATCH_INDEX_TAG;
             self.dispatch_patch(site_id, regs);

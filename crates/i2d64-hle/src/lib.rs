@@ -76,6 +76,9 @@ impl State {
 pub fn state(env: &mut Environment) -> &mut State {
     if env.hle_opt::<State>().is_none() {
         env.set_hle_state(State::new());
+        // Async signal delivery: run queued guest handlers at every HLE
+        // dispatch safe point.
+        env.dispatch_hook = Some(crate::libc::pump_pending_signals);
     }
     env.hle::<State>()
 }

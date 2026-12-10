@@ -336,7 +336,7 @@ public final class LibraryScreen {
 
         String subText = e.bundleId.isEmpty() ? e.executable : e.bundleId;
         if (!e.version.isEmpty()) {
-            subText = subText + " • v" + e.version;
+            subText = subText + " (v" + e.version + ")";
         }
         if (!subText.isEmpty()) {
             TextView sub = Ui.subtitle(a, subText);
@@ -463,7 +463,7 @@ public final class LibraryScreen {
         });
         bar.addView(close);
 
-        TextView hdr = Ui.title(a, e.title + " • Log (" + e.displayArch() + ")", 15f);
+        TextView hdr = Ui.title(a, "Log: " + e.title + " (" + e.displayArch() + ")", 15f);
         hdr.setMaxLines(1);
         hdr.setEllipsize(TextUtils.TruncateAt.END);
         hdr.setPadding(Ui.dp(a, 10), 0, Ui.dp(a, 10), 0);
