@@ -14,7 +14,7 @@ use i2d64_core::dyld::lookup_symbol;
 use i2d64_core::env::Environment;
 use i2d64_core::mem::GuestUSize;
 use i2d64_core::memory::{guest_aligned_alloc, guest_free, guest_malloc, DARWIN_EINTR, DARWIN_EINVAL};
-use i2d64_log::log_dbg;
+use i2d64_log::{log_dbg, log_once};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -1003,6 +1003,7 @@ pub fn s_pthread_key_create(env: &mut Environment, regs: &mut Regs) {
     if key_ptr != 0 {
         unsafe { guest_write_u64(key_ptr, key) };
     }
+    log_once!("TLS key_create: key={key} (out {key_ptr:#x})");
     regs.set_ret_int(0);
 }
 
@@ -1017,6 +1018,7 @@ pub fn s_pthread_setspecific(env: &mut Environment, regs: &mut Regs) {
     let val = regs.arg_int(1);
     let thread = pthread_handle(env);
     crate::state(env).dispatch.tls_values.insert((thread, key), val);
+    log_once!("TLS set: key={key} ptr={val:#x} thread={thread:#x}");
     regs.set_ret_int(0);
 }
 
@@ -1029,6 +1031,12 @@ pub fn s_pthread_getspecific(env: &mut Environment, regs: &mut Regs) {
         .get(&(thread, key))
         .copied()
         .unwrap_or(0);
+    if val == 0 {
+        // NULL TLS lookups are the classic pre-abort signature (games
+        // abort when a per-thread context was never stored) - make the
+        // missing key and thread visible in the crash report.
+        log_once!("TLS miss: key={key} thread={thread:#x}");
+    }
     regs.set_ret_int(val);
 }
 

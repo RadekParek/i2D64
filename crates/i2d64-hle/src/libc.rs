@@ -1927,21 +1927,54 @@ fn s_bsearch(env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(0);
 }
 
-// ---- rand()/random(): Darwin's nonlinear additive-feedback generator ----
+// ---- rand()/random(): reproduced from Apple's open-source Libc ----
 //
-// On Darwin (Apple Libc, FreeBSD lineage) rand()/random() are the TYPE_3
-// "nonlinear additive feedback" generator: a 31-word state, two rotating
-// pointers, output ((state[f] += state[r]) >> 1) & 0x7fffffff. Games seed
-// it with srand()/srandom() and derive save-file obfuscation and crypto
-// keystreams from the exact sequence - data obfuscated at build time on
-// real Darwin only decodes with the identical algorithm (Angry Birds
-// Star Wars 2 registry/config blobs). Reproduces the canonical table
-// shared by FreeBSD rand.c and glibc random.c: srandom(1) yields
-// 1804289383, 846930886, 1681692777, ... (verified against the reference
-// implementation). rand()/random() share one state, as on Darwin.
+// Apple Libc (stdlib/FreeBSD/rand.c + random.c) ships TWO distinct
+// generators, and games derive save-file/crypto keystreams from the exact
+// sequences (Angry Birds Star Wars 2 decodes build-time-obfuscated blobs
+// with a rand()-derived stream - only the identical algorithm decodes
+// them):
+//
+// * rand()/srand()/rand_r(): the classic Berkeley do_rand() = Park-Miller
+//   MINSTD (x = 16807*x mod (2^31-1) via Schrage), default state 1,
+//   srand(x) = plain assignment, state 0 maps to 123459876.
+//   srand(1) -> 16807, 282475249, 1622650073, ... (verified).
+//
+// * random()/srandom()/initstate()/setstate(): the TYPE_3 nonlinear
+//   additive-feedback generator (31-word state, two rotating pointers,
+//   output ((state[f] += state[r]) >> 1) & 0x7fffffff) with the canonical
+//   table. srandom(1) -> 1804289383, 846930886, ... (verified).
 
 const RAND_DEG: usize = 31;
 const RAND_SEP: usize = 3;
+
+/// Apple do_rand(): Park-Miller MINSTD. State lives in `ctx` (u_long on
+/// Darwin; values always fit 31 bits).
+fn minstd_step(ctx: u64) -> u64 {
+    let mut x = if ctx == 0 { 123459876 } else { ctx };
+    let hi = x / 127773;
+    let lo = x % 127773;
+    let mut t = 16807 * lo as i64 - 2836 * hi as i64;
+    if t < 0 {
+        t += 0x7fffffff;
+    }
+    x = t as u64;
+    x
+}
+
+static MINSTD_STATE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn minstd_next() -> u64 {
+    use std::sync::atomic::Ordering;
+    let mut cur = MINSTD_STATE.load(Ordering::Relaxed);
+    loop {
+        let next = minstd_step(cur);
+        match MINSTD_STATE.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return next % 0x8000_0000,
+            Err(actual) => cur = actual,
+        }
+    }
+}
 
 struct BsdRand {
     /// [0] holds the type tag in the C layout; data words live at [1..32].
@@ -1989,7 +2022,12 @@ impl BsdRand {
     fn seed(&mut self, x: u32) {
         self.state[1] = x as i32;
         for i in 2..32 {
-            let prev = self.state[i - 1] as i64;
+            // Apple good_rand(): Schrage MINSTD with the 0 -> 123459876 case.
+            let mut prev = self.state[i - 1] as u32;
+            if prev == 0 {
+                prev = 123459876;
+            }
+            let prev = prev as i64;
             let hi = prev / 127773;
             let lo = prev % 127773;
             let mut t = 16807 * lo - 2836 * hi;
@@ -2028,11 +2066,25 @@ fn with_bsd_rand<T>(f: impl FnOnce(&mut BsdRand) -> T) -> T {
 }
 
 fn s_rand(_env: &mut Environment, regs: &mut Regs) {
-    regs.set_ret_i64(with_bsd_rand(|r| r.step()) as i64);
+    regs.set_ret_i64(minstd_next() as i64);
 }
 fn s_srand(_env: &mut Environment, regs: &mut Regs) {
-    let seed = regs.arg_u32(0);
+    let seed = regs.arg_u32(0) as u64;
+    MINSTD_STATE.store(seed, std::sync::atomic::Ordering::Relaxed);
+}
+/// `void sranddev(void)` - seed rand() from the entropy source.
+fn s_sranddev(_env: &mut Environment, regs: &mut Regs) {
+    let b = arc4_bytes(4);
+    let seed = u32::from_le_bytes(b[0..4].try_into().unwrap()) as u64;
+    MINSTD_STATE.store(seed, std::sync::atomic::Ordering::Relaxed);
+    regs.set_ret_int(0);
+}
+/// `void srandomdev(void)` - seed random() from the entropy source.
+fn s_srandomdev(_env: &mut Environment, regs: &mut Regs) {
+    let b = arc4_bytes(4);
+    let seed = u32::from_le_bytes(b[0..4].try_into().unwrap());
     with_bsd_rand(|r| r.seed(seed));
+    regs.set_ret_int(0);
 }
 fn s_random(_env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_i64(with_bsd_rand(|r| r.step()) as i64);
@@ -2042,7 +2094,7 @@ fn s_srandom(_env: &mut Environment, regs: &mut Regs) {
     with_bsd_rand(|r| r.seed(seed));
 }
 
-/// `int rand_r(unsigned *seed)` - the POSIX re-entrant LCG.
+/// `int rand_r(unsigned *seed)` - Apple's rand_r = do_rand on the cell.
 fn s_rand_r(_env: &mut Environment, regs: &mut Regs) {
     let seed_ptr = regs.arg_int(0);
     if seed_ptr < 0x1000 {
@@ -2050,10 +2102,10 @@ fn s_rand_r(_env: &mut Environment, regs: &mut Regs) {
         return;
     }
     // SAFETY: caller-provided unsigned seed cell.
-    let mut seed = unsafe { crate::guest_read_u32(seed_ptr) };
-    seed = seed.wrapping_mul(1103515245).wrapping_add(12345);
-    unsafe { crate::guest_write_u32(seed_ptr, seed) };
-    regs.set_ret_i64(((seed >> 16) & 0x7fff) as i64);
+    let seed = unsafe { crate::guest_read_u32(seed_ptr) } as u64;
+    let next = minstd_step(seed);
+    unsafe { crate::guest_write_u32(seed_ptr, next as u32) };
+    regs.set_ret_i64((next % 0x8000_0000) as i64);
 }
 
 /// `char *initstate(unsigned seed, char *state, size_t size)` - BSD
@@ -11505,6 +11557,8 @@ pub fn register(table: &mut Vec<(&'static str, HostFn)>) {
     table.push(("raise", s_raise));
     table.push(("rand", s_rand));
     table.push(("rand_r", s_rand_r));
+    table.push(("sranddev", s_sranddev));
+    table.push(("srandomdev", s_srandomdev));
     table.push(("initstate", s_initstate));
     table.push(("setstate", s_setstate));
     table.push(("random", s_random));
@@ -12578,9 +12632,10 @@ mod pid_consistency_tests {
 
     #[test]
     fn darwin_rand_matches_reference_sequences() {
-        // The canonical TYPE_3 sequences: srandom(1) yields 1804289383,
-        // 846930886, 1681692777, ... on Darwin/FreeBSD/glibc alike. Games
-        // derive save-file keystreams from exactly these numbers.
+        // Apple Libc rand.c: srand(1) -> 16807, 282475249, 1622650073, ...
+        // (Park-Miller MINSTD). random.c: srandom(1) -> 1804289383,
+        // 846930886, ... (TYPE_3). Games derive save-file keystreams from
+        // exactly these numbers.
         static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut env = Environment::new(Settings::default());
@@ -12597,20 +12652,29 @@ mod pid_consistency_tests {
         };
 
         srand(&mut env, 1);
-        let v: Vec<i64> = (0..5).map(|_| rand(&mut env)).collect();
-        assert_eq!(v, vec![1804289383, 846930886, 1681692777, 1714636915, 1957747793]);
+        let v: Vec<i64> = (0..6).map(|_| rand(&mut env)).collect();
+        assert_eq!(v, vec![16807, 282475249, 1622650073, 984943658, 1144108930, 470211272]);
 
         srand(&mut env, 42);
-        let v: Vec<i64> = (0..5).map(|_| rand(&mut env)).collect();
-        assert_eq!(v, vec![71876166, 708592740, 1483128881, 907283241, 442951012]);
+        let v: Vec<i64> = (0..3).map(|_| rand(&mut env)).collect();
+        assert_eq!(v, vec![705894, 1126542223, 1579310009]);
 
-        // random()/srandom() share the same generator on Darwin.
+        srand(&mut env, 0);
+        let v: Vec<i64> = (0..3).map(|_| rand(&mut env)).collect();
+        assert_eq!(v, vec![520932930, 28925691, 822784415]);
+
+        // random()/srandom() = TYPE_3, independent state.
         let mut regs = Regs::new();
         regs.x[0] = 1;
         s_srandom(&mut env, &mut regs);
-        let mut regs = Regs::new();
-        s_random(&mut env, &mut regs);
-        assert_eq!(regs.x[0] as i64, 1804289383);
+        let v: Vec<i64> = (0..5)
+            .map(|_| {
+                let mut regs = Regs::new();
+                s_random(&mut env, &mut regs);
+                regs.x[0] as i64
+            })
+            .collect();
+        assert_eq!(v, vec![1804289383, 846930886, 1681692777, 1714636915, 1957747793]);
     }
 
     #[test]
