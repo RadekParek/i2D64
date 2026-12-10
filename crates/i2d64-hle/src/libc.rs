@@ -99,10 +99,26 @@ pub struct StdioFile {
     pub bytes_read: u64,
     /// Bytes accepted by fwrite - write->read round-trip evidence.
     pub bytes_written: u64,
+    /// First bytes seen on this file (read or write) for crash evidence.
+    pub sample: Vec<u8>,
     pub binary: bool,
 }
 
 impl StdioFile {
+    /// ASCII/hex preview of the first bytes for crash-report evidence.
+    fn content_sample(&self) -> String {
+        if self.sample.is_empty() {
+            return String::new();
+        }
+        let mut hex = String::new();
+        let mut txt = String::new();
+        for b in self.sample.iter().take(32) {
+            hex.push_str(&format!("{:02x}", b));
+            txt.push(if b.is_ascii_graphic() || *b == b' ' { *b as char } else { '.' });
+        }
+        format!(", head[{}] = '{}' ({})", self.sample.len().min(32), txt, hex)
+    }
+
     fn new(guest_fd: i32) -> StdioFile {
         StdioFile {
             guest_fd,
@@ -120,6 +136,7 @@ impl StdioFile {
             path: String::new(),
             bytes_read: 0,
             bytes_written: 0,
+            sample: Vec::new(),
         }
     }
 }
@@ -3094,10 +3111,11 @@ fn s_fclose(env: &mut Environment, regs: &mut Regs) {
         && (f.bytes_written > 0 || f.bytes_read > 0)
     {
         log_warn!(
-            "fclose '{}': wrote {} bytes, read {} bytes",
+            "fclose '{}': wrote {} bytes, read {} bytes{}",
             f.path,
             f.bytes_written,
-            f.bytes_read
+            f.bytes_read,
+            f.content_sample()
         );
     }
     if let Some(host_fd) = s.libc.remove_guest_fd(f.guest_fd) {
@@ -3131,6 +3149,9 @@ fn s_fread(env: &mut Environment, regs: &mut Regs) {
     let n = data.len();
     if let Some(f) = s.libc.stdio_files.get_mut(&file_ptr) {
         f.bytes_read += n as u64;
+        if f.sample.len() < 32 {
+            f.sample.extend_from_slice(&data[..n.min(32 - f.sample.len())]);
+        }
     }
     // SAFETY: fread contract (dst holds size*nmemb bytes).
     unsafe { guest_write(dst, &data) };
@@ -3159,6 +3180,9 @@ fn s_fwrite(env: &mut Environment, regs: &mut Regs) {
     let n = stdio_write_bytes(&mut s.libc, file_ptr, &data);
     if let Some(f) = s.libc.stdio_files.get_mut(&file_ptr) {
         f.bytes_written += n as u64;
+        if f.sample.len() < 32 {
+            f.sample.extend_from_slice(&data[..n.min(32 - f.sample.len())]);
+        }
     }
     regs.set_ret_int((n / size.max(1)) as u64);
 }
@@ -6444,13 +6468,18 @@ fn s_getegid(_env: &mut Environment, regs: &mut Regs) {
 }
 
 fn s_getpgrp(_env: &mut Environment, regs: &mut Regs) {
-    // SAFETY: plain query.
-    regs.set_ret_i64(unsafe { libc::getpgrp() } as i64);
+    // Guest session model: our process is its own process group leader,
+    // matching kinfo e_pgid (was the host pgrp = mismatch class abort).
+    regs.set_ret_i64(GUEST_PID as i64);
 }
 
 fn s_getsid(_env: &mut Environment, regs: &mut Regs) {
     let pid = regs.arg_int(0) as i64;
-    // Guest pids are host pids in our model, so forward directly.
+    // Guest session: our process leads its own session (sid == pid).
+    if pid == GUEST_PID as i64 || pid == 0 {
+        regs.set_ret_i64(GUEST_PID as i64);
+        return;
+    }
     // SAFETY: plain query.
     let r = unsafe { libc::getsid(pid as libc::pid_t) };
     if r < 0 {
@@ -7781,33 +7810,70 @@ fn sysctl_lookup(env: &mut Environment, mib: &[i32]) -> Option<Vec<u8>> {
         [1, 8] => out.extend_from_slice(&1_048_576i32.to_le_bytes()), // KERN_ARGMAX
         [1, 10] => out.extend_from_slice(b"localhost\0"),        // KERN_HOSTNAME
         [1, 14, ..] => {
-            // CTL_KERN (1), KERN_PROC (14): struct kinfo_proc (648 bytes on 64-bit Darwin)
-            // Used by UnityFramework PLCrashReporter (`_Unityplcrash_log_writer_init`) and
-            // anti-debug checks (`kp_proc.p_flag & P_TRACED == 0`).
+            // CTL_KERN (1), KERN_PROC (14): struct kinfo_proc, 648 bytes on
+            // LP64 Darwin. Layout verified field-by-field against XNU
+            // (apple-oss-distributions/xnu bsd/sys/sysctl.h + proc.h + vm.h):
+            //   extern_proc (0..295): p_starttime@0, p_flag@32, p_stat@36,
+            //     p_pid@40, p_oppid@44, p_priority@240, p_comm@243,
+            //   eproc (296..643): e_paddr@296, e_sess@304,
+            //     _pcred@312 (pc_ucred@384, p_ruid@392, p_svuid@396,
+            //                 p_rgid@400, p_svgid@404, p_refcnt@408),
+            //     _ucred@416 (cr_ref@416, cr_uid@420, cr_ngroups@424,
+            //                 cr_groups[0]@428),
+            //     e_vm@496 (64B), e_ppid@560, e_pgid@564, e_jobc@568,
+            //     e_tdev@572, e_tpgid@576, e_tsess@584, e_flag@612,
+            //     e_login@616.
+            // Identity fields must match the getuid/getpid/getpgrp family
+            // exactly: engines cross-check them and abort on any mismatch
+            // (Minecraft 1.17.0).
             let mut kp = vec![0u8; 648];
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_secs() as i64)
                 .unwrap_or(1_730_000_000);
-            // kp_proc.p_starttime (struct timeval { tv_sec, tv_usec } at offset 0)
-            kp[0..8].copy_from_slice(&now.to_le_bytes());
-            // kp_proc.p_flag at offset 32 (P_LP64 = 0x4, P_TRACED = 0x800 MUST be 0)
+            // --- extern_proc ---
+            kp[0..8].copy_from_slice(&now.to_le_bytes()); // p_starttime.tv_sec
+            // p_flag: P_LP64 (0x4); P_TRACED (0x800) must stay clear.
             kp[32..36].copy_from_slice(&0x0000_0004u32.to_le_bytes());
-            // kp_proc.p_stat at offset 36 (SRUN = 2)
-            kp[36] = 2;
-            // kp_proc.p_pid at offset 40 — must equal getpid().
-            kp[40..44].copy_from_slice(&GUEST_PID.to_le_bytes());
-            // kp_proc.p_comm (MAXCOMLEN+1 = 17 bytes) at offset 243
+            kp[36] = 2; // p_stat = SRUN
+            kp[40..44].copy_from_slice(&GUEST_PID.to_le_bytes()); // p_pid
+            kp[240] = 47; // p_priority (PRI_USER)
+            kp[241] = 47; // p_usrpri
             let prog = state(env).libc.progname.clone();
             let comm = prog.as_bytes();
             let take = comm.len().min(16);
-            kp[243..243 + take].copy_from_slice(&comm[..take]);
-            // kp_eproc.e_ppid at offset 560
-            kp[560..564].copy_from_slice(&1i32.to_le_bytes());
-            // kp_eproc.e_uid / e_gid right after e_ppid — must equal getuid()
-            // family (GUEST_UID/GUEST_GID) or same-thread sanity checks abort.
-            kp[564..568].copy_from_slice(&GUEST_UID.to_le_bytes());
-            kp[568..572].copy_from_slice(&GUEST_GID.to_le_bytes());
+            kp[243..243 + take].copy_from_slice(&comm[..take]); // p_comm[17]
+            // --- eproc ---
+            // Stable opaque kernel pointers: checks test for non-NULL.
+            kp[296..304].copy_from_slice(&0x0000_0002_0000_0001u64.to_le_bytes()); // e_paddr
+            kp[304..312].copy_from_slice(&0x0000_0002_0000_0002u64.to_le_bytes()); // e_sess
+            // _pcred
+            kp[384..392].copy_from_slice(&0x0000_0002_0000_0003u64.to_le_bytes()); // pc_ucred
+            kp[392..396].copy_from_slice(&GUEST_UID.to_le_bytes()); // p_ruid
+            kp[396..400].copy_from_slice(&GUEST_UID.to_le_bytes()); // p_svuid
+            kp[400..404].copy_from_slice(&GUEST_GID.to_le_bytes()); // p_rgid
+            kp[404..408].copy_from_slice(&GUEST_GID.to_le_bytes()); // p_svgid
+            kp[408..412].copy_from_slice(&1i32.to_le_bytes()); // p_refcnt
+            // _ucred
+            kp[416..420].copy_from_slice(&1i32.to_le_bytes()); // cr_ref
+            kp[420..424].copy_from_slice(&GUEST_UID.to_le_bytes()); // cr_uid
+            kp[424..426].copy_from_slice(&1i16.to_le_bytes()); // cr_ngroups
+            kp[428..432].copy_from_slice(&GUEST_GID.to_le_bytes()); // cr_groups[0]
+            // eproc tail
+            kp[560..564].copy_from_slice(&1i32.to_le_bytes()); // e_ppid = getppid()
+            kp[564..568].copy_from_slice(&GUEST_PID.to_le_bytes()); // e_pgid = getpgrp()
+            kp[568..570].copy_from_slice(&0i16.to_le_bytes()); // e_jobc
+            kp[572..576].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes()); // e_tdev = NODEV
+            kp[576..580].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes()); // e_tpgid = -1
+            kp[616..622].copy_from_slice(b"mobile"); // e_login
+            log_once!(
+                "KERN_PROC kinfo: pid={} comm='{}' uid={} gid={} pgrp={} ppid=1",
+                GUEST_PID,
+                prog,
+                GUEST_UID,
+                GUEST_GID,
+                GUEST_PID
+            );
             out.extend_from_slice(&kp);
         }
         [1, 5] => out.extend_from_slice(&100_000i32.to_le_bytes()),   // KERN_MAXVNODES
@@ -12267,10 +12333,18 @@ mod pid_consistency_tests {
         regs.x[3] = lenp;
         s_sysctl(&mut env, &mut regs);
         assert_eq!(regs.x[0] as i64, 0);
-        let e_uid = unsafe { crate::guest_read_u32(out + 564) };
-        let e_gid = unsafe { crate::guest_read_u32(out + 568) };
-        assert_eq!(e_uid, GUEST_UID, "kinfo e_uid must equal getuid()");
-        assert_eq!(e_gid, GUEST_GID, "kinfo e_gid must equal getgid()");
+        // Verified XNU LP64 offsets: _ucred.cr_uid@420, _pcred.p_ruid@392,
+        // e_ppid@560, e_pgid@564 (must equal getpgrp()).
+        let cr_uid = unsafe { crate::guest_read_u32(out + 420) };
+        let p_ruid = unsafe { crate::guest_read_u32(out + 392) };
+        let e_ppid = unsafe { crate::guest_read_u32(out + 560) };
+        let e_pgid = unsafe { crate::guest_read_u32(out + 564) };
+        assert_eq!(cr_uid, GUEST_UID, "kinfo cr_uid must equal getuid()");
+        assert_eq!(p_ruid, GUEST_UID, "kinfo p_ruid must equal getuid()");
+        assert_eq!(e_ppid, 1, "kinfo e_ppid must equal getppid()");
+        let mut r2 = Regs::new();
+        s_getpgrp(&mut env, &mut r2);
+        assert_eq!(e_pgid as i64, r2.x[0] as i64, "kinfo e_pgid must equal getpgrp()");
     }
 
     #[test]
