@@ -17,7 +17,7 @@ use i2d64_core::abi::{HostFn, Regs};
 use i2d64_core::env::Environment;
 use i2d64_core::mem::GuestUSize;
 use i2d64_core::memory::guest_malloc;
-use i2d64_log::{log_info, log_warn};
+use i2d64_log::{log_info, log_once, log_warn};
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -4652,6 +4652,9 @@ pub fn s_CVPixelBufferCreate(env: &mut Environment, regs: &mut Regs) {
 }
 
 pub fn s_AudioSessionGetProperty(_env: &mut Environment, regs: &mut Regs) {
+    // OSStatus AudioSessionGetProperty(AudioSessionPropertyID inID [x0],
+    //   UInt32 *ioDataSize [x1], void *outData [x2])
+    let prop_id = regs.arg_int(0) as u32;
     let io_size = regs.arg_int(1);
     let out_data = regs.arg_int(2);
     let sz = if io_size >= 0x1000 {
@@ -4659,8 +4662,50 @@ pub fn s_AudioSessionGetProperty(_env: &mut Environment, regs: &mut Regs) {
     } else {
         4
     };
-    if out_data >= 0x1000 && sz > 0 {
-        unsafe { crate::guest_zero(out_data, sz) };
+    if out_data < 0x1000 || sz == 0 {
+        regs.set_ret_int(0);
+        return;
+    }
+    // Legacy AudioSession property ids are fourcc constants. Engines query
+    // the hardware rate/channels FIRST and run silently when they read 0 —
+    // the old zero-fill here disabled audio for every AudioSession game.
+    match prop_id {
+        // 'chsr' kAudioSessionProperty_CurrentHardwareSampleRate -> Float64
+        0x6368_7372 if sz >= 8 => unsafe {
+            crate::guest_write_u64(out_data, 44_100.0f64.to_bits());
+        },
+        // 'phsr' kAudioSessionProperty_PreferredHardwareSampleRate -> Float64
+        0x7068_7372 if sz >= 8 => unsafe {
+            crate::guest_write_u64(out_data, 44_100.0f64.to_bits());
+        },
+        // 'choc' kAudioSessionProperty_CurrentHardwareOutputNumberChannels
+        0x6368_6f63 if sz >= 4 => unsafe {
+            crate::guest_write_u32(out_data, 2);
+        },
+        // 'chic' kAudioSessionProperty_CurrentHardwareInputNumberChannels
+        0x6368_6963 if sz >= 4 => unsafe {
+            crate::guest_write_u32(out_data, 0);
+        },
+        // 'init' kAudioSessionProperty_Initialized
+        0x696e_6974 if sz >= 4 => unsafe {
+            crate::guest_write_u32(out_data, 1);
+        },
+        // 'omix' kAudioSessionProperty_OtherMixableAudioWillPlay
+        0x6f6d_6978 if sz >= 4 => unsafe {
+            crate::guest_write_u32(out_data, 0);
+        },
+        // 'iobd' kAudioSessionProperty_PreferredIOBufferDuration -> Float32
+        0x696f_6264 if sz >= 4 => unsafe {
+            crate::guest_write_u32(out_data, 0.005f32.to_bits());
+        },
+        // 'acat' kAudioSessionProperty_AudioCategory (SoloAmbient = 0)
+        0x6163_6174 if sz >= 4 => unsafe {
+            crate::guest_write_u32(out_data, 0);
+        },
+        _ => {
+            log_once!("AudioSessionGetProperty id {:#x} (size {}); returning zeros", prop_id, sz);
+            unsafe { crate::guest_zero(out_data, sz) };
+        }
     }
     regs.set_ret_int(0);
 }
@@ -5199,6 +5244,41 @@ fn hm_empty_array(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _se
 
 fn hm_avaudiosession_rate(_env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
     regs.set_ret_f64(44100.0);
+}
+
+/// Volume-ish float getters (`outputVolume`, latencies, buffer duration).
+/// A phantom 0.0 here reads as "muted" and disables engine output.
+fn hm_avaudiosession_volume(
+    _env: &mut Environment,
+    regs: &mut Regs,
+    _recv: GuestUSize,
+    sel: &str,
+) {
+    let v = match sel {
+        "IOBufferDuration" | "preferredIOBufferDuration" => 0.005,
+        "outputLatency" | "inputLatency" => 0.001,
+        "promptStyle" => 0.0,
+        _ => 1.0,
+    };
+    regs.set_ret_f64(v);
+}
+
+fn hm_avaudiosession_channels(
+    _env: &mut Environment,
+    regs: &mut Regs,
+    _recv: GuestUSize,
+    _sel: &str,
+) {
+    regs.set_ret_int(2);
+}
+
+fn hm_avaudiosession_out_channels(
+    _env: &mut Environment,
+    regs: &mut Regs,
+    _recv: GuestUSize,
+    sel: &str,
+) {
+    regs.set_ret_int(if sel.starts_with("input") { 0 } else { 2 });
 }
 
 pub fn s_AudioUnitSetProperty(env: &mut Environment, regs: &mut Regs) {
@@ -6756,6 +6836,48 @@ pub fn init(env: &mut Environment) {
         "sampleRate",
         MethodImp::Host(hm_avaudiosession_rate),
     );
+    // Volume/route probes: unregistered getters return 0.0 and engines
+    // treat "outputVolume == 0" as the user muting the device — silence.
+    for sel in [
+        "outputVolume",
+        "promptStyle",
+        "IOBufferDuration",
+        "outputLatency",
+        "inputLatency",
+    ] {
+        objc.add_instance_method(
+            "AVAudioSession",
+            sel,
+            MethodImp::Host(hm_avaudiosession_volume),
+        );
+    }
+    for sel in [
+        "maximumOutputNumberOfChannels",
+        "preferredIOBufferDuration",
+    ] {
+        objc.add_instance_method(
+            "AVAudioSession",
+            sel,
+            MethodImp::Host(hm_avaudiosession_channels),
+        );
+    }
+    for sel in [
+        "outputNumberOfChannels",
+        "inputNumberOfChannels",
+    ] {
+        objc.add_instance_method(
+            "AVAudioSession",
+            sel,
+            MethodImp::Host(hm_avaudiosession_out_channels),
+        );
+    }
+    for sel in [
+        "setPreferredSampleRate:error:",
+        "setPreferredIOBufferDuration:error:",
+        "setPreferredOutputNumberOfChannels:error:",
+    ] {
+        objc.add_instance_method("AVAudioSession", sel, MethodImp::Host(hm_mtldevice_true));
+    }
     // AVAudioPlayer
     objc.add_instance_method(
         "AVAudioPlayer",
@@ -7378,6 +7500,50 @@ mod audio_keyboard_tests {
             );
             fb.keyboard_text.clear();
         }
+    }
+
+    #[test]
+    fn audio_session_returns_real_hardware_properties() {
+        let mut env = Environment::new(Settings::default());
+        let out = guest_malloc(64).to_bits();
+        let size_ptr = guest_malloc(8).to_bits();
+
+        // 'chsr' CurrentHardwareSampleRate -> 44100.0 f64.
+        unsafe {
+            crate::guest_write_u32(size_ptr, 8);
+            crate::guest_zero(out, 8);
+        }
+        let mut regs = Regs::new();
+        regs.x[0] = 0x6368_7372;
+        regs.x[1] = size_ptr;
+        regs.x[2] = out;
+        s_AudioSessionGetProperty(&mut env, &mut regs);
+        let rate = f64::from_bits(unsafe { crate::guest_read_u64(out) });
+        assert_eq!(rate, 44_100.0);
+
+        // 'choc' OutputNumberChannels -> 2.
+        unsafe {
+            crate::guest_write_u32(size_ptr, 4);
+            crate::guest_zero(out, 4);
+        }
+        regs = Regs::new();
+        regs.x[0] = 0x6368_6f63;
+        regs.x[1] = size_ptr;
+        regs.x[2] = out;
+        s_AudioSessionGetProperty(&mut env, &mut regs);
+        assert_eq!(unsafe { crate::guest_read_u32(out) }, 2);
+
+        // Unknown ids stay zero-filled but succeed.
+        unsafe {
+            crate::guest_write_u32(size_ptr, 4);
+            crate::guest_zero(out, 4);
+        }
+        regs = Regs::new();
+        regs.x[0] = 0x7a7a_7a7a;
+        regs.x[1] = size_ptr;
+        regs.x[2] = out;
+        s_AudioSessionGetProperty(&mut env, &mut regs);
+        assert_eq!(regs.x[0], 0);
     }
 
     #[test]
