@@ -23,7 +23,7 @@ use i2d64_core::memory::{
     guest_aligned_alloc, guest_calloc, guest_free, guest_malloc, guest_realloc,
     translate_errno, DARWIN_EACCES, DARWIN_EBADF, DARWIN_EINTR, DARWIN_EINVAL, DARWIN_ENOENT, DARWIN_ENOSYS,
 };
-use i2d64_log::{log_error, log_once, log_warn};
+use i2d64_log::{log_error, log_info, log_once, log_warn};
 use std::collections::HashMap;
 use std::ffi::CString;
 
@@ -2953,6 +2953,40 @@ fn s_fopen(env: &mut Environment, regs: &mut Regs) {
             regs.set_ret_int(file_ptr);
         }
         Err(e) => {
+            // Seed-from-bundle fallback: games that shipped starter files in
+            // the app package (registries, config templates, preloaded data)
+            // copy them into the container on first run. If that copy was
+            // lost on extraction, recreate it from the bundle on first read.
+            if !mode.writable && e.kind() == std::io::ErrorKind::NotFound {
+                let bundle = state(env).foundation.bundle_path.clone();
+                if !bundle.is_empty() {
+                    if seed_from_bundle(&host_path, &bundle) {
+                        match open_host_file(&host_path, &mode) {
+                            Ok(file) => {
+                                let host_fd = file.into_raw_fd();
+                                let s = state(env);
+                                let guest_fd = s.libc.alloc_guest_fd(host_fd);
+                                let file_ptr = make_stdio_file(
+                                    &mut s.libc,
+                                    guest_fd,
+                                    mode.readable,
+                                    mode.writable,
+                                    mode.append,
+                                );
+                                if file_ptr == 0 {
+                                    host_close_fd(host_fd);
+                                    s.libc.remove_guest_fd(guest_fd);
+                                    fail_ptr(env, regs, DENOMEM);
+                                    return;
+                                }
+                                regs.set_ret_int(file_ptr);
+                                return;
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                }
+            }
             let errno = translate_errno(e.raw_os_error().unwrap_or(5));
             log_warn!(
                 "fopen failed: guest '{}' mode '{}' -> {}",
@@ -2963,6 +2997,51 @@ fn s_fopen(env: &mut Environment, regs: &mut Regs) {
             fail_ptr(env, regs, errno);
         }
     }
+}
+
+/// Copy a missing container file from the app bundle when the bundle ships
+/// the same relative path (or the bare filename). Returns true when the
+/// file now exists at `target`.
+fn seed_from_bundle(target: &Path, bundle: &str) -> bool {
+    if bundle.is_empty() || target.exists() {
+        return target.exists();
+    }
+    let Some(name) = target.file_name().map(|n| n.to_string_lossy().to_string()) else {
+        return false;
+    };
+    let bundle_path = Path::new(bundle);
+    // Relative sub-path after "Documents/" or "Library/" (if present).
+    let rel = target
+        .to_string_lossy()
+        .split_once("Documents/")
+        .map(|(_, rest)| rest.to_string())
+        .or_else(|| {
+            target
+                .to_string_lossy()
+                .split_once("Library/")
+                .map(|(_, rest)| rest.to_string())
+        });
+    let mut candidates: Vec<std::path::PathBuf> = vec![bundle_path.join(&name)];
+    if let Some(rel) = &rel {
+        candidates.push(bundle_path.join(rel));
+        candidates.push(bundle_path.join("Documents").join(rel));
+    }
+    for cand in candidates {
+        if cand.is_file() {
+            if let Some(parent) = target.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if std::fs::copy(&cand, target).is_ok() {
+                log_info!(
+                    "seeded container file '{}' from bundle '{}'",
+                    target.display(),
+                    cand.display()
+                );
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn s_fclose(env: &mut Environment, regs: &mut Regs) {
@@ -6450,7 +6529,10 @@ fn s_sysconf(env: &mut Environment, regs: &mut Regs) {
     };
     match v {
         Some(v) => regs.set_ret_i64(v),
-        None => fail(env, regs, DARWIN_EINVAL),
+        None => {
+            log_once!("sysconf({}) unhandled -> EINVAL", name);
+            fail(env, regs, DARWIN_EINVAL)
+        }
     }
 }
 
@@ -7629,6 +7711,10 @@ fn sysctl_lookup(env: &mut Environment, mib: &[i32]) -> Option<Vec<u8>> {
             kp[560..564].copy_from_slice(&1i32.to_le_bytes());
             out.extend_from_slice(&kp);
         }
+        [1, 5] => out.extend_from_slice(&100_000i32.to_le_bytes()),   // KERN_MAXVNODES
+        [1, 6] => out.extend_from_slice(&2048i32.to_le_bytes()),      // KERN_MAXPROC
+        [1, 7] => out.extend_from_slice(&10_240i32.to_le_bytes()),    // KERN_MAXFILES
+        [1, 12] => out.extend_from_slice(&100i32.to_le_bytes()),      // KERN_CLOCKRATE (Hz)
         [1, 17] => out.extend_from_slice(&200112i32.to_le_bytes()),   // KERN_POSIX1
         [1, 18] => out.extend_from_slice(&1i32.to_le_bytes()),   // KERN_NGROUPS
         [1, 21] => {
@@ -7775,7 +7861,10 @@ fn s_sysctl(env: &mut Environment, regs: &mut Regs) {
         .collect();
     match sysctl_lookup(env, &mib) {
         Some(value) => sysctl_deliver(env, regs, oldp, oldlenp, &value),
-        None => fail(env, regs, DARWIN_ENOENT),
+        None => {
+            log_warn!("sysctl mib {:?} unhandled -> ENOENT", mib);
+            fail(env, regs, DARWIN_ENOENT)
+        }
     }
 }
 
@@ -7825,13 +7914,17 @@ fn s_sysctlbyname(env: &mut Environment, regs: &mut Regs) {
         "hw.physicalcpu" => &[6, 3],
         "hw.optional.arm64" => &[6, 12],
         _ => {
+            log_warn!("sysctlbyname('{}') unhandled -> ENOENT", name);
             fail(env, regs, DARWIN_ENOENT);
             return;
         }
     };
     match sysctl_lookup(env, mib) {
         Some(value) => sysctl_deliver(env, regs, oldp, oldlenp, &value),
-        None => fail(env, regs, DARWIN_ENOENT),
+        None => {
+            log_warn!("sysctlbyname('{}') mib {:?} unhandled -> ENOENT", name, mib);
+            fail(env, regs, DARWIN_ENOENT)
+        }
     }
 }
 
@@ -8088,12 +8181,14 @@ fn s_mmap(env: &mut Environment, regs: &mut Regs) {
             match env.memory.reserve(len, 0x4000, addr, "mmap") {
                 Ok(b) => {
                     if env.memory.protect(b, len, prot).is_err() {
+                        log_once!("mmap reserve+protect failed len={len:#x} prot={prot:#x}");
                         fail(env, regs, DENOMEM);
                         return;
                     }
                     b
                 }
                 Err(_) => {
+                    log_once!("mmap reserve failed len={len:#x} hint={addr:#x} flags={flags:#x}");
                     fail(env, regs, DENOMEM);
                     return;
                 }
@@ -9401,6 +9496,7 @@ pub fn s_host_info(_env: &mut Environment, regs: &mut Regs) {
 
 /// `kern_return_t host_statistics(host_t host_priv, host_flavor_t flavor, host_info_t host_info_out, mach_msg_type_number_t *host_info_outCnt)`
 fn s_host_statistics(_env: &mut Environment, regs: &mut Regs) {
+    let flavor = regs.arg_int(1) as u32;
     let out_info = regs.arg_int(2);
     let io_cnt = regs.arg_int(3);
     if out_info >= 0x1000 {
@@ -9410,14 +9506,54 @@ fn s_host_statistics(_env: &mut Environment, regs: &mut Regs) {
             16
         };
         unsafe { crate::guest_zero(out_info, words * 4) };
-        if words >= 4 {
-            // vm_statistics_data_t / vm_statistics64_data_t:
-            // free_count = 262144 (4 GB), active_count = 65536, inactive_count = 32768, wire_count = 16384
-            unsafe {
-                crate::guest_write_u32(out_info, 262_144);
-                crate::guest_write_u32(out_info + 4, 65_536);
-                crate::guest_write_u32(out_info + 8, 32_768);
-                crate::guest_write_u32(out_info + 12, 16_384);
+        match flavor {
+            // HOST_VM_INFO (2) / HOST_VM_INFO64 (4): counts share the
+            // leading natural_t layout; vm_statistics64 adds totals at 88+.
+            2 | 4 => {
+                if words >= 4 {
+                    unsafe {
+                        crate::guest_write_u32(out_info, 65_536);
+                        crate::guest_write_u32(out_info + 4, 32_768);
+                        crate::guest_write_u32(out_info + 8, 16_384);
+                        crate::guest_write_u32(out_info + 12, 8_192);
+                        if words >= 24 {
+                            crate::guest_write_u32(out_info + 48, 4_096);
+                            crate::guest_write_u32(out_info + 52, 2_048);
+                            crate::guest_write_u32(out_info + 80, 32_768);
+                            crate::guest_write_u32(out_info + 84, 65_536);
+                            if words >= 26 {
+                                crate::guest_write_u64(
+                                    out_info + 88,
+                                    (12u64 * 1024 * 1024 * 1024) / 16_384,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            // HOST_LOAD_INFO (1): three scaled load averages (1.0 @ 2^11).
+            1 => {
+                if words >= 3 {
+                    unsafe {
+                        crate::guest_write_u32(out_info, 2_048);
+                        crate::guest_write_u32(out_info + 4, 2_048);
+                        crate::guest_write_u32(out_info + 8, 2_048);
+                    }
+                }
+            }
+            // HOST_CPU_LOAD_INFO (3): user/system/idle/nice tick counters.
+            3 => {
+                if words >= 4 {
+                    unsafe {
+                        crate::guest_write_u32(out_info, 100_000);
+                        crate::guest_write_u32(out_info + 4, 50_000);
+                        crate::guest_write_u32(out_info + 8, 1_000_000);
+                        crate::guest_write_u32(out_info + 12, 1_000);
+                    }
+                }
+            }
+            _ => {
+                log_once!("host_statistics flavor {} unhandled; returning zeros", flavor);
             }
         }
     }
@@ -11907,5 +12043,62 @@ mod sysconf_tests {
         assert!(av > 0 && av <= phys, "av {av} phys {phys}");
         // _SC_NPROCESSORS_ONLN.
         assert!(sysconf_value(58) >= 1);
+    }
+}
+
+#[cfg(test)]
+mod seed_bundle_tests {
+    use super::*;
+
+    #[test]
+    fn seed_from_bundle_copies_missing_container_file() {
+        let tmp = std::env::temp_dir().join(format!("i2d64-seed-{}", std::process::id()));
+        let bundle = tmp.join("Game.app");
+        let docs = tmp.join("sandbox").join("Documents");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(bundle.join("Documents")).unwrap();
+        std::fs::create_dir_all(&docs).unwrap();
+        std::fs::write(bundle.join("fusion.registry"), b"registry-data").unwrap();
+
+        let target = docs.join("fusion.registry");
+        assert!(!target.exists());
+        assert!(seed_from_bundle(&target, bundle.to_str().unwrap()));
+        assert_eq!(std::fs::read(&target).unwrap(), b"registry-data");
+
+        // Sub-path candidate: bundle/Documents/<rel> for nested targets.
+        std::fs::create_dir_all(bundle.join("Documents").join("levels")).unwrap();
+        std::fs::write(bundle.join("Documents").join("levels").join("1.dat"), b"L1").unwrap();
+        let nested = docs.join("levels").join("1.dat");
+        assert!(seed_from_bundle(&nested, bundle.to_str().unwrap()));
+        assert_eq!(std::fs::read(&nested).unwrap(), b"L1");
+
+        // Missing everywhere -> no file created.
+        let ghost = docs.join("nope.bin");
+        assert!(!seed_from_bundle(&ghost, bundle.to_str().unwrap()));
+        assert!(!ghost.exists());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn host_statistics_fills_vm_info64_totals() {
+        use i2d64_core::settings::Settings;
+        use i2d64_core::abi::Regs;
+        let mut env = Environment::new(Settings::default());
+        let out = guest_malloc(256).to_bits();
+        let cnt = guest_malloc(8).to_bits();
+        unsafe {
+            crate::guest_write_u32(cnt, 26);
+            crate::guest_zero(out, 256);
+        }
+        let mut regs = Regs::new();
+        regs.x[1] = 4; // HOST_VM_INFO64
+        regs.x[2] = out;
+        regs.x[3] = cnt;
+        s_host_statistics(&mut env, &mut regs);
+        assert_eq!(regs.x[0], 0);
+        let free = unsafe { crate::guest_read_u32(out) };
+        assert!(free > 0);
+        let total = unsafe { crate::guest_read_u64(out + 88) };
+        assert_eq!(total, (12u64 * 1024 * 1024 * 1024) / 16_384);
     }
 }
