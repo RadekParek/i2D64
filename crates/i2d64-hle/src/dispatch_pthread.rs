@@ -1261,8 +1261,21 @@ pub fn s_pthread_cancel(_env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(0);
 }
 
-pub fn s_pthread_mach_thread_np(_env: &mut Environment, regs: &mut Regs) {
-    regs.set_ret_int(0x103);
+pub fn s_pthread_mach_thread_np(env: &mut Environment, regs: &mut Regs) {
+    // REAL per-thread mach port: the thread's stable handle (same identity
+    // space as pthread_self/pthread_threadid_np). The old constant 0x103
+    // made every thread look identical — games key TLS/thread-locals by
+    // this port, so all threads collided into one slot and cross-thread
+    // sanity checks (MC 1.17.0's engine abort) saw inconsistent identity.
+    let thread = regs.arg_int(0);
+    let port = if thread != 0 { thread } else { pthread_handle(env) };
+    regs.set_ret_int(port);
+}
+
+/// `long __thread_selfid(void)` — the kernel thread id. Must agree with
+/// pthread_threadid_np/pthread_mach_thread_np so same-thread checks pass.
+pub fn s_thread_selfid(env: &mut Environment, regs: &mut Regs) {
+    regs.set_ret_int(pthread_handle(env));
 }
 
 fn s_pthread_setcancelstate(env: &mut Environment, regs: &mut Regs) {
@@ -4804,6 +4817,8 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
         ("pthread_getname_np", s_pthread_ok),
         ("pthread_threadid_np", s_pthread_threadid_np),
         ("pthread_mach_thread_np", s_pthread_mach_thread_np),
+        ("__thread_selfid", s_thread_selfid),
+        ("thread_selfid", s_thread_selfid),
         ("pthread_create", s_pthread_create),
         ("pthread_join", s_pthread_ok),
         ("pthread_detach", s_pthread_ok),
