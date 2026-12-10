@@ -2940,50 +2940,30 @@ fn s_fopen(env: &mut Environment, regs: &mut Regs) {
     };
     match open_host_file(&host_path, &mode) {
         Ok(file) => {
-            let host_fd = file.into_raw_fd();
-            let s = state(env);
-            let guest_fd = s.libc.alloc_guest_fd(host_fd);
-            let file_ptr = make_stdio_file(&mut s.libc, guest_fd, mode.readable, mode.writable, mode.append);
-            if file_ptr == 0 {
-                host_close_fd(host_fd);
-                s.libc.remove_guest_fd(guest_fd);
-                fail_ptr(env, regs, DENOMEM);
-                return;
+            if mode.create {
+                log_once!(
+                    "fopen created/updated '{}' mode '{}'",
+                    host_path.display(),
+                    mode_text
+                );
             }
-            regs.set_ret_int(file_ptr);
+            finish_fopen(env, regs, file, &mode);
         }
         Err(e) => {
-            // Seed-from-bundle fallback: games that shipped starter files in
-            // the app package (registries, config templates, preloaded data)
-            // copy them into the container on first run. If that copy was
-            // lost on extraction, recreate it from the bundle on first read.
+            // Two ENOENT fallbacks for read modes. First: games that ship
+            // starter files in the app package (registries, config
+            // templates) lose that copy when extraction skips it — recreate
+            // from the bundle. Second: a missing state registry means a
+            // fresh install; create it empty instead of letting the game
+            // throw on the open (Rovio "fusion.registry" and friends).
             if !mode.writable && e.kind() == std::io::ErrorKind::NotFound {
                 let bundle = state(env).foundation.bundle_path.clone();
-                if !bundle.is_empty() {
-                    if seed_from_bundle(&host_path, &bundle) {
-                        match open_host_file(&host_path, &mode) {
-                            Ok(file) => {
-                                let host_fd = file.into_raw_fd();
-                                let s = state(env);
-                                let guest_fd = s.libc.alloc_guest_fd(host_fd);
-                                let file_ptr = make_stdio_file(
-                                    &mut s.libc,
-                                    guest_fd,
-                                    mode.readable,
-                                    mode.writable,
-                                    mode.append,
-                                );
-                                if file_ptr == 0 {
-                                    host_close_fd(host_fd);
-                                    s.libc.remove_guest_fd(guest_fd);
-                                    fail_ptr(env, regs, DENOMEM);
-                                    return;
-                                }
-                                regs.set_ret_int(file_ptr);
-                                return;
-                            }
-                            Err(_) => {}
-                        }
+                let seeded = (!bundle.is_empty() && seed_from_bundle(&host_path, &bundle))
+                    || create_empty_state_registry(&host_path);
+                if seeded {
+                    if let Ok(file) = open_host_file(&host_path, &mode) {
+                        finish_fopen(env, regs, file, &mode);
+                        return;
                     }
                 }
             }
@@ -2997,6 +2977,49 @@ fn s_fopen(env: &mut Environment, regs: &mut Regs) {
             fail_ptr(env, regs, errno);
         }
     }
+}
+
+/// Register an opened host file as a guest stdio FILE object.
+fn finish_fopen(env: &mut Environment, regs: &mut Regs, file: std::fs::File, mode: &OpenMode) {
+    let host_fd = file.into_raw_fd();
+    let s = state(env);
+    let guest_fd = s.libc.alloc_guest_fd(host_fd);
+    let file_ptr =
+        make_stdio_file(&mut s.libc, guest_fd, mode.readable, mode.writable, mode.append);
+    if file_ptr == 0 {
+        host_close_fd(host_fd);
+        s.libc.remove_guest_fd(guest_fd);
+        fail_ptr(env, regs, DENOMEM);
+        return;
+    }
+    regs.set_ret_int(file_ptr);
+}
+
+/// Create a missing state registry (`*.registry` under the app's
+/// Documents/Library/tmp) as an empty file — a fresh install starts with
+/// an empty registry, and games hard-throw when the open fails.
+fn create_empty_state_registry(target: &Path) -> bool {
+    let Some(name) = target.file_name().map(|n| n.to_string_lossy().to_string()) else {
+        return false;
+    };
+    let path_str = target.to_string_lossy();
+    let in_container = path_str.contains("/Documents/")
+        || path_str.contains("/Library/")
+        || path_str.contains("/tmp/");
+    if !(in_container && name.ends_with(".registry")) || target.exists() {
+        return false;
+    }
+    if let Some(parent) = target.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if std::fs::write(target, b"").is_ok() {
+        log_warn!(
+            "created empty state registry '{}' (fresh install)",
+            target.display()
+        );
+        return true;
+    }
+    false
 }
 
 /// Copy a missing container file from the app bundle when the bundle ships
@@ -3575,7 +3598,25 @@ fn s_rename(env: &mut Environment, regs: &mut Regs) {
     };
     match std::fs::rename(&old_host, &new_host) {
         Ok(()) => regs.set_ret_i64(0),
-        Err(e) => fail(env, regs, translate_errno(e.raw_os_error().unwrap_or(5))),
+        Err(e) => {
+            // Retry once after creating the destination parent chain —
+            // "write tmp + rename" flows die silently without it.
+            if let Some(parent) = new_host.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            match std::fs::rename(&old_host, &new_host) {
+                Ok(()) => regs.set_ret_i64(0),
+                Err(e) => {
+                    log_warn!(
+                        "rename '{}' -> '{}' failed: {}",
+                        old_host.display(),
+                        new_host.display(),
+                        e
+                    );
+                    fail(env, regs, translate_errno(e.raw_os_error().unwrap_or(5)));
+                }
+            }
+        }
     }
 }
 
@@ -6194,13 +6235,18 @@ fn s_pipe(env: &mut Environment, regs: &mut Regs) {
 
 // ---- identity / process ---------------------------------------------------
 
+/// Single guest pid shared by getpid() and every process-info table
+/// (kinfo_proc etc.). Mismatched values trip the game-side sanity check
+/// `kinfo.kp_proc.p_pid == getpid()` and abort.
+pub(crate) const GUEST_PID: i32 = 1000;
+
 fn s_getpid(_env: &mut Environment, regs: &mut Regs) {
-    regs.set_ret_i64(std::process::id() as i64);
+    regs.set_ret_i64(GUEST_PID as i64);
 }
 
 fn s_getppid(_env: &mut Environment, regs: &mut Regs) {
-    // SAFETY: plain query.
-    regs.set_ret_i64(unsafe { libc::getppid() } as i64);
+    // Parent is launchd-style pid 1, matching kinfo_proc e_ppid.
+    regs.set_ret_i64(1);
 }
 
 #[repr(C)]
@@ -7700,8 +7746,8 @@ fn sysctl_lookup(env: &mut Environment, mib: &[i32]) -> Option<Vec<u8>> {
             kp[32..36].copy_from_slice(&0x0000_0004u32.to_le_bytes());
             // kp_proc.p_stat at offset 36 (SRUN = 2)
             kp[36] = 2;
-            // kp_proc.p_pid at offset 40
-            kp[40..44].copy_from_slice(&1000i32.to_le_bytes());
+            // kp_proc.p_pid at offset 40 — must equal getpid().
+            kp[40..44].copy_from_slice(&GUEST_PID.to_le_bytes());
             // kp_proc.p_comm (MAXCOMLEN+1 = 17 bytes) at offset 243
             let prog = state(env).libc.progname.clone();
             let comm = prog.as_bytes();
@@ -12100,5 +12146,60 @@ mod seed_bundle_tests {
         assert!(free > 0);
         let total = unsafe { crate::guest_read_u64(out + 88) };
         assert_eq!(total, (12u64 * 1024 * 1024 * 1024) / 16_384);
+    }
+}
+
+#[cfg(test)]
+mod pid_consistency_tests {
+    use super::*;
+    use i2d64_core::settings::Settings;
+    use i2d64_core::abi::Regs;
+
+    #[test]
+    fn getpid_matches_kinfo_proc_pid() {
+        let mut env = Environment::new(Settings::default());
+        let mut regs = Regs::new();
+        s_getpid(&mut env, &mut regs);
+        assert_eq!(regs.x[0] as i64, GUEST_PID as i64);
+
+        // kinfo_proc query [1,14,1,pid] must report the same pid at 40.
+        let mib = guest_malloc(16).to_bits();
+        let out = guest_malloc(800).to_bits();
+        let lenp = guest_malloc(8).to_bits();
+        unsafe {
+            for (i, v) in [1i32, 14, 1, GUEST_PID].iter().enumerate() {
+                crate::guest_write_u32(mib + (i as u64) * 4, *v as u32);
+            }
+            crate::guest_write_u32(lenp, 800);
+            crate::guest_zero(out, 800);
+        }
+        regs = Regs::new();
+        regs.x[0] = mib;
+        regs.x[1] = 4;
+        regs.x[2] = out;
+        regs.x[3] = lenp;
+        s_sysctl(&mut env, &mut regs);
+        assert_eq!(regs.x[0] as i64, 0, "sysctl(KERN_PROC) must succeed");
+        let p_pid = unsafe { crate::guest_read_u32(out + 40) };
+        assert_eq!(p_pid as i32, GUEST_PID, "kinfo p_pid must equal getpid()");
+    }
+
+    #[test]
+    fn missing_registry_is_created_empty() {
+        let tmp = std::env::temp_dir().join(format!("i2d64-reg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let docs = tmp.join("Documents");
+        std::fs::create_dir_all(&docs).unwrap();
+
+        let reg = docs.join("fusion.registry");
+        assert!(create_empty_state_registry(&reg));
+        assert!(reg.exists());
+        assert_eq!(std::fs::read(&reg).unwrap(), b"");
+
+        // Non-registry files are untouched.
+        let save = docs.join("save.dat");
+        assert!(!create_empty_state_registry(&save));
+        assert!(!save.exists());
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
