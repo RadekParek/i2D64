@@ -1927,41 +1927,179 @@ fn s_bsearch(env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(0);
 }
 
-static PRNG_SEED: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0x5deece66d);
+// ---- rand()/random(): Darwin's nonlinear additive-feedback generator ----
+//
+// On Darwin (Apple Libc, FreeBSD lineage) rand()/random() are the TYPE_3
+// "nonlinear additive feedback" generator: a 31-word state, two rotating
+// pointers, output ((state[f] += state[r]) >> 1) & 0x7fffffff. Games seed
+// it with srand()/srandom() and derive save-file obfuscation and crypto
+// keystreams from the exact sequence - data obfuscated at build time on
+// real Darwin only decodes with the identical algorithm (Angry Birds
+// Star Wars 2 registry/config blobs). Reproduces the canonical table
+// shared by FreeBSD rand.c and glibc random.c: srandom(1) yields
+// 1804289383, 846930886, 1681692777, ... (verified against the reference
+// implementation). rand()/random() share one state, as on Darwin.
 
-fn next_prng_u31() -> i32 {
-    use std::sync::atomic::Ordering;
-    let mut cur = PRNG_SEED.load(Ordering::Relaxed);
-    loop {
-        let next = cur
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        match PRNG_SEED.compare_exchange_weak(
-            cur,
-            next,
-            Ordering::Relaxed,
-            Ordering::Relaxed,
-        ) {
-            Ok(_) => return ((next >> 33) & 0x7fff_ffff) as i32,
-            Err(actual) => cur = actual,
+const RAND_DEG: usize = 31;
+const RAND_SEP: usize = 3;
+
+struct BsdRand {
+    /// [0] holds the type tag in the C layout; data words live at [1..32].
+    state: [i32; 32],
+    fptr: usize,
+    rptr: usize,
+    /// When set (via setstate), the data words mirror guest memory at
+    /// `guest_buf + 12` (layout: [type, deg, sep, 31 data words]).
+    guest_buf: u64,
+}
+
+impl BsdRand {
+    fn new() -> Self {
+        let mut state = [0i32; 32];
+        state[0] = 3; // TYPE_3
+        state[1..32].copy_from_slice(&[
+            -1726662223, 379960547, 1735697613, 1040273694, 1313901226,
+            1627687941, -179304937, -2073333483, 1780058412, -1989503057,
+            -615974602, 344556628, 939512070, -1249116260, 1507946756,
+            -812545463, 154635395, 1388815473, -1926676823, 525320961,
+            -1009028674, 968117788, -123449607, 1284210865, 435012392,
+            -2017506339, -911064859, -370259173, 1132637927, 1398500161,
+            -205601318,
+        ]);
+        Self { state, fptr: 1 + RAND_SEP, rptr: 1, guest_buf: 0 }
+    }
+
+    fn step(&mut self) -> i32 {
+        let val = self.state[self.fptr].wrapping_add(self.state[self.rptr]);
+        self.state[self.fptr] = val;
+        let out = (val >> 1) & 0x7fff_ffff;
+        self.fptr += 1;
+        if self.fptr >= 32 {
+            self.fptr = 1;
+            self.rptr += 1;
+        } else {
+            self.rptr += 1;
+            if self.rptr >= 32 {
+                self.rptr = 1;
+            }
+        }
+        out
+    }
+
+    fn seed(&mut self, x: u32) {
+        self.state[1] = x as i32;
+        for i in 2..32 {
+            let prev = self.state[i - 1] as i64;
+            let hi = prev / 127773;
+            let lo = prev % 127773;
+            let mut t = 16807 * lo - 2836 * hi;
+            if t < 0 {
+                t += 2147483647;
+            }
+            self.state[i] = t as i32;
+        }
+        self.fptr = 1 + RAND_SEP;
+        self.rptr = 1;
+        for _ in 0..(10 * RAND_DEG) {
+            self.step();
+        }
+    }
+
+    fn sync_to_guest(&self) {
+        if self.guest_buf >= 0x1000 {
+            let mut words = [0u8; 31 * 4];
+            for (i, w) in self.state[1..32].iter().enumerate() {
+                words[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+            }
+            // SAFETY: guest buffer sized by initstate/setstate contract.
+            unsafe { crate::guest_write(self.guest_buf + 12, &words) };
         }
     }
 }
 
+static BSD_RAND: std::sync::OnceLock<std::sync::Mutex<BsdRand>> = std::sync::OnceLock::new();
+
+fn with_bsd_rand<T>(f: impl FnOnce(&mut BsdRand) -> T) -> T {
+    let lock = BSD_RAND.get_or_init(|| std::sync::Mutex::new(BsdRand::new()));
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let out = f(&mut guard);
+    guard.sync_to_guest();
+    out
+}
+
 fn s_rand(_env: &mut Environment, regs: &mut Regs) {
-    regs.set_ret_i64(next_prng_u31() as i64);
+    regs.set_ret_i64(with_bsd_rand(|r| r.step()) as i64);
 }
 fn s_srand(_env: &mut Environment, regs: &mut Regs) {
-    let seed = (regs.arg_u32(0) as u64) | 1;
-    PRNG_SEED.store(seed, std::sync::atomic::Ordering::Relaxed);
+    let seed = regs.arg_u32(0);
+    with_bsd_rand(|r| r.seed(seed));
 }
 fn s_random(_env: &mut Environment, regs: &mut Regs) {
-    regs.set_ret_i64(next_prng_u31() as i64);
+    regs.set_ret_i64(with_bsd_rand(|r| r.step()) as i64);
 }
 fn s_srandom(_env: &mut Environment, regs: &mut Regs) {
-    let seed = (regs.arg_u32(0) as u64) | 1;
-    PRNG_SEED.store(seed, std::sync::atomic::Ordering::Relaxed);
+    let seed = regs.arg_u32(0);
+    with_bsd_rand(|r| r.seed(seed));
+}
+
+/// `int rand_r(unsigned *seed)` - the POSIX re-entrant LCG.
+fn s_rand_r(_env: &mut Environment, regs: &mut Regs) {
+    let seed_ptr = regs.arg_int(0);
+    if seed_ptr < 0x1000 {
+        regs.set_ret_int(i2d64_core::memory::DARWIN_EINVAL as u64);
+        return;
+    }
+    // SAFETY: caller-provided unsigned seed cell.
+    let mut seed = unsafe { crate::guest_read_u32(seed_ptr) };
+    seed = seed.wrapping_mul(1103515245).wrapping_add(12345);
+    unsafe { crate::guest_write_u32(seed_ptr, seed) };
+    regs.set_ret_i64(((seed >> 16) & 0x7fff) as i64);
+}
+
+/// `char *initstate(unsigned seed, char *state, size_t size)` - BSD
+/// stateful generator. Buffer layout: [type, deg, sep, 31 data words].
+fn s_initstate(env: &mut Environment, regs: &mut Regs) {
+    let seed = regs.arg_u32(0);
+    let state_buf = regs.arg_int(1);
+    let size = regs.arg_int(2) as usize;
+    if state_buf < 0x1000 || size < 4 * (3 + RAND_DEG) {
+        regs.set_ret_int(0);
+        return;
+    }
+    let old = with_bsd_rand(|r| r.guest_buf);
+    with_bsd_rand(|r| {
+        r.seed(seed);
+        r.guest_buf = state_buf;
+        unsafe {
+            crate::guest_write_u32(state_buf, 3); // TYPE_3
+            crate::guest_write_u32(state_buf + 4, RAND_DEG as u32);
+            crate::guest_write_u32(state_buf + 8, RAND_SEP as u32);
+        }
+    });
+    regs.set_ret_int(old);
+}
+
+/// `char *setstate(char *state)` - switch the active generator state.
+fn s_setstate(_env: &mut Environment, regs: &mut Regs) {
+    let state_buf = regs.arg_int(0);
+    if state_buf < 0x1000 {
+        regs.set_ret_int(0);
+        return;
+    }
+    let old = with_bsd_rand(|r| r.guest_buf);
+    with_bsd_rand(|r| {
+        r.guest_buf = state_buf;
+        // SAFETY: initstate-formatted buffer contract.
+        unsafe {
+            for i in 0..RAND_DEG {
+                let w = crate::guest_read_u32(state_buf + 12 + (i as u64) * 4);
+                r.state[i + 1] = w as i32;
+            }
+        }
+        r.fptr = 1 + RAND_SEP;
+        r.rptr = 1;
+    });
+    regs.set_ret_int(old);
 }
 
 fn arc4_bytes(n: usize) -> Vec<u8> {
@@ -1970,7 +2108,7 @@ fn arc4_bytes(n: usize) -> Vec<u8> {
         let _ = f.read_exact(&mut buf);
     } else {
         for b in buf.iter_mut() {
-            *b = (next_prng_u31() & 0xff) as u8;
+            *b = (with_bsd_rand(|r| r.step()) & 0xff) as u8;
         }
     }
     buf
@@ -7839,7 +7977,23 @@ fn sysctl_lookup(env: &mut Environment, mib: &[i32]) -> Option<Vec<u8>> {
             kp[40..44].copy_from_slice(&GUEST_PID.to_le_bytes()); // p_pid
             kp[240] = 47; // p_priority (PRI_USER)
             kp[241] = 47; // p_usrpri
-            let prog = state(env).libc.progname.clone();
+            // p_comm = basename of the exec'd binary (set at exec, NOT
+            // changed by setprogname) - engines compare it against the
+            // dyld image name. MC saw comm='Minecraft' (the bundle name
+            // the game set via setprogname) vs the binary 'minecraftpe'.
+            let exec_name = env
+                .images
+                .iter()
+                .find(|i| i.is_main)
+                .and_then(|i| {
+                    std::path::Path::new(&i.path)
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                })
+                .filter(|n| !n.is_empty());
+            let prog = exec_name
+                .clone()
+                .unwrap_or_else(|| state(env).libc.progname.clone());
             let comm = prog.as_bytes();
             let take = comm.len().min(16);
             kp[243..243 + take].copy_from_slice(&comm[..take]); // p_comm[17]
@@ -7867,9 +8021,10 @@ fn sysctl_lookup(env: &mut Environment, mib: &[i32]) -> Option<Vec<u8>> {
             kp[576..580].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes()); // e_tpgid = -1
             kp[616..622].copy_from_slice(b"mobile"); // e_login
             log_once!(
-                "KERN_PROC kinfo: pid={} comm='{}' uid={} gid={} pgrp={} ppid=1",
+                "KERN_PROC kinfo: pid={} comm='{}' exec='{}' uid={} gid={} pgrp={} ppid=1",
                 GUEST_PID,
                 prog,
+                exec_name.unwrap_or_default(),
                 GUEST_UID,
                 GUEST_GID,
                 GUEST_PID
@@ -10137,19 +10292,31 @@ fn s_semaphore_create(_env: &mut Environment, regs: &mut Regs) {
 }
 
 /// `kern_return_t mach_port_allocate(ipc_space_t task, mach_port_right_t right, mach_port_name_t *name)`
+/// Mach port names are per-task small integers minted by the kernel.
+/// Every allocation gets a unique name from one namespace shared with
+/// thread ports (was a constant 0x401 for every allocation).
+pub(crate) static MACH_PORT_NEXT: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0x200);
+
+pub(crate) fn next_mach_port_name() -> u32 {
+    MACH_PORT_NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 fn s_mach_port_allocate(_env: &mut Environment, regs: &mut Regs) {
     let name_out = regs.arg_int(2);
+    let name = next_mach_port_name();
     if name_out >= 0x1000 {
-        unsafe { crate::guest_write_u32(name_out, 0x401) };
+        unsafe { crate::guest_write_u32(name_out, name) };
     }
     regs.set_ret_int(0);
 }
 
 /// `mach_port_t mach_thread_self(void)`
 fn s_mach_thread_self(env: &mut Environment, regs: &mut Regs) {
-    // Same identity space as pthread_mach_thread_np/pthread_self — one
-    // stable per-thread handle (was a constant 0x203 for all threads).
-    regs.set_ret_int(crate::dispatch_pthread::pthread_handle(env));
+    // Per-thread mach port from the same allocator mach_port_allocate uses.
+    let handle = crate::dispatch_pthread::pthread_handle(env);
+    let port = crate::dispatch_pthread::thread_mach_port(env, handle);
+    regs.set_ret_int(port);
 }
 
 // ---- Network interfaces (`<net/if.h>`, `<ifaddrs.h>`) & POSIX sockets -----------
@@ -11337,6 +11504,9 @@ pub fn register(table: &mut Vec<(&'static str, HostFn)>) {
     table.push(("qsort", s_qsort));
     table.push(("raise", s_raise));
     table.push(("rand", s_rand));
+    table.push(("rand_r", s_rand_r));
+    table.push(("initstate", s_initstate));
+    table.push(("setstate", s_setstate));
     table.push(("random", s_random));
     table.push(("pread", s_pread));
     table.push(("read", s_read));
@@ -12378,11 +12548,13 @@ mod pid_consistency_tests {
         };
 
         assert_ne!(self_id, 0);
-        assert_eq!(mach, self_id, "pthread_mach_thread_np must be the thread handle");
-        assert_eq!(mach_arg, self_id, "explicit pthread_t resolves to same port");
         assert_eq!(kern, self_id, "__thread_selfid must agree with pthread_self");
         assert_eq!(tid_out, self_id, "pthread_threadid_np must agree");
-        assert_eq!(mach_thread_self_val, self_id, "mach_thread_self must agree");
+        // Mach ports are a real per-task namespace, distinct from pthread
+        // handles: stable per thread and identical from both entry points.
+        assert_ne!(mach, 0);
+        assert_eq!(mach, mach_thread_self_val, "pthread_mach_thread_np must equal mach_thread_self");
+        assert_eq!(mach_arg, mach, "explicit pthread_t resolves to same port");
     }
 
     #[test]
@@ -12402,5 +12574,73 @@ mod pid_consistency_tests {
         assert!(!create_empty_state_registry(&save));
         assert!(!save.exists());
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn darwin_rand_matches_reference_sequences() {
+        // The canonical TYPE_3 sequences: srandom(1) yields 1804289383,
+        // 846930886, 1681692777, ... on Darwin/FreeBSD/glibc alike. Games
+        // derive save-file keystreams from exactly these numbers.
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut env = Environment::new(Settings::default());
+
+        let srand = |env: &mut Environment, seed: u32| {
+            let mut regs = Regs::new();
+            regs.x[0] = seed as u64;
+            s_srand(env, &mut regs);
+        };
+        let rand = |env: &mut Environment| -> i64 {
+            let mut regs = Regs::new();
+            s_rand(env, &mut regs);
+            regs.x[0] as i64
+        };
+
+        srand(&mut env, 1);
+        let v: Vec<i64> = (0..5).map(|_| rand(&mut env)).collect();
+        assert_eq!(v, vec![1804289383, 846930886, 1681692777, 1714636915, 1957747793]);
+
+        srand(&mut env, 42);
+        let v: Vec<i64> = (0..5).map(|_| rand(&mut env)).collect();
+        assert_eq!(v, vec![71876166, 708592740, 1483128881, 907283241, 442951012]);
+
+        // random()/srandom() share the same generator on Darwin.
+        let mut regs = Regs::new();
+        regs.x[0] = 1;
+        s_srandom(&mut env, &mut regs);
+        let mut regs = Regs::new();
+        s_random(&mut env, &mut regs);
+        assert_eq!(regs.x[0] as i64, 1804289383);
+    }
+
+    #[test]
+    fn mach_port_allocator_mints_unique_names() {
+        let mut env = Environment::new(Settings::default());
+        let slot = guest_malloc(4).to_bits();
+        let mut names = Vec::new();
+        for _ in 0..3 {
+            let mut regs = Regs::new();
+            regs.x[0] = 0;
+            regs.x[1] = 0;
+            regs.x[2] = slot;
+            s_mach_port_allocate(&mut env, &mut regs);
+            assert_eq!(regs.x[0], 0);
+            names.push(unsafe { crate::guest_read_u32(slot) });
+        }
+        assert!(names[0] != names[1] && names[1] != names[2], "each allocate() gets a unique name: {names:?}");
+
+        // Thread ports come from the same namespace and are stable.
+        let t1 = {
+            let mut regs = Regs::new();
+            s_mach_thread_self(&mut env, &mut regs);
+            regs.x[0]
+        };
+        let t2 = {
+            let mut regs = Regs::new();
+            s_mach_thread_self(&mut env, &mut regs);
+            regs.x[0]
+        };
+        assert_eq!(t1, t2, "thread port must be stable across calls");
+        assert!(!names.contains(&(t1 as u32)), "thread port distinct from allocated ports");
     }
 }

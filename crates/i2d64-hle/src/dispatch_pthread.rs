@@ -45,6 +45,9 @@ pub struct DispatchPthreadState {
     /// Queue labels handed to `dispatch_queue_create`, cached as guest
     /// C strings so `dispatch_queue_get_label` returns a stable pointer.
     pub queue_labels: HashMap<GuestUSize, GuestUSize>,
+    /// Per-thread mach port names (pthread handle -> port), one namespace
+    /// with mach_port_allocate.
+    pub thread_mach_ports: HashMap<u64, u32>,
     /// `dispatch_queue_set_specific` values keyed by (queue, key).
     pub queue_specific: HashMap<(GuestUSize, GuestUSize), GuestUSize>,
     pub image_name_cache: HashMap<usize, GuestUSize>,
@@ -83,6 +86,7 @@ impl DispatchPthreadState {
             main_queue_tasks: VecDeque::new(),
             queue_targets: HashMap::new(),
             queue_labels: HashMap::new(),
+            thread_mach_ports: HashMap::new(),
             queue_specific: HashMap::new(),
             image_name_cache: HashMap::new(),
             identity_codecvt: 0,
@@ -942,6 +946,19 @@ pub(crate) fn pthread_handle(env: &Environment) -> u64 {
         .filter(|handle| *handle != 0).unwrap_or(MAIN_PTHREAD)
 }
 
+/// Stable per-thread mach port: lazily minted from the shared mach port
+/// namespace so `mach_port_allocate`-created ports and thread ports never
+/// collide and `mach_thread_self` == `pthread_mach_thread_np(self)`.
+pub(crate) fn thread_mach_port(env: &mut Environment, handle: u64) -> u64 {
+    let st = &mut crate::state(env).dispatch;
+    if let Some(&port) = st.thread_mach_ports.get(&handle) {
+        return port as u64;
+    }
+    let port = crate::libc::next_mach_port_name();
+    st.thread_mach_ports.insert(handle, port);
+    port as u64
+}
+
 pub fn s_pthread_self(env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(pthread_handle(env));
 }
@@ -1262,13 +1279,12 @@ pub fn s_pthread_cancel(_env: &mut Environment, regs: &mut Regs) {
 }
 
 pub fn s_pthread_mach_thread_np(env: &mut Environment, regs: &mut Regs) {
-    // REAL per-thread mach port: the thread's stable handle (same identity
-    // space as pthread_self/pthread_threadid_np). The old constant 0x103
-    // made every thread look identical — games key TLS/thread-locals by
-    // this port, so all threads collided into one slot and cross-thread
-    // sanity checks (MC 1.17.0's engine abort) saw inconsistent identity.
+    // REAL per-thread mach port from the task's mach port namespace (the
+    // same allocator mach_port_allocate uses). Games that allocate ports
+    // and key thread structures by them need one coherent namespace.
     let thread = regs.arg_int(0);
-    let port = if thread != 0 { thread } else { pthread_handle(env) };
+    let handle = if thread != 0 { thread } else { pthread_handle(env) };
+    let port = thread_mach_port(env, handle);
     regs.set_ret_int(port);
 }
 
