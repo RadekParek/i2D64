@@ -1845,6 +1845,25 @@ pub fn s_cxa_throw(env: &mut Environment, regs: &mut Regs) {
     // HEAP POINTER inside the object and can hold arbitrary binary, so
     // pointers are followed and bytes are printed escaped (never an
     // is_ascii filter - that hid the input all along).
+    unsafe fn dump_esc_err(label: &str, ptr: u64, len: usize) {
+        if ptr < 0x10000 || !i2d64_core::mem::is_valid_guest_ptr(ptr) {
+            return;
+        }
+        let data = crate::guest_read(ptr, len);
+        let mut esc = String::new();
+        for b in &data {
+            match b {
+                b'\n' => esc.push_str("\\n"),
+                b'\r' => esc.push_str("\\r"),
+                b'\t' => esc.push_str("\\t"),
+                b'"' => esc.push_str("\\\""),
+                b'\\' => esc.push_str("\\\\"),
+                0x20..=0x7e => esc.push(*b as char),
+                _ => esc.push_str(&format!("\\x{b:02x}")),
+            }
+        }
+        i2d64_log::log_error!("exception {label} @{ptr:#x} [{len}] = \"{esc}\"");
+    }
     unsafe fn dump_esc(label: &str, ptr: u64, len: usize) {
         if ptr < 0x10000 || !i2d64_core::mem::is_valid_guest_ptr(ptr) {
             return;
@@ -1867,22 +1886,39 @@ pub fn s_cxa_throw(env: &mut Environment, regs: &mut Regs) {
     unsafe {
         if i2d64_core::mem::is_valid_guest_ptr(object) {
             let raw = crate::guest_read(object, 192);
-            // Per-slot adaptive dump: show every 8-byte word; follow any
-            // word that points at mapped memory (48 bytes escaped + one
-            // more dereference level when that in turn holds a pointer).
+            // Per-slot adaptive dump. Compact on purpose: the report
+            // trims long warning lists, so pointers get their own ERROR
+            // lines (they survive) and scalar words share one summary.
+            // AB SW2 ParseError layout: {vptr, string@8, i32 line@32,
+            // char* input@40, char reason[16]@48} - the input pointer is
+            // dumped with 256 bytes first, escaped, never ASCII-filtered.
+            for (label, ptr) in [("obj+40(input)", u64::from_le_bytes(raw[40..48].try_into().unwrap())),
+                                 ("obj+8", u64::from_le_bytes(raw[8..16].try_into().unwrap()))] {
+                if ptr > 0x10000 && i2d64_core::mem::is_valid_guest_ptr(ptr) {
+                    dump_esc_err(label, ptr, 256);
+                }
+            }
+            let mut scalars = String::new();
             for slot in (0..192).step_by(8) {
                 let word = u64::from_le_bytes(raw[slot..slot + 8].try_into().unwrap());
-                i2d64_log::log_warn!("exception obj+{}: {:#018x}", slot, word);
+                if word == 0 {
+                    continue;
+                }
                 if word > 0x10000 && i2d64_core::mem::is_valid_guest_ptr(word) {
-                    dump_esc(&format!("obj+{slot}->"), word, 48);
+                    dump_esc_err(&format!("obj+{slot}"), word, 96);
                     let inner = crate::guest_read(word, 8);
                     if inner.len() == 8 {
                         let p2 = u64::from_le_bytes(inner.try_into().unwrap());
                         if p2 > 0x10000 && p2 != word && i2d64_core::mem::is_valid_guest_ptr(p2) {
-                            dump_esc(&format!("obj+{slot}->*{p2:#x}"), p2, 48);
+                            dump_esc_err(&format!("obj+{slot}->*{p2:#x}"), p2, 96);
                         }
                     }
+                } else if scalars.len() < 200 {
+                    scalars.push_str(&format!("+{slot}={word:#x} "));
                 }
+            }
+            if !scalars.is_empty() {
+                i2d64_log::log_warn!("exception scalars: {}", scalars.trim_end());
             }
             // Known string slots (libc++ alt layout: long iff byte23 bit7).
             for slot in [8usize, 32, 56, 80] {
@@ -1947,24 +1983,81 @@ unsafe fn cxa_type_name(env: &Environment, typeinfo: GuestUSize) -> Option<Strin
     crate::guest_cstring(env, name_ptr)
 }
 
-pub fn s_cxa_guard_acquire(_env: &mut Environment, regs: &mut Regs) {
+/// Guard variables whose static initializer is currently running, with
+/// the owning guest thread (serialized cross-thread init: losers wait).
+fn guard_owners() -> &'static std::sync::Mutex<std::collections::HashMap<u64, u64>> {
+    static TABLE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<u64, u64>>> =
+        std::sync::OnceLock::new();
+    TABLE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+pub fn s_cxa_guard_acquire(env: &mut Environment, regs: &mut Regs) {
     let guard = regs.arg_int(0);
     if guard == 0 {
         regs.set_ret_int(0);
         return;
     }
-    let initialized = unsafe { *(guard as *const u8) };
-    if initialized == 0 {
-        regs.set_ret_int(1);
-    } else {
+    if unsafe { *(guard as *const u8) } != 0 {
         regs.set_ret_int(0);
+        return;
     }
+    let me = i2d64_core::thread::current_guest_thread_id();
+    for _ in 0..100_000 {
+        let won = {
+            let mut owners = guard_owners().lock().unwrap_or_else(|e| e.into_inner());
+            match owners.get(&guard) {
+                Some(&holder) if holder != me => None, // another thread inits
+                Some(&_) => Some(true),                // re-entrant: let it run
+                None => {
+                    owners.insert(guard, me);
+                    Some(true)
+                }
+            }
+        };
+        match won {
+            Some(true) => {
+                regs.set_ret_int(1);
+                return;
+            }
+            Some(false) => unreachable!(),
+            None => {
+                // Wait for the initializer to finish.
+                std::thread::yield_now();
+                if unsafe { *(guard as *const u8) } != 0 {
+                    guard_owners()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&guard);
+                    regs.set_ret_int(0);
+                    return;
+                }
+            }
+        }
+    }
+    // Deadlock-avoiding fallback: run the initializer ourselves.
+    i2d64_log::log_warn!("cxa_guard_acquire({guard:#x}): initializer never finished; running it anyway");
+    regs.set_ret_int(1);
 }
 
 pub fn s_cxa_guard_release(_env: &mut Environment, regs: &mut Regs) {
     let guard = regs.arg_int(0);
     if guard != 0 {
         unsafe { *(guard as *mut u8) = 1 };
+        guard_owners()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&guard);
+    }
+    regs.set_ret_int(0);
+}
+
+pub fn s_cxa_guard_abort(_env: &mut Environment, regs: &mut Regs) {
+    let guard = regs.arg_int(0);
+    if guard != 0 {
+        guard_owners()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&guard);
     }
     regs.set_ret_int(0);
 }
@@ -2345,6 +2438,164 @@ pub fn s_libcpp_string_find_pkc_mm(_env: &mut Environment, regs: &mut Regs) {
         }
     }
     regs.set_ret_int(u64::MAX);
+}
+
+/// Shared search core for the libc++ `find`/`rfind`/`find_*_of` family.
+/// `n_cap` limits the needle length (usize::MAX = whole needle).
+#[derive(Clone, Copy)]
+enum StrSearch {
+    Find,
+    RFind,
+    FirstOf,
+    LastOf,
+    FirstNotOf,
+    LastNotOf,
+}
+
+fn str_search(kind: StrSearch, hay: &[u8], needle: &[u8], pos: usize, n_cap: usize) -> u64 {
+    let needle = &needle[..needle.len().min(n_cap)];
+    match kind {
+        StrSearch::Find => {
+            if needle.is_empty() {
+                return if pos <= hay.len() { pos as u64 } else { u64::MAX };
+            }
+            if pos >= hay.len() || needle.len() > hay.len() {
+                return u64::MAX;
+            }
+            hay[pos..]
+                .windows(needle.len())
+                .position(|w| w == needle)
+                .map(|o| (pos + o) as u64)
+                .unwrap_or(u64::MAX)
+        }
+        StrSearch::RFind => {
+            if needle.is_empty() {
+                return pos.min(hay.len()) as u64;
+            }
+            let limit = pos.saturating_add(needle.len()).min(hay.len());
+            if limit < needle.len() {
+                return u64::MAX;
+            }
+            hay[..limit]
+                .windows(needle.len())
+                .rposition(|w| w == needle)
+                .map(|o| o as u64)
+                .unwrap_or(u64::MAX)
+        }
+        StrSearch::FirstOf => {
+            if needle.is_empty() || pos >= hay.len() {
+                return u64::MAX;
+            }
+            hay[pos..]
+                .iter()
+                .position(|b| needle.contains(b))
+                .map(|o| (pos + o) as u64)
+                .unwrap_or(u64::MAX)
+        }
+        StrSearch::LastOf => {
+            if needle.is_empty() || hay.is_empty() {
+                return u64::MAX;
+            }
+            let limit = pos.saturating_add(1).min(hay.len());
+            hay[..limit]
+                .iter()
+                .rposition(|b| needle.contains(b))
+                .map(|o| o as u64)
+                .unwrap_or(u64::MAX)
+        }
+        StrSearch::FirstNotOf => {
+            if pos >= hay.len() {
+                return u64::MAX;
+            }
+            hay[pos..]
+                .iter()
+                .position(|b| !needle.contains(b))
+                .map(|o| (pos + o) as u64)
+                .unwrap_or(u64::MAX)
+        }
+        StrSearch::LastNotOf => {
+            if hay.is_empty() {
+                return u64::MAX;
+            }
+            let limit = pos.saturating_add(1).min(hay.len());
+            hay[..limit]
+                .iter()
+                .rposition(|b| !needle.contains(b))
+                .map(|o| o as u64)
+                .unwrap_or(u64::MAX)
+        }
+    }
+}
+
+/// Generate the `(needle, pos)` / `(needle, pos, n)` search forms for one
+/// libc++ family: the `const char*` and `const string&` needle spellings
+/// (`find(const char*, pos)`, `find(const string&, pos, n)`, ...) that the
+/// 3-arg table below does not cover. Missing overloads fell into return-0
+/// stubs and silently broke every extractor that used them.
+macro_rules! search_family {
+    ($kind:expr, $pkc_m:ident, $str_m:ident, $str_mm:ident) => {
+        pub fn $pkc_m(_env: &mut Environment, regs: &mut Regs) {
+            let this = regs.arg_int(0);
+            let s_ptr = regs.arg_int(1);
+            let pos = regs.arg_int(2) as usize;
+            let hay = unsafe { libcpp_string_read_bytes(this) };
+            let needle = unsafe { crate::guest_string(s_ptr) }
+                .map(String::into_bytes)
+                .unwrap_or_default();
+            regs.set_ret_int(str_search($kind, &hay, &needle, pos, usize::MAX));
+        }
+        pub fn $str_m(_env: &mut Environment, regs: &mut Regs) {
+            let this = regs.arg_int(0);
+            let other = regs.arg_int(1);
+            let pos = regs.arg_int(2) as usize;
+            let hay = unsafe { libcpp_string_read_bytes(this) };
+            let needle = unsafe { libcpp_string_read_bytes(other) };
+            regs.set_ret_int(str_search($kind, &hay, &needle, pos, usize::MAX));
+        }
+        pub fn $str_mm(_env: &mut Environment, regs: &mut Regs) {
+            let this = regs.arg_int(0);
+            let other = regs.arg_int(1);
+            let pos = regs.arg_int(2) as usize;
+            let n = regs.arg_int(3) as usize;
+            let hay = unsafe { libcpp_string_read_bytes(this) };
+            let needle = unsafe { libcpp_string_read_bytes(other) };
+            regs.set_ret_int(str_search($kind, &hay, &needle, pos, n));
+        }
+    };
+}
+
+search_family!(StrSearch::Find, s_str_find_pkc_m, s_str_find_str_m, s_str_find_str_mm);
+macro_rules! search_family_char {
+    ($kind:expr, $c_m:ident) => {
+        pub fn $c_m(_env: &mut Environment, regs: &mut Regs) {
+            let this = regs.arg_int(0);
+            let ch = (regs.arg_int(1) & 0xff) as u8;
+            let pos = regs.arg_int(2) as usize;
+            let hay = unsafe { libcpp_string_read_bytes(this) };
+            regs.set_ret_int(str_search($kind, &hay, &[ch], pos, usize::MAX));
+        }
+    };
+}
+search_family_char!(StrSearch::FirstOf, s_str_first_of_c_m);
+search_family_char!(StrSearch::LastOf, s_str_last_of_c_m);
+search_family_char!(StrSearch::FirstNotOf, s_str_first_not_of_c_m);
+search_family_char!(StrSearch::LastNotOf, s_str_last_not_of_c_m);
+search_family!(StrSearch::RFind, s_str_rfind_pkc_m, s_str_rfind_str_m, s_str_rfind_str_mm);
+search_family!(StrSearch::FirstOf, s_str_first_of_pkc_m, s_str_first_of_str_m, s_str_first_of_str_mm);
+search_family!(StrSearch::LastOf, s_str_last_of_pkc_m, s_str_last_of_str_m, s_str_last_of_str_mm);
+search_family!(StrSearch::FirstNotOf, s_str_first_not_of_pkc_m, s_str_first_not_of_str_m, s_str_first_not_of_str_mm);
+search_family!(StrSearch::LastNotOf, s_str_last_not_of_pkc_m, s_str_last_not_of_str_m, s_str_last_not_of_str_mm);
+
+/// `std::__1::basic_string<char>::substr(unsigned long, unsigned long) const`
+/// with the 1-arg spelling `substr(pos)` -> npos length.
+pub fn s_libcpp_string_substr_m(_env: &mut Environment, regs: &mut Regs) {
+    let this = regs.arg_int(0);
+    let pos = regs.arg_int(1) as usize;
+    let out = regs.arg_int(2);
+    let hay = unsafe { libcpp_string_read_bytes(this) };
+    let bytes = if pos <= hay.len() { &hay[pos..] } else { &[][..] };
+    unsafe { libcpp_string_write_bytes(out, bytes, 0) };
+    regs.set_ret_int(0);
 }
 
 /// `std::__1::basic_string<char>::find(char, unsigned long) const`
@@ -5090,7 +5341,7 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
         ("_ZNKSt3__119__shared_weak_count13__get_deleterERKSt9type_info", |_, regs| regs.set_ret_int(0)),
         ("__cxa_guard_acquire", s_cxa_guard_acquire),
         ("__cxa_guard_release", s_cxa_guard_release),
-        ("__cxa_guard_abort", s_pthread_ok),
+        ("__cxa_guard_abort", s_cxa_guard_abort),
         ("__cxa_allocate_exception", s_cxa_allocate_exception),
         ("__cxa_free_exception", s_pthread_ok),
         ("__cxa_throw", s_cxa_throw),
@@ -5364,6 +5615,98 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
         (
             "_ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE4findEPKcmm",
             s_libcpp_string_find_pkc_mm,
+        ),
+        (
+            "_ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE4findEPKcm",
+            s_str_find_pkc_m,
+        ),
+        (
+            "_ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE4findERKS2_m",
+            s_str_find_str_m,
+        ),
+        (
+            "_ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE4findERKS2_mm",
+            s_str_find_str_mm,
+        ),
+        (
+            "_ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE5rfindEPKcm",
+            s_str_rfind_pkc_m,
+        ),
+        (
+            "_ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE5rfindERKS2_m",
+            s_str_rfind_str_m,
+        ),
+        (
+            "_ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE5rfindERKS2_mm",
+            s_str_rfind_str_mm,
+        ),
+        (
+            "_ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE13find_first_ofEcm",
+            s_str_first_of_c_m,
+        ),
+        (
+            "_ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE13find_first_ofEPKcm",
+            s_str_first_of_pkc_m,
+        ),
+        (
+            "_ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE13find_first_ofERKS2_m",
+            s_str_first_of_str_m,
+        ),
+        (
+            "_ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE13find_first_ofERKS2_mm",
+            s_str_first_of_str_mm,
+        ),
+        (
+            "_ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE12find_last_ofEcm",
+            s_str_last_of_c_m,
+        ),
+        (
+            "_ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE12find_last_ofEPKcm",
+            s_str_last_of_pkc_m,
+        ),
+        (
+            "_ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE12find_last_ofERKS2_m",
+            s_str_last_of_str_m,
+        ),
+        (
+            "_ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE12find_last_ofERKS2_mm",
+            s_str_last_of_str_mm,
+        ),
+        (
+            "_ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE17find_first_not_ofEcm",
+            s_str_first_not_of_c_m,
+        ),
+        (
+            "_ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE17find_first_not_ofEPKcm",
+            s_str_first_not_of_pkc_m,
+        ),
+        (
+            "_ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE17find_first_not_ofERKS2_m",
+            s_str_first_not_of_str_m,
+        ),
+        (
+            "_ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE17find_first_not_ofERKS2_mm",
+            s_str_first_not_of_str_mm,
+        ),
+        (
+            "_ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE16find_last_not_ofEcm",
+            s_str_last_not_of_c_m,
+        ),
+        (
+            "_ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE16find_last_not_ofEPKcm",
+            s_str_last_not_of_pkc_m,
+        ),
+        (
+            "_ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE16find_last_not_ofERKS2_m",
+            s_str_last_not_of_str_m,
+        ),
+        (
+            "_ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE16find_last_not_ofERKS2_mm",
+            s_str_last_not_of_str_mm,
+        ),
+        (
+            "_ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6substrEm",
+            s_libcpp_string_substr_m,
         ),
         (
             "_ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE4findEcm",

@@ -7269,8 +7269,13 @@ fn s_uname(env: &mut Environment, regs: &mut Regs) {
         fail(env, regs, DEFAULT);
         return;
     }
-    // struct utsname: 5 x char[256].
-    let fields = ["Darwin", "localhost", "22.1.0", "Darwin Kernel Version 22.1.0", "arm64"];
+    // struct utsname: 5 x char[256] (sysname, nodename, release,
+    // version, machine). On iOS machine == the model identifier and the
+    // release/version must match the sysctl strings exactly.
+    let release = sysctl_darwin_release(env);
+    let version = sysctl_darwin_version(env).replace('\0', "");
+    let machine = env.settings.device_model().model_identifier.to_string();
+    let fields = ["Darwin".to_string(), "localhost".to_string(), release, version, machine];
     for (i, f) in fields.iter().enumerate() {
         let base = buf + (i as GuestUSize) * 256;
         // SAFETY: guest utsname buffer per contract.
@@ -7852,6 +7857,58 @@ fn signal_handler_of(env: &mut Environment, sig: i32) -> GuestUSize {
 /// Delivery to a guest handler cannot happen asynchronously in this
 /// model, so a custom handler is logged and the signal is dropped;
 /// default-action fatal signals terminate the guest process.
+/// Queued signals awaiting async delivery at the next dispatch safe point.
+fn pending_signals() -> &'static std::sync::Mutex<std::collections::VecDeque<i32>> {
+    static QUEUE: std::sync::OnceLock<std::sync::Mutex<std::collections::VecDeque<i32>>> =
+        std::sync::OnceLock::new();
+    QUEUE.get_or_init(|| std::sync::Mutex::new(std::collections::VecDeque::new()))
+}
+
+/// Signal-pump hook: runs at every host dispatch safe point (see
+/// `Environment::dispatch_hook`). Guest handlers execute between guest
+/// calls - never in the middle of one - and while running, delivery is
+/// blocked (the core re-entrancy guard), matching POSIX semantics of a
+/// handler running with its own signal masked.
+pub fn pump_pending_signals(env: &mut Environment) {
+    for _ in 0..4 {
+        let sig = {
+            let mut q = pending_signals().lock().unwrap_or_else(|e| e.into_inner());
+            match q.pop_front() {
+                Some(s) => s,
+                None => break,
+            }
+        };
+        if sig <= 0 || sig >= 32 {
+            continue;
+        }
+        let handler = signal_handler_of(env, sig);
+        if handler == SIG_IGN || handler == SIG_DFL {
+            deliver_signal_default(env, sig);
+            continue;
+        }
+        let mask = {
+            let s = state(env);
+            s.libc.signal_mask
+        };
+        if mask & (1u32 << (sig - 1)) != 0 {
+            // Blocked: put it back and stop for now.
+            pending_signals()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push_front(sig);
+            break;
+        }
+        // Run the guest handler on the current thread's stack.
+        log_info!("signal {sig}: invoking guest handler {handler:#x}");
+        let mut call = Regs::new();
+        call.x[0] = sig as u64;
+        let stack_top = env.threads.current_stack_top();
+        let _ = i2d64_core::abi::call_guest_function(env, handler, &mut call, &[], stack_top);
+    }
+}
+
+/// `kill`/`raise`/`pthread_kill`: queue custom-handler signals for async
+/// delivery; default dispositions act immediately.
 fn deliver_signal(env: &mut Environment, sig: i32) {
     if sig <= 0 || sig >= 32 {
         return;
@@ -7861,11 +7918,17 @@ fn deliver_signal(env: &mut Environment, sig: i32) {
         return;
     }
     if handler != SIG_DFL {
-        log_warn!(
-            "signal {sig} delivered to guest handler {handler:#x}: asynchronous delivery is not supported yet; signal dropped"
-        );
+        pending_signals()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push_back(sig);
         return;
     }
+    deliver_signal_default(env, sig);
+}
+
+/// The SIG_DFL dispositions (terminate / ignore).
+fn deliver_signal_default(env: &mut Environment, sig: i32) {
     // Default disposition.
     match sig {
         SIGABRT => {
@@ -8064,10 +8127,63 @@ fn s_pthread_kill(env: &mut Environment, regs: &mut Regs) {
 
 /// Values reported to the guest. These describe a modern iPhone:
 /// apps use them for capability checks, not for identity.
-const SYSCTL_OSRELEASE: &[u8] = b"22.1.0\0";
-const SYSCTL_OSVERSION: &[u8] = b"20B82\0";
+/// iOS N runs Darwin N+6 (iOS 17.0 -> Darwin 23.0.0). Derived from the
+/// emulated version so sysctl/uname can never contradict NSProcessInfo -
+/// MC 1.17.0 cross-checks the environment fingerprint and aborts when the
+/// pieces disagree (we claimed iOS 17.0 while sysctl said Darwin 22.1.0 /
+/// build 20B82 = iOS 16.1 - an impossible iPhone16,2 configuration).
+fn sysctl_darwin_release(env: &Environment) -> String {
+    let (major, minor, patch) = crate::availability::emulated_ios_version(env);
+    format!("{}.{}.{}", major + 6, minor, patch)
+}
+
+fn sysctl_darwin_version(env: &Environment) -> String {
+    let rel = sysctl_darwin_release(env);
+    // Kernel banner: name, version and build are what iOS tools parse.
+    format!(
+        "Darwin Kernel Version {}: Fri Sep 15 14:41:35 PDT 2023; root:xnu-10002.1.13~5/RELEASE_ARM64_T8130\0",
+        rel
+    )
+}
+
+/// iOS marketing-version -> build number for kern.osversion.
+fn sysctl_os_build(env: &Environment) -> &'static str {
+    let (major, minor, _) = crate::availability::emulated_ios_version(env);
+    match (major, minor) {
+        (17, 0) => "21A329\0",
+        (17, _) => "21B83\0",
+        (16, _) => "20B82\0",
+        (15, _) => "19A346\0",
+        _ => "21A329\0",
+    }
+}
+
+/// Board config for known models (iOS `hw.model`); the model id itself
+/// as a last resort.
+fn board_id(model: &str) -> &'static str {
+    match model {
+        "iPhone16,2" => "D94AP\0",
+        "iPhone16,1" => "D84AP\0",
+        "iPhone15,4" => "D37AP\0",
+        "iPhone15,3" => "D83AP\0",
+        "iPhone14,7" => "D27AP\0",
+        "iPhone14,8" => "D28AP\0",
+        "iPhone14,5" => "D33AP\0",
+        "iPhone14,2" => "D64AP\0",
+        "iPhone14,3" => "D65AP\0",
+        "iPhone13,4" => "D54pAP\0",
+        "iPhone13,3" => "D53gAP\0",
+        "iPhone13,2" => "D52gAP\0",
+        "iPhone13,1" => "D52gAP\0",
+        "iPhone12,5" => "D79AP\0",
+        "iPhone12,3" => "D53pAP\0",
+        "iPhone12,1" => "N104AP\0",
+        _ => "D94AP\0",
+    }
+}
+// (os build + kernel banner now derive from the emulated iOS version)
 const SYSCTL_OSTYPE: &[u8] = b"Darwin\0";
-const SYSCTL_VERSION: &[u8] = b"Darwin Kernel Version 22.1.0: Wed Sep 28 20:43:13 PDT 2022\0";
+
 const SYSCTL_MEMSIZE: u64 = 12 * 1024 * 1024 * 1024;
 const SYSCTL_PAGE_SIZE: i32 = 16384;
 
@@ -8079,9 +8195,10 @@ fn sysctl_lookup(env: &mut Environment, mib: &[i32]) -> Option<Vec<u8>> {
     let mut out: Vec<u8> = Vec::new();
     match mib {
         [1, 1] => out.extend_from_slice(SYSCTL_OSTYPE),          // KERN_OSTYPE
-        [1, 2] => out.extend_from_slice(SYSCTL_OSRELEASE),       // KERN_OSRELEASE
+        [1, 2] => out.extend_from_slice(sysctl_darwin_release(env).as_bytes()), // KERN_OSRELEASE
+        [1, 2, 0] => out.extend_from_slice(sysctl_darwin_release(env).as_bytes()),
         [1, 3] => out.extend_from_slice(&0i32.to_le_bytes()),    // KERN_OSREV
-        [1, 4] => out.extend_from_slice(SYSCTL_VERSION),         // KERN_VERSION
+        [1, 4] => out.extend_from_slice(sysctl_darwin_version(env).as_bytes()), // KERN_VERSION
         [1, 8] => out.extend_from_slice(&1_048_576i32.to_le_bytes()), // KERN_ARGMAX
         [1, 10] => out.extend_from_slice(b"localhost\0"),        // KERN_HOSTNAME
         [1, 14, ..] => {
@@ -8205,7 +8322,7 @@ fn sysctl_lookup(env: &mut Environment, mib: &[i32]) -> Option<Vec<u8>> {
             out.extend_from_slice(prog.as_bytes());
             out.push(0);
         }
-        [1, 65] => out.extend_from_slice(SYSCTL_OSVERSION),      // KERN_OSVERSION
+        [1, 65] => out.extend_from_slice(sysctl_os_build(env).as_bytes()),   // KERN_OSVERSION
         [4, 17, ..] => {
             // CTL_NET (4), PF_ROUTE (17), 0, AF_LINK (18), NET_RT_IFLIST (3), if_index
             // Used by `-[ADCDevice collectMACAddress:]` in AdColony / AngryBirdsStarWarsII
@@ -8236,11 +8353,14 @@ fn sysctl_lookup(env: &mut Environment, mib: &[i32]) -> Option<Vec<u8>> {
             buf[123..129].copy_from_slice(&[0x02, 0x00, 0x00, 0x00, 0x00, 0x01]);
             out.extend_from_slice(&buf);
         }
-        [6, 1] => out.extend_from_slice(b"arm64\0"),             // HW_MACHINE
-        [6, 2] => {
+        [6, 1] => {
+            // iOS hw.machine = the product type ("iPhone16,2"); uname's
+            // machine field is the same string. ("arm64" is the macOS
+            // convention - games fingerprinting the device read this.)
             out.extend_from_slice(model.as_bytes());
             out.push(0);
-        } // HW_MODEL
+        }
+        [6, 2] => out.extend_from_slice(board_id(model).as_bytes()), // HW_MODEL (board config)
         [6, 3] => out.extend_from_slice(&ncpu.to_le_bytes()),    // HW_NCPU
         [6, 4] => out.extend_from_slice(&0x1234_5678i32.to_le_bytes()), // HW_BYTEORDER
         [6, 5] => out.extend_from_slice(&i32::MAX.to_le_bytes()), // HW_PHYSMEM

@@ -57,6 +57,7 @@ public final class SettingsScreen {
         NativeBridge.applySettings(deviceId, autoStub, traceHle, logLevel, SCALES[scaleChoice(prefs)],
                 prefs.getBoolean("network_access", false));
         NativeBridge.setDisplayRefreshRate(vsync, refreshHz);
+        NativeBridge.setUncappedFps(prefs.getBoolean("uncapped_fps", false));
     }
 
     public static boolean showHud(Context context) {
@@ -83,8 +84,7 @@ public final class SettingsScreen {
         root.addView(Ui.sectionHeader(a, "TARGET IOS DEVICE"));
         LinearLayout devCard = Ui.card(a);
         devCard.addView(Ui.title(a, "Device Profile", 15f));
-        devCard.addView(Ui.subtitle(a,
-                "Configures UIScreen native bounds, scale factor, and sysctl hw.machine."));
+        devCard.addView(Ui.subtitle(a, "Screen size and hardware identity reported to games."));
 
         final List<String> modelIds = new ArrayList<>();
         final List<String> modelLabels = new ArrayList<>();
@@ -97,14 +97,14 @@ public final class SettingsScreen {
             String[] cols = line.split("\t");
             if (cols.length >= 5) {
                 modelIds.add(cols[0]);
-                modelLabels.add(cols[1] + "  •  " + cols[0] + " (" + cols[2] + " @" + cols[4] + "x)");
+                modelLabels.add(cols[1] + " (" + cols[0] + ")");
             }
         }
         if (modelIds.isEmpty()) {
             for (String line : FALLBACK_MODELS) {
                 String[] cols = line.split("\t");
                 modelIds.add(cols[0]);
-                modelLabels.add(cols[1] + "  •  " + cols[0] + " (" + cols[2] + " @" + cols[4] + "x)");
+                modelLabels.add(cols[1] + " (" + cols[0] + ")");
             }
         }
 
@@ -153,7 +153,7 @@ public final class SettingsScreen {
         traceHleSwitch.setChecked(prefs.getBoolean("trace_hle", true));
         logCard.addView(switchRow(a,
                 "Trace HLE Calls",
-                "Record every host HLE call, Objective-C selector (objc_msgSend), and Darwin syscall into the Logs tab.",
+                "Record HLE calls and objc_msgSend traffic to the Logs tab.",
                 traceHleSwitch));
 
         View div1 = new View(a);
@@ -168,24 +168,46 @@ public final class SettingsScreen {
         verboseSwitch.setChecked(prefs.getBoolean("verbose_log", false));
         logCard.addView(switchRow(a,
                 "Verbose Logging (Debug)",
-                "Emit detailed loader, Mach-O fixup, selector resolution, and HLE debug messages to the runtime log.",
+                "Extra loader and runtime detail in the log.",
                 verboseSwitch));
         root.addView(logCard);
 
         // 3. Display & Frame Pacing (VSync & 120Hz+)
         root.addView(Ui.sectionHeader(a, "DISPLAY & FRAME PACING"));
         LinearLayout dispCard = Ui.card(a);
+        final Switch uncappedSwitch = new Switch(a);
+        uncappedSwitch.setChecked(prefs.getBoolean("uncapped_fps", false));
+        dispCard.addView(switchRow(a,
+                "Uncapped FPS",
+                "No frame limit. Overrides VSync while on.",
+                uncappedSwitch));
         final Switch vsyncSwitch = new Switch(a);
         vsyncSwitch.setChecked(prefs.getBoolean("vsync", true));
-        dispCard.addView(switchRow(a,
-                "VSync & ProMotion (120Hz+)",
-                "Synchronize CADisplayLink & swap interval to the host display's native refresh rate (up to 120Hz/144Hz). Disable for uncapped FPS.",
-                vsyncSwitch));
+        final View vsyncLabel = switchRow(a,
+                "VSync & ProMotion",
+                "Match the display refresh rate (60/90/120 Hz).",
+                vsyncSwitch);
+        dispCard.addView(vsyncLabel);
+        final Runnable syncVsyncEnabled = new Runnable() {
+            @Override
+            public void run() {
+                boolean off = uncappedSwitch.isChecked();
+                vsyncSwitch.setEnabled(!off);
+                vsyncLabel.setAlpha(off ? 0.35f : 1f);
+            }
+        };
+        syncVsyncEnabled.run();
+        uncappedSwitch.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
+            @Override
+            public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
+                syncVsyncEnabled.run();
+                NativeBridge.setUncappedFps(isChecked);
+            }
+        });
         final Switch showHudSwitch = new Switch(a);
         showHudSwitch.setChecked(prefs.getBoolean("show_hud", true));
         dispCard.addView(switchRow(a, "Show HUD", "Show FPS and draw calls in games.", showHudSwitch));
-        dispCard.addView(Ui.subtitle(a, "Scalehack"));
-        dispCard.addView(Ui.subtitle(a, "OpenGL ES render resolution. Applies when you relaunch a game."));
+        dispCard.addView(Ui.subtitle(a, "Render scale (applies on relaunch)"));
         final RadioGroup scaleOptions = new RadioGroup(a);
         scaleOptions.setOrientation(RadioGroup.HORIZONTAL);
         final int[] scaleIds = new int[SCALES.length];
@@ -209,12 +231,12 @@ public final class SettingsScreen {
         autoStubSwitch.setChecked(prefs.getBoolean("auto_stub", false));
         execCard.addView(switchRow(a,
                 "Auto-Stub Unimplemented Symbols",
-                "When off (default), calling an unimplemented iOS symbol halts immediately and displays the exact missing symbol. Enable to return 0 and continue.",
+                "Return 0 from missing symbols instead of stopping. Debugging aid.",
                 autoStubSwitch));
         final Switch networkSwitch = new Switch(a);
         networkSwitch.setChecked(prefs.getBoolean("network_access", false));
         execCard.addView(switchRow(a, "Network access",
-                "Allow games to connect to the network. Applies when you relaunch a game.", networkSwitch));
+                "Allow games to use the network. Applies on relaunch.", networkSwitch));
         root.addView(execCard);
 
         final Runnable persistAndApply = new Runnable() {
@@ -226,6 +248,7 @@ public final class SettingsScreen {
                 boolean traceHle = traceHleSwitch.isChecked();
                 boolean verbose = verboseSwitch.isChecked();
                 boolean vsync = vsyncSwitch.isChecked();
+                boolean uncapped = uncappedSwitch.isChecked();
                 String level = verbose ? "debug" : "info";
                 int selected = 0;
                 for (int i = 0; i < scaleIds.length; i++) {
@@ -238,6 +261,7 @@ public final class SettingsScreen {
                         .putBoolean("trace_hle", traceHle)
                         .putBoolean("verbose_log", verbose)
                         .putBoolean("vsync", vsync)
+                        .putBoolean("uncapped_fps", uncapped)
                         .putBoolean("network_access", networkSwitch.isChecked())
                         .putBoolean("show_hud", showHudSwitch.isChecked())
                         .putString("log_level", level)

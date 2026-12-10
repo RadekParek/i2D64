@@ -236,7 +236,7 @@ public final class MainActivity extends Activity {
         titleBox.addView(name);
 
         TextView tag = new TextView(this);
-        tag.setText("64-bit iOS Emulator • iPhone 15 Pro (iOS 17.0)");
+        tag.setText("64-bit iOS Emulator for Android");
         tag.setTextColor(Ui.TEXT_SECONDARY);
         tag.setTextSize(11.5f);
         titleBox.addView(tag);

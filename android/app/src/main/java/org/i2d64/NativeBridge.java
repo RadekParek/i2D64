@@ -123,6 +123,13 @@ public final class NativeBridge {
         }
     }
 
+    /** Uncapped FPS: disables vsync pacing entirely (live). */
+    public static void setUncappedFps(boolean uncapped) {
+        try {
+            nativeSetUncappedFps(uncapped);
+        } catch (Throwable ignored) {}
+    }
+
     public static void setDisplayRefreshRate(boolean vsync, int refreshRateHz) {
         if (!LOADED) return;
         try {
@@ -265,6 +272,7 @@ public final class NativeBridge {
             String deviceId, boolean autoStub, boolean traceHle, String logLevel, double renderScale, boolean networkAccess);
 
     public static native void nativeSetDisplayRefreshRate(boolean vsync, int refreshRateHz);
+    private static native void nativeSetUncappedFps(boolean uncapped);
 
     public static native String nativeStartGame(String path, String extractRoot, String sandboxRoot);
 

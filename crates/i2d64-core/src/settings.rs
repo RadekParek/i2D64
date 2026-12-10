@@ -224,6 +224,10 @@ pub struct Settings {
     pub crash_reports_enabled: bool,
     /// Synchronize guest frame pacing to the display refresh rate (`true` by default).
     pub vsync: bool,
+    /// Uncapped frame rate: no vsync pacing, no frame budget. Off by
+    /// default; when enabled it overrides [Self::vsync] and
+    /// [Self::target_refresh_rate] (the UI disables those controls).
+    pub uncapped_fps: bool,
     /// Host display refresh rate in Hz (e.g. 60, 90, 120, 144).
     pub target_refresh_rate: u32,
     /// Reported iOS version (`UIDevice.systemVersion`).
@@ -249,6 +253,7 @@ impl Default for Settings {
             auto_stub: false,
             crash_reports_enabled: true,
             vsync: true,
+            uncapped_fps: false,
             target_refresh_rate: 120,
             ios_version: "17.0".to_string(),
         }

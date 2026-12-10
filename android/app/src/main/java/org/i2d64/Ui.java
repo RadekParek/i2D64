@@ -116,7 +116,7 @@ final class Ui {
     static LinearLayout card(Context ctx) {
         LinearLayout box = new LinearLayout(ctx);
         box.setOrientation(LinearLayout.VERTICAL);
-        box.setBackground(roundedBox(ctx, CARD, BORDER, 14));
+        box.setBackground(roundedBox(ctx, CARD, 0, 12));
         int p = dp(ctx, 14);
         box.setPadding(p, p, p, p);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
@@ -129,12 +129,11 @@ final class Ui {
 
     static TextView sectionHeader(Context ctx, String text) {
         TextView tv = new TextView(ctx);
-        tv.setText(text.toUpperCase());
-        tv.setTextColor(TEXT_SUB);
-        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        tv.setText(text);
+        tv.setTextColor(TEXT_DIM);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         tv.setTypeface(Typeface.DEFAULT_BOLD);
-        tv.setLetterSpacing(0.08f);
-        tv.setPadding(dp(ctx, 2), dp(ctx, 10), dp(ctx, 2), dp(ctx, 6));
+        tv.setPadding(dp(ctx, 2), dp(ctx, 14), dp(ctx, 2), dp(ctx, 6));
         return tv;
     }
 
@@ -191,7 +190,7 @@ final class Ui {
         tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
         tv.setTypeface(Typeface.DEFAULT_BOLD);
         int stroke = (fgColor & 0x00FFFFFF) | 0x44000000;
-        tv.setBackground(roundRect(ctx, bgColor, stroke, 6, 1));
+        tv.setBackground(roundRect(ctx, bgColor, 0, 6, 0));
         tv.setPadding(dp(ctx, 8), dp(ctx, 3), dp(ctx, 8), dp(ctx, 3));
         return tv;
     }
@@ -215,7 +214,7 @@ final class Ui {
         b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         b.setTypeface(Typeface.DEFAULT_BOLD);
         b.setGravity(Gravity.CENTER);
-        b.setBackground(roundedBox(ctx, CARD_ALT, BORDER, 10));
+        b.setBackground(roundedBox(ctx, CARD_ALT, 0, 10));
         b.setPadding(dp(ctx, 14), dp(ctx, 10), dp(ctx, 14), dp(ctx, 10));
         return b;
     }
@@ -228,7 +227,7 @@ final class Ui {
         tv.setTypeface(Typeface.DEFAULT_BOLD);
         int fill = (color & 0x00FFFFFF) | 0x22000000;
         int stroke = (color & 0x00FFFFFF) | 0x55000000;
-        tv.setBackground(roundedBox(ctx, fill, stroke, 6));
+        tv.setBackground(roundedBox(ctx, fill, 0, 6));
         tv.setPadding(dp(ctx, 7), dp(ctx, 3), dp(ctx, 7), dp(ctx, 3));
         return tv;
     }

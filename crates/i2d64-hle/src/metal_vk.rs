@@ -3584,7 +3584,13 @@ pub fn run_interactive_loop(env: &mut Environment) {
         }
 
         let spent = frame_start.elapsed();
-        if env.settings.vsync {
+        // Uncapped FPS (settings toggle or live JNI override): no frame
+        // budget at all - the guest runs as fast as it can render.
+        if env.settings.uncapped_fps
+            || LIVE_UNCAPPED_FPS.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            // no wait
+        } else if env.settings.vsync {
             let hz = env.settings.target_refresh_rate.clamp(30, 240) as u64;
             let frame_budget = Duration::from_nanos(1_000_000_000 / hz);
             if spent < frame_budget {
@@ -3596,93 +3602,110 @@ pub fn run_interactive_loop(env: &mut Environment) {
     }
 }
 
+/// Live uncapped-FPS override (JNI `setUncappedFps`); ORed with
+/// `Settings::uncapped_fps` so the toggle applies mid-session.
+pub static LIVE_UNCAPPED_FPS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn tick_audio_callbacks(env: &mut Environment) {
-    // Pace production to consumption: once the ring holds ~100 ms of
-    // interleaved s16 samples, skip this frame's pulls entirely and let the
-    // AudioTrack drain it first. (Unpaced production filled the ring every
-    // frame and the cap silently dropped the newest samples — the thin,
-    // broken sound the user heard.)
-    if let Ok(fb) = display_buffer().try_lock() {
-        if fb.audio_pcm.len() > 12_000 {
+    // Self-clocking production. The Android AudioTrack drains the ring at
+    // wall-clock 44.1 kHz; producing one 512-frame batch per display
+    // frame under-feeds it at any refresh rate (60 Hz -> 30.7k frames/s
+    // against 44.1k needed = chronic underrun: the thin, broken sound).
+    // Pull in a bounded loop until the ring holds ~100 ms of stereo s16.
+    for _ in 0..6 {
+        let buffered = display_buffer()
+            .try_lock()
+            .map(|fb| fb.audio_pcm.len())
+            .unwrap_or(0);
+        if buffered > 8_820 {
+            // ~100 ms buffered (44100 samples/s * 2 ch * 0.1 s).
+            break;
+        }
+        tick_audio_queues(env);
+        mix_al_sources(env);
+        let callbacks = crate::state(env).graphics.audio_render_callbacks.clone();
+        if callbacks.is_empty() {
+            continue;
+        }
+        let mut io_buf = crate::state(env).graphics.audio_io_buf;
+        if io_buf == 0 {
+            // Allocate AudioTimeStamp (64B) + AudioUnitRenderActionFlags (16B)
+            // + AudioBufferList (32B) + PCM (4096B)
+            io_buf = guest_malloc(4352).to_bits();
+            if io_buf != 0 {
+                unsafe {
+                    crate::guest_zero(io_buf, 4352);
+                    // AudioBufferList at io_buf + 80: mNumberBuffers = 1,
+                    // mNumberChannels = 2, mDataByteSize = 2048, mData = io_buf + 128
+                    guest_write_u32(io_buf + 80, 1);
+                    guest_write_u32(io_buf + 88, 2);
+                    guest_write_u32(io_buf + 92, 2048);
+                    guest_write_u64(io_buf + 96, io_buf + 128);
+                }
+                crate::state(env).graphics.audio_io_buf = io_buf;
+            }
+        }
+        if io_buf == 0 {
             return;
         }
-    }
-    tick_audio_queues(env);
-    mix_al_sources(env);
-    let callbacks = crate::state(env).graphics.audio_render_callbacks.clone();
-    if callbacks.is_empty() {
-        return;
-    }
-    let mut io_buf = crate::state(env).graphics.audio_io_buf;
-    if io_buf == 0 {
-        // Allocate AudioTimeStamp (64B) + AudioUnitRenderActionFlags (16B) + AudioBufferList (32B) + PCM (4096B)
-        io_buf = guest_malloc(4352).to_bits();
-        if io_buf != 0 {
-            unsafe {
-                crate::guest_zero(io_buf, 4352);
-                // AudioBufferList at io_buf + 80: mNumberBuffers = 1, mNumberChannels = 2, mDataByteSize = 2048, mData = io_buf + 128
-                guest_write_u32(io_buf + 80, 1);
-                guest_write_u32(io_buf + 88, 2);
-                guest_write_u32(io_buf + 92, 2048);
-                guest_write_u64(io_buf + 96, io_buf + 128);
+        for (proc_ptr, ref_con) in callbacks {
+            if proc_ptr >= 0x10000 {
+                // OSStatus (*AURenderCallback)(void *inRefCon [x0],
+                //   AudioUnitRenderActionFlags *ioActionFlags [x1],
+                //   const AudioTimeStamp *inTimeStamp [x2], UInt32 inBusNumber [x3],
+                //   UInt32 inNumberFrames [x4], AudioBufferList *ioData [x5])
+                unsafe {
+                    guest_write_u32(io_buf + 80, 1);
+                    guest_write_u32(io_buf + 88, 2);
+                    guest_write_u32(io_buf + 92, 2048);
+                    guest_write_u64(io_buf + 96, io_buf + 128);
+                    // AudioTimeStamp: mSampleTime, mHostTime,
+                    // mFlags = kAudioTimeStampSampleTime|HostTime
+                    let sample_time = crate::state(env).graphics.audio_sample_time;
+                    let host_ns = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_nanos() as u64)
+                        .unwrap_or(0);
+                    guest_write_u64(io_buf, (sample_time as f64).to_bits());
+                    guest_write_u64(io_buf + 8, host_ns);
+                    guest_write_u32(io_buf + 56, 3);
+                }
+                let mut regs = Regs::new();
+                regs.x[0] = ref_con;
+                regs.x[1] = io_buf + 64;
+                regs.x[2] = io_buf;
+                regs.x[3] = 0;
+                regs.x[4] = 512;
+                regs.x[5] = io_buf + 80;
+                let stack_top = env.threads.current_stack_top();
+                let _ = i2d64_core::abi::call_guest_function(
+                    env,
+                    proc_ptr,
+                    &mut regs,
+                    &[],
+                    stack_top,
+                );
             }
-            crate::state(env).graphics.audio_io_buf = io_buf;
         }
-    }
-    if io_buf == 0 {
-        return;
-    }
-    for (proc_ptr, ref_con) in callbacks {
-        if proc_ptr >= 0x10000 {
-            // OSStatus (*AURenderCallback)(void *inRefCon [x0], AudioUnitRenderActionFlags *ioActionFlags [x1],
-            //   const AudioTimeStamp *inTimeStamp [x2], UInt32 inBusNumber [x3], UInt32 inNumberFrames [x4],
-            //   AudioBufferList *ioData [x5])
-            unsafe {
-                guest_write_u32(io_buf + 80, 1);
-                guest_write_u32(io_buf + 88, 2);
-                guest_write_u32(io_buf + 92, 2048);
-                guest_write_u64(io_buf + 96, io_buf + 128);
-                // AudioTimeStamp: mSampleTime, mHostTime, mFlags = kAudioTimeStampSampleTime|HostTime
-                let sample_time = crate::state(env).graphics.audio_sample_time;
-                let host_ns = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_nanos() as u64)
-                    .unwrap_or(0);
-                guest_write_u64(io_buf, (sample_time as f64).to_bits());
-                guest_write_u64(io_buf + 8, host_ns);
-                guest_write_u32(io_buf + 56, 3);
+        crate::state(env).graphics.audio_sample_time =
+            crate::state(env).graphics.audio_sample_time.wrapping_add(512);
+        // Ship the rendered PCM (512 stereo frames, s16le) to the Android
+        // AudioTrack. The ring is capped at 0.5 s so stale audio never
+        // builds up latency.
+        if let Ok(mut fb) = display_buffer().try_lock() {
+            const RING_CAP: usize = 44_100;
+            for i in 0..512u64 {
+                if fb.audio_pcm.len() + 2 > RING_CAP {
+                    break;
+                }
+                let word = unsafe { crate::guest_read_u32(io_buf + 128 + i * 4) };
+                fb.audio_pcm.push_back(word as u16 as i16);
+                fb.audio_pcm.push_back((word >> 16) as u16 as i16);
             }
-            let mut regs = Regs::new();
-            regs.x[0] = ref_con;
-            regs.x[1] = io_buf + 64;
-            regs.x[2] = io_buf;
-            regs.x[3] = 0;
-            regs.x[4] = 512;
-            regs.x[5] = io_buf + 80;
-            let stack_top = env.threads.current_stack_top();
-            let _ = i2d64_core::abi::call_guest_function(env, proc_ptr, &mut regs, &[], stack_top);
-        }
-    }
-    crate::state(env).graphics.audio_sample_time =
-        crate::state(env).graphics.audio_sample_time.wrapping_add(512);
-    // Ship the rendered PCM (512 stereo frames, s16le) to the Android
-    // AudioTrack. Only the final callback's buffer is used; the ring is
-    // capped at ~0.5 s so stale audio never builds up latency.
-    if let Ok(mut fb) = display_buffer().try_lock() {
-        const RING_CAP: usize = 44_100;
-        for i in 0..512u64 {
-            if fb.audio_pcm.len() + 2 > RING_CAP {
-                break;
-            }
-            let word = unsafe { crate::guest_read_u32(io_buf + 128 + i * 4) };
-            fb.audio_pcm.push_back(word as u16 as i16);
-            fb.audio_pcm.push_back((word >> 16) as u16 as i16);
         }
     }
 }
 
-/// Pull-model AudioQueue: hand the guest callback one enqueued buffer to
-/// fill, then ship its PCM into the playback ring.
 fn tick_audio_queues(env: &mut Environment) {
     let mut jobs: Vec<(u64, u64, u64, u64)> = Vec::new();
     {

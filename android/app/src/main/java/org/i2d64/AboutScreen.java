@@ -24,13 +24,13 @@ public final class AboutScreen {
         root.addView(Ui.sectionHeader(a, "RUNTIME"));
         LinearLayout card = Ui.card(a);
         card.addView(Ui.title(a, "i2D64 — 64-bit iOS Emulator", 16f));
-        card.addView(Ui.subtitle(a, "Version " + NativeBridge.version() + "  •  arm64-v8a Android"));
+        card.addView(Ui.subtitle(a, "Version " + NativeBridge.version() + " (arm64-v8a)"));
         card.addView(Ui.body(a,
                 "\nHigh-level emulator for decrypted 64-bit iOS (.ipa / .app) applications on Android ARM64.\n\n"
-                        + "• Native ARM64 execution with dyld Mach-O loader & chained fixups\n"
-                        + "• Objective-C 2.0 runtime (class/selector/method table + objc_msgSend$ stubs)\n"
-                        + "• Foundation, CoreFoundation, UIKit, QuartzCore, Audio, and libSystem HLE\n"
-                        + "• Real-time HLE call tracer & verbose diagnostic logger"));
+                        + "Native ARM64 execution, dyld Mach-O loader, chained fixups\n"
+                        + "Objective-C 2.0 runtime with objc_msgSend dispatch\n"
+                        + "Foundation, UIKit, QuartzCore, Audio, libSystem HLE\n"
+                        + "Real-time HLE call tracer and diagnostic logger"));
         root.addView(card);
 
         root.addView(Ui.sectionHeader(a, "LICENSE"));

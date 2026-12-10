@@ -266,6 +266,360 @@ pub fn s_hasher_finalize(env: &mut Environment, regs: &mut Regs) {
 }
 
 /// Register the Swift stdlib entry points this HLE implements.
+// ---------------------------------------------------------------------------
+// libswiftCore runtime core: object model (ARC), errors, allocation, once,
+// metadata lookup. Newer 64-bit iOS games link libswiftCore and exercise
+// this surface on every launch; the mangled names come from the Swift ABI
+// (include/swift/ABI/Metadata.h + ErrorTypeABI.h).
+//
+// Heap-object layout (LP64): { Metadata *metadata @0; refCounts @8 } where
+// refCounts = { int32 strong; int32 unowned }. We keep the authoritative
+// counters in a host table AND mirror them into the object header so guest
+// code that inspects either sees a consistent count.
+// ---------------------------------------------------------------------------
+
+fn arc_counts() -> &'static std::sync::Mutex<std::collections::HashMap<u64, (i64, i64)>> {
+    static TABLE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<u64, (i64, i64)>>> =
+        std::sync::OnceLock::new();
+    TABLE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Stable dummy metadata / witness pointers per mangled name (metadata is
+/// opaque to the guest as long as identity is stable).
+fn symbol_table() -> &'static std::sync::Mutex<std::collections::HashMap<Vec<u8>, u64>> {
+    static TABLE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<Vec<u8>, u64>>> =
+        std::sync::OnceLock::new();
+    TABLE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn dummy_for(name: &[u8]) -> u64 {
+    let mut t = symbol_table().lock().unwrap_or_else(|e| e.into_inner());
+    let next = 0x1300_0000_0000u64 + t.len() as u64 * 0x1000;
+    *t.entry(name.to_vec()).or_insert(next)
+}
+
+fn arc_bump(obj: u64, strong: i64, unowned: i64) -> (i64, i64) {
+    let mut t = arc_counts().lock().unwrap_or_else(|e| e.into_inner());
+    let e = t.entry(obj).or_insert((1, 1));
+    e.0 += strong;
+    e.1 += unowned;
+    let out = *e;
+    unsafe {
+        crate::guest_write_u32(obj + 8, out.0.max(0) as u32);
+        crate::guest_write_u32(obj + 12, out.1.max(0) as u32);
+    }
+    out
+}
+
+/// `swift_allocObject(Metadata *type, size_t size, size_t alignMask)`
+pub fn s_swift_alloc_object(env: &mut Environment, regs: &mut Regs) {
+    let ty = regs.arg_int(0);
+    let size = (regs.arg_int(1) as usize).max(16).min(64 * 1024 * 1024);
+    let ptr = i2d64_core::memory::guest_malloc(size as u64).to_bits();
+    if ptr == 0 {
+        regs.set_ret_int(0);
+        return;
+    }
+    unsafe {
+        crate::guest_zero(ptr, size);
+        crate::guest_write_u64(ptr, ty);
+        crate::guest_write_u32(ptr + 8, 1); // strong
+        crate::guest_write_u32(ptr + 12, 1); // unowned
+    }
+    arc_counts()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(ptr, (1, 1));
+    regs.set_ret_int(ptr);
+}
+
+fn swift_retain_impl(regs: &mut Regs, n: i64) {
+    let obj = regs.arg_int(0);
+    if obj == 0 {
+        regs.set_ret_int(0);
+        return;
+    }
+    arc_bump(obj, n, 0);
+    regs.set_ret_int(obj);
+}
+
+fn swift_release_impl(regs: &mut Regs, n: i64) {
+    let obj = regs.arg_int(0);
+    if obj == 0 {
+        regs.set_ret_int(0);
+        return;
+    }
+    let (strong, _) = arc_bump(obj, -n, 0);
+    if strong <= 0 {
+        // Object is dead. Deinit dispatch needs the metadata vtable walk;
+        // leaving the allocation in place is leak-safe and never UAFs.
+        arc_counts()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&obj);
+    }
+    regs.set_ret_int(obj);
+}
+
+pub fn s_swift_retain(_env: &mut Environment, regs: &mut Regs) {
+    swift_retain_impl(regs, 1);
+}
+pub fn s_swift_retain_n(_env: &mut Environment, regs: &mut Regs) {
+    let n = regs.arg_int(1).max(1) as i64;
+    swift_retain_impl(regs, n);
+}
+pub fn s_swift_release(_env: &mut Environment, regs: &mut Regs) {
+    swift_release_impl(regs, 1);
+}
+pub fn s_swift_release_n(_env: &mut Environment, regs: &mut Regs) {
+    let n = regs.arg_int(1).max(1) as i64;
+    swift_release_impl(regs, n);
+}
+pub fn s_swift_unknown_retain(_env: &mut Environment, regs: &mut Regs) {
+    swift_retain_impl(regs, 1);
+}
+pub fn s_swift_unknown_retain_n(_env: &mut Environment, regs: &mut Regs) {
+    let n = regs.arg_int(1).max(1) as i64;
+    swift_retain_impl(regs, n);
+}
+pub fn s_swift_unknown_release(_env: &mut Environment, regs: &mut Regs) {
+    swift_release_impl(regs, 1);
+}
+pub fn s_swift_unknown_release_n(_env: &mut Environment, regs: &mut Regs) {
+    let n = regs.arg_int(1).max(1) as i64;
+    swift_release_impl(regs, n);
+}
+
+/// Native Swift bridge objects (String/Array/Dictionary buffers) carry a
+/// refcounted header too; same accounting, separate entry.
+pub fn s_swift_bridge_retain(_env: &mut Environment, regs: &mut Regs) {
+    swift_retain_impl(regs, 1);
+}
+pub fn s_swift_bridge_retain_n(_env: &mut Environment, regs: &mut Regs) {
+    let n = regs.arg_int(1).max(1) as i64;
+    swift_retain_impl(regs, n);
+}
+pub fn s_swift_bridge_release(_env: &mut Environment, regs: &mut Regs) {
+    swift_release_impl(regs, 1);
+}
+pub fn s_swift_bridge_release_n(_env: &mut Environment, regs: &mut Regs) {
+    let n = regs.arg_int(1).max(1) as i64;
+    swift_release_impl(regs, n);
+}
+
+pub fn s_swift_unowned_retain(_env: &mut Environment, regs: &mut Regs) {
+    let obj = regs.arg_int(0);
+    if obj != 0 {
+        arc_bump(obj, 0, 1);
+    }
+    regs.set_ret_int(obj);
+}
+pub fn s_swift_unowned_release(_env: &mut Environment, regs: &mut Regs) {
+    let obj = regs.arg_int(0);
+    if obj != 0 {
+        let (strong, unowned) = arc_bump(obj, 0, -1);
+        if strong <= 0 && unowned <= 0 {
+            arc_counts()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&obj);
+        }
+    }
+    regs.set_ret_int(obj);
+}
+pub fn s_swift_unowned_retain_n(_env: &mut Environment, regs: &mut Regs) {
+    let n = regs.arg_int(1).max(1) as i64;
+    let obj = regs.arg_int(0);
+    if obj != 0 {
+        arc_bump(obj, 0, n);
+    }
+    regs.set_ret_int(obj);
+}
+pub fn s_swift_unowned_release_n(_env: &mut Environment, regs: &mut Regs) {
+    let n = regs.arg_int(1).max(1) as i64;
+    let obj = regs.arg_int(0);
+    if obj != 0 {
+        arc_bump(obj, 0, -n);
+    }
+    regs.set_ret_int(obj);
+}
+
+/// `swift_allocError(Metadata *type, WitnessTable *conformance, uint32_t flags)`
+/// -> x0 = error box (thrown value), x1 = payload storage inside the box.
+pub fn s_swift_alloc_error(_env: &mut Environment, regs: &mut Regs) {
+    let ty = regs.arg_int(0);
+    let box_ptr = i2d64_core::memory::guest_malloc(256u64).to_bits();
+    if box_ptr == 0 {
+        regs.set_ret_int(0);
+        regs.x[1] = 0;
+        return;
+    }
+    unsafe {
+        crate::guest_zero(box_ptr, 256);
+        crate::guest_write_u64(box_ptr, ty);
+        crate::guest_write_u32(box_ptr + 8, 1);
+        crate::guest_write_u32(box_ptr + 12, 1);
+    }
+    arc_counts()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(box_ptr, (1, 1));
+    regs.set_ret_int(box_ptr);
+    regs.x[1] = box_ptr + 16;
+}
+
+/// `swift_willThrow(SwiftError *error)`: Swift throws are error RETURNS
+/// (the caller's compiled code sets the error register and returns), so
+/// this only records the box for diagnostics - no unwinding needed.
+pub fn s_swift_will_throw(env: &mut Environment, regs: &mut Regs) {
+    let err = regs.arg_int(0);
+    i2d64_log::log_warn!("swift_willThrow({err:#x}) - guest error return in flight");
+    let _ = env;
+    regs.set_ret_int(err);
+}
+
+pub fn s_swift_error_retain(_env: &mut Environment, regs: &mut Regs) {
+    swift_retain_impl(regs, 1);
+}
+pub fn s_swift_error_release(_env: &mut Environment, regs: &mut Regs) {
+    swift_release_impl(regs, 1);
+}
+
+/// `swift_slowAlloc(size, align)` / `swift_slowDealloc(ptr, size, align)`.
+pub fn s_swift_slow_alloc(_env: &mut Environment, regs: &mut Regs) {
+    let size = regs.arg_int(0).max(1) as usize;
+    let ptr = i2d64_core::memory::guest_malloc(size as u64).to_bits();
+    if ptr != 0 {
+        unsafe { crate::guest_zero(ptr, size) };
+    }
+    regs.set_ret_int(ptr);
+}
+
+pub fn s_swift_slow_dealloc(_env: &mut Environment, regs: &mut Regs) {
+    let ptr = regs.arg_int(0);
+    if ptr != 0 {
+        i2d64_core::memory::guest_free(i2d64_core::mem::MutVoidPtr::from_bits(ptr));
+    }
+    regs.set_ret_int(0);
+}
+
+/// `swift_task_alloc(size)` / `swift_task_dealloc(ptr, size)` - task-local
+/// scratch; plain allocation is equivalent (guest stacks own lifetimes).
+pub fn s_swift_task_alloc(_env: &mut Environment, regs: &mut Regs) {
+    let size = regs.arg_int(0).max(1) as usize;
+    let ptr = i2d64_core::memory::guest_malloc(size as u64).to_bits();
+    if ptr != 0 {
+        unsafe { crate::guest_zero(ptr, size) };
+    }
+    regs.set_ret_int(ptr);
+}
+
+pub fn s_swift_task_dealloc(_env: &mut Environment, regs: &mut Regs) {
+    let ptr = regs.arg_int(0);
+    if ptr != 0 {
+        i2d64_core::memory::guest_free(i2d64_core::mem::MutVoidPtr::from_bits(ptr));
+    }
+    regs.set_ret_int(0);
+}
+
+/// `swift_once(intptr_t *predicate, void (*fn)(void *), void *context)`:
+/// run the initializer exactly once (mirrors dispatch_once semantics).
+pub fn s_swift_once(env: &mut Environment, regs: &mut Regs) {
+    let predicate = regs.arg_int(0);
+    let fn_ptr = regs.arg_int(1);
+    let ctx = regs.arg_int(2);
+    if predicate == 0 {
+        regs.set_ret_int(0);
+        return;
+    }
+    let done = unsafe { crate::guest_read_u64(predicate) };
+    if done != 0 {
+        regs.set_ret_int(0);
+        return;
+    }
+    unsafe { crate::guest_write_u64(predicate, 1) };
+    if fn_ptr >= 0x10000 {
+        let mut call = Regs::new();
+        call.x[0] = ctx;
+        let stack_top = env.threads.current_stack_top();
+        let _ = i2d64_core::abi::call_guest_function(env, fn_ptr, &mut call, &[], stack_top);
+    }
+    regs.set_ret_int(0);
+}
+
+/// `swift_getTypeByMangledName*`: mangled type names map to stable dummy
+/// metadata blocks (cached per name - identity is what the guest needs).
+pub fn s_swift_type_by_name(_env: &mut Environment, regs: &mut Regs) {
+    let name_ptr = regs.arg_int(0);
+    let name_len = regs.arg_int(1) as usize;
+    let key = if name_ptr != 0 && name_len > 0 && name_len < 1024 {
+        unsafe { crate::guest_read(name_ptr, name_len) }
+    } else if name_ptr != 0 {
+        unsafe { crate::guest_string(name_ptr) }
+            .map(String::into_bytes)
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    regs.set_ret_int(dummy_for(&key));
+}
+
+/// `swift_checkMetadataState(request, type)` -> (type, complete state).
+pub fn s_swift_check_metadata(_env: &mut Environment, regs: &mut Regs) {
+    let ty = regs.arg_int(1);
+    regs.x[0] = ty;
+    regs.x[1] = 0; // MetadataState::complete
+}
+
+/// `swift_conformsToProtocol(type, protocol)` -> witness table or null.
+pub fn s_swift_conforms_to_protocol(_env: &mut Environment, regs: &mut Regs) {
+    regs.set_ret_int(0);
+}
+
+/// `swift_getWitnessTable(...)` -> stable dummy witness per conformance.
+pub fn s_swift_get_witness_table(_env: &mut Environment, regs: &mut Regs) {
+    let ty = regs.arg_int(0);
+    let proto = regs.arg_int(1);
+    let key = format!("w:{ty:#x}:{proto:#x}").into_bytes();
+    regs.set_ret_int(dummy_for(&key));
+}
+
+/// `swift_allocBox(type)` -> (box, projected value); `swift_projectBox` /
+/// `swift_deallocBox` manage the same layout: {metadata, refcount, value}.
+pub fn s_swift_alloc_box(_env: &mut Environment, regs: &mut Regs) {
+    let ty = regs.arg_int(0);
+    let box_ptr = i2d64_core::memory::guest_malloc(256u64).to_bits();
+    if box_ptr == 0 {
+        regs.set_ret_int(0);
+        regs.x[1] = 0;
+        return;
+    }
+    unsafe {
+        crate::guest_zero(box_ptr, 256);
+        crate::guest_write_u64(box_ptr, ty);
+        crate::guest_write_u32(box_ptr + 8, 1);
+        crate::guest_write_u32(box_ptr + 12, 1);
+    }
+    regs.set_ret_int(box_ptr);
+    regs.x[1] = box_ptr + 16;
+}
+
+pub fn s_swift_project_box(_env: &mut Environment, regs: &mut Regs) {
+    let box_ptr = regs.arg_int(0);
+    regs.set_ret_int(if box_ptr != 0 { box_ptr + 16 } else { 0 });
+}
+
+pub fn s_swift_dealloc_box(_env: &mut Environment, regs: &mut Regs) {
+    let box_ptr = regs.arg_int(0);
+    if box_ptr != 0 {
+        arc_counts()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&box_ptr);
+    }
+    regs.set_ret_int(0);
+}
+
 pub fn register(table: &mut Vec<(&'static str, HostFn)>) {
     // `(extension in Swift): Swift.Hasher.init()`.
     table.push(("$ss6HasherVABycfc", s_hasher_init));
@@ -275,6 +629,47 @@ pub fn register(table: &mut Vec<(&'static str, HostFn)>) {
     // `(extension in Swift): Swift.Hasher.combine(Swift.UInt) -> ()`.
     table.push(("$ss6HasherV8_combineyySuF", s_hasher_combine));
     table.push(("$ss6HasherV9_finalizeSiyF", s_hasher_finalize));
+
+    // ---- libswiftCore runtime (Swift ABI names) ----
+    table.push(("swift_allocObject", s_swift_alloc_object));
+    table.push(("swift_allocObjectAssociatedType", s_swift_alloc_object));
+    table.push(("swift_retain", s_swift_retain));
+    table.push(("swift_retain_n", s_swift_retain_n));
+    table.push(("swift_release", s_swift_release));
+    table.push(("swift_release_n", s_swift_release_n));
+    table.push(("swift_unownedRetain", s_swift_unowned_retain));
+    table.push(("swift_unownedRetain_n", s_swift_unowned_retain_n));
+    table.push(("swift_unownedRelease", s_swift_unowned_release));
+    table.push(("swift_unownedRelease_n", s_swift_unowned_release_n));
+    table.push(("swift_unknownObjectRetain", s_swift_unknown_retain));
+    table.push(("swift_unknownObjectRetain_n", s_swift_unknown_retain_n));
+    table.push(("swift_unknownObjectRelease", s_swift_unknown_release));
+    table.push(("swift_unknownObjectRelease_n", s_swift_unknown_release_n));
+    table.push(("swift_bridgeObjectRetain", s_swift_bridge_retain));
+    table.push(("swift_bridgeObjectRetain_n", s_swift_bridge_retain_n));
+    table.push(("swift_bridgeObjectRelease", s_swift_bridge_release));
+    table.push(("swift_bridgeObjectRelease_n", s_swift_bridge_release_n));
+    table.push(("swift_bridgeObjectRetainInPlace", s_swift_bridge_retain));
+    table.push(("swift_bridgeObjectReleaseInPlace", s_swift_bridge_release));
+    table.push(("swift_allocError", s_swift_alloc_error));
+    table.push(("swift_willThrow", s_swift_will_throw));
+    table.push(("swift_errorRelease", s_swift_error_release));
+    table.push(("swift_errorRetain", s_swift_error_retain));
+    table.push(("swift_slowAlloc", s_swift_slow_alloc));
+    table.push(("swift_slowDealloc", s_swift_slow_dealloc));
+    table.push(("swift_task_alloc", s_swift_task_alloc));
+    table.push(("swift_task_dealloc", s_swift_task_dealloc));
+    table.push(("swift_once", s_swift_once));
+    table.push(("swift_getTypeByMangledNameInContext", s_swift_type_by_name));
+    table.push(("swift_getTypeByMangledNameInMetadataState", s_swift_type_by_name));
+    table.push(("swift_getTypeByMangledName", s_swift_type_by_name));
+    table.push(("swift_checkMetadataState", s_swift_check_metadata));
+    table.push(("swift_conformsToProtocol", s_swift_conforms_to_protocol));
+    table.push(("swift_getWitnessTable", s_swift_get_witness_table));
+    table.push(("swift_allocBox", s_swift_alloc_box));
+    table.push(("swift_projectBox", s_swift_project_box));
+    table.push(("swift_deallocBox", s_swift_dealloc_box));
+    table.push(("swift_allocEmptyBox", s_swift_alloc_box));
 }
 
 #[cfg(test)]

@@ -71,6 +71,8 @@ public final class EmulatorActivity extends Activity {
     private int guestWidth = 390;
     private int guestHeight = 844;
     private MediaPlayer bgmPlayer;
+    private final java.util.List<MediaPlayer> sfxPlayers = new java.util.ArrayList<>();
+    private final Object sfxLock = new Object();
     private AudioTrack audioTrack;
     private Thread audioThread;
     private volatile boolean audioRunning = false;
@@ -101,7 +103,7 @@ public final class EmulatorActivity extends Activity {
     };
 
     private void pollGuestAudio() {
-        for (int i = 0; i < 4; i++) {
+        for (int i = 0; i < 32; i++) {
             String cmd = NativeBridge.pollAudioCommand();
             if (cmd == null || cmd.isEmpty()) {
                 break;
@@ -127,43 +129,77 @@ public final class EmulatorActivity extends Activity {
             } else if ("STOP".equals(cmd)) {
                 stopAudioPlayer();
             } else if ("KBSHOW".equals(cmd)) {
-                showSoftKeyboard();
+                runOnUiThread(this::showSoftKeyboard);
             } else if ("KBHIDE".equals(cmd)) {
-                hideSoftKeyboard();
+                runOnUiThread(this::hideSoftKeyboard);
             }
         }
     }
 
+    /**
+     * Looping audio = the music track (one player). One-shot clips get
+     * their own players so a sound effect can never stop the music and
+     * bursts of SFX overlap naturally.
+     */
     private void playAudioFile(String path, boolean loop, float vol) {
         try {
             File f = new File(path);
             if (!f.exists() || !f.isFile()) {
                 return;
             }
-            stopAudioPlayer();
             MediaPlayer mp = new MediaPlayer();
             mp.setDataSource(f.getAbsolutePath());
             mp.setLooping(loop);
             mp.setVolume(vol, vol);
-            mp.setOnPreparedListener(player -> {
-                if (bgmPlayer == player) player.start();
+            if (loop) {
+                MediaPlayer old = bgmPlayer;
+                bgmPlayer = mp;
+                if (old != null) {
+                    try { old.stop(); } catch (Throwable ignored) {}
+                    try { old.release(); } catch (Throwable ignored) {}
+                }
+            } else {
+                synchronized (sfxLock) {
+                    if (sfxPlayers.size() >= 8) {
+                        MediaPlayer victim = sfxPlayers.remove(0);
+                        try { victim.stop(); } catch (Throwable ignored) {}
+                        try { victim.release(); } catch (Throwable ignored) {}
+                    }
+                    sfxPlayers.add(mp);
+                }
+            }
+            mp.setOnCompletionListener(player -> {
+                if (!loop) {
+                    synchronized (sfxLock) {
+                        sfxPlayers.remove(player);
+                    }
+                    try { player.release(); } catch (Throwable ignored) {}
+                }
             });
-            bgmPlayer = mp;
+            mp.setOnPreparedListener(player -> {
+                try { player.start(); } catch (Throwable ignored) {}
+            });
             mp.prepareAsync();
         } catch (Throwable ignored) {}
     }
 
     private void stopAudioPlayer() {
-        if (bgmPlayer != null) {
+        MediaPlayer p = bgmPlayer;
+        bgmPlayer = null;
+        if (p != null) {
             try {
-                if (bgmPlayer.isPlaying()) {
-                    bgmPlayer.stop();
+                if (p.isPlaying()) {
+                    p.stop();
                 }
             } catch (Throwable ignored) {}
-            try {
-                bgmPlayer.release();
-            } catch (Throwable ignored) {}
-            bgmPlayer = null;
+            try { p.release(); } catch (Throwable ignored) {}
+        }
+        synchronized (sfxLock) {
+            for (MediaPlayer s : sfxPlayers) {
+                try { s.stop(); } catch (Throwable ignored) {}
+                try { s.release(); } catch (Throwable ignored) {}
+            }
+            sfxPlayers.clear();
         }
     }
 
@@ -186,12 +222,14 @@ public final class EmulatorActivity extends Activity {
                             .build())
                     .setBufferSizeInBytes(Math.max(minBuf, 8192) * 2)
                     .setTransferMode(AudioTrack.MODE_STREAM)
+                    .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
                     .build();
             audioTrack.play();
             audioRunning = true;
             audioThread = new Thread(() -> {
                 short[] buf = new short[4096]; // 2048 frames ≈ 46 ms
                 while (audioRunning) {
+                    pollGuestAudio();
                     int n = NativeBridge.pullAudio(buf);
                     if (n > 0 && audioTrack != null) {
                         try {
