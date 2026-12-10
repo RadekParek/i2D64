@@ -110,6 +110,15 @@ impl StdioFile {
         if self.sample.is_empty() {
             return String::new();
         }
+        // Small files are dumped in full: the AB SW2 config/registry
+        // cryptanalysis needs the complete ciphertext, not just a head.
+        if self.sample.len() < 400 {
+            let mut hex = String::new();
+            for b in &self.sample {
+                hex.push_str(&format!("{:02x}", b));
+            }
+            return format!(", content[{}] = {}", self.sample.len(), hex);
+        }
         let mut hex = String::new();
         let mut txt = String::new();
         for b in self.sample.iter().take(32) {
@@ -2223,7 +2232,49 @@ fn s__exit(env: &mut Environment, regs: &mut Regs) {
 fn s_abort(env: &mut Environment, regs: &mut Regs) {
     let where_ = env.symbolicate(regs.pc).unwrap_or_default();
     log_error!("guest called abort() at {where_}");
+    // Games funnel every failed assert through an abort wrapper whose
+    // leftover argument registers hold the assertion text / operands
+    // (MC 1.17.0: x1 = static format string, x22 = pid). Dump whatever
+    // x0..x3 point at so the report states what actually failed.
+    for (i, v) in [regs.x[0], regs.x[1], regs.x[2], regs.x[3]].iter().enumerate() {
+        if let Some(s) = probe_guest_cstr(*v) {
+            log_error!("abort arg x{i} = {v:#x}: \"{s}\"");
+        } else if *v != 0 {
+            log_error!("abort arg x{i} = {v:#x}");
+        }
+    }
     env.stop_with_report(&abort_reason("guest called abort()", &where_), regs);
+}
+
+/// Best-effort guest C-string read for diagnostics (max 240 bytes).
+fn probe_guest_cstr(addr: u64) -> Option<String> {
+    if addr < 0x1000 {
+        return None;
+    }
+    let mut out = String::new();
+    let mut ok = false;
+    for i in 0..240u64 {
+        let b = unsafe { crate::guest_read(addr + i, 1) }
+            .first()
+            .copied()
+            .unwrap_or(0);
+        if b == 0 {
+            ok = true;
+            break;
+        }
+        if b == b'\n' {
+            out.push_str("\\n");
+        } else if b.is_ascii_graphic() || b == b' ' {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("\\x{b:02x}"));
+        }
+    }
+    if ok && !out.is_empty() {
+        Some(out)
+    } else {
+        None
+    }
 }
 
 /// An abort almost always follows a message the guest printed to stderr.
@@ -3339,8 +3390,8 @@ fn s_fread(env: &mut Environment, regs: &mut Regs) {
     let n = data.len();
     if let Some(f) = s.libc.stdio_files.get_mut(&file_ptr) {
         f.bytes_read += n as u64;
-        if f.sample.len() < 32 {
-            f.sample.extend_from_slice(&data[..n.min(32 - f.sample.len())]);
+        if f.sample.len() < 400 {
+            f.sample.extend_from_slice(&data[..n.min(400 - f.sample.len())]);
         }
     }
     // SAFETY: fread contract (dst holds size*nmemb bytes).
@@ -3370,8 +3421,8 @@ fn s_fwrite(env: &mut Environment, regs: &mut Regs) {
     let n = stdio_write_bytes(&mut s.libc, file_ptr, &data);
     if let Some(f) = s.libc.stdio_files.get_mut(&file_ptr) {
         f.bytes_written += n as u64;
-        if f.sample.len() < 32 {
-            f.sample.extend_from_slice(&data[..n.min(32 - f.sample.len())]);
+        if f.sample.len() < 400 {
+            f.sample.extend_from_slice(&data[..n.min(400 - f.sample.len())]);
         }
     }
     regs.set_ret_int((n / size.max(1)) as u64);
@@ -8192,6 +8243,9 @@ fn sysctl_deliver(env: &mut Environment, regs: &mut Regs, oldp: GuestUSize, oldl
             return;
         }
         if avail < needed {
+            log_warn!(
+                "sysctl: caller buffer {avail} bytes < value {needed} bytes - returning ENOMEM"
+            );
             // SAFETY: guest size_t out-param per contract.
             unsafe { crate::guest_write_u64(oldlenp, needed) };
             fail(env, regs, DENOMEM);
@@ -12675,6 +12729,26 @@ mod pid_consistency_tests {
             })
             .collect();
         assert_eq!(v, vec![1804289383, 846930886, 1681692777, 1714636915, 1957747793]);
+    }
+
+    #[test]
+    fn pthread_keys_follow_darwin_range() {
+        use crate::dispatch_pthread::s_pthread_key_create;
+        // Apple libpthread: pthread_key_create scans from 256 (slots below
+        // are reserved static TSD: 0=thread, 1=errno, 2=mach port, ...).
+        let mut env = Environment::new(Settings::default());
+        let slot = guest_malloc(8).to_bits();
+        let call = |env: &mut Environment| -> u64 {
+            let mut regs = Regs::new();
+            regs.x[0] = slot;
+            s_pthread_key_create(env, &mut regs);
+            assert_eq!(regs.x[0], 0);
+            unsafe { crate::guest_read_u64(slot) }
+        };
+        let k1 = call(&mut env);
+        let k2 = call(&mut env);
+        assert_eq!(k1, 256, "first dynamic key must be 256 like Apple libpthread");
+        assert_eq!(k2, 257);
     }
 
     #[test]

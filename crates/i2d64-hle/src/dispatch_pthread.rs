@@ -77,7 +77,11 @@ pub struct DispatchPthreadState {
 impl DispatchPthreadState {
     pub fn new() -> Self {
         Self {
-            next_tls_key: 1,
+            // Apple libpthread: pthread_key_create scans from
+            // __pthread_tsd_start = _INTERNAL_POSIX_THREAD_KEYS_MAX = 256
+            // (slots below are reserved static TSD: 0=thread, 1=errno,
+            // 2=mach thread port, ...). First allocated key is 256.
+            next_tls_key: 256,
             tls_values: HashMap::new(),
             #[cfg(target_os = "android")]
             native: native::Pthreads::default(),
@@ -995,15 +999,34 @@ pub fn s_pthread_once(env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(0);
 }
 
+/// Log a TLS event once per distinct identity. `log_once!` dedups per
+/// call *site*, which hid every key after the first - this keeps one line
+/// per (event, key, thread) so missing keys are always visible.
+fn tls_log_once(msg: String) {
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+    static SEEN: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    let seen = SEEN.get_or_init(|| Mutex::new(HashSet::new()));
+    let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.insert(msg.clone()) {
+        i2d64_log::log_warn!("{}", msg);
+    }
+}
+
 pub fn s_pthread_key_create(env: &mut Environment, regs: &mut Regs) {
     let key_ptr = regs.arg_int(0);
     let st = &mut crate::state(env).dispatch;
+    if st.next_tls_key >= 768 {
+        // _INTERNAL_POSIX_THREAD_KEYS_END: key space exhausted (EAGAIN).
+        regs.set_ret_int(i2d64_core::memory::DARWIN_EAGAIN as u64);
+        return;
+    }
     let key = st.next_tls_key;
     st.next_tls_key += 1;
     if key_ptr != 0 {
         unsafe { guest_write_u64(key_ptr, key) };
     }
-    log_once!("TLS key_create: key={key} (out {key_ptr:#x})");
+    tls_log_once(format!("TLS key_create: key={key} (out {key_ptr:#x})"));
     regs.set_ret_int(0);
 }
 
@@ -1018,7 +1041,7 @@ pub fn s_pthread_setspecific(env: &mut Environment, regs: &mut Regs) {
     let val = regs.arg_int(1);
     let thread = pthread_handle(env);
     crate::state(env).dispatch.tls_values.insert((thread, key), val);
-    log_once!("TLS set: key={key} ptr={val:#x} thread={thread:#x}");
+    tls_log_once(format!("TLS set: key={key} ptr={val:#x} thread={thread:#x}"));
     regs.set_ret_int(0);
 }
 
@@ -1031,12 +1054,12 @@ pub fn s_pthread_getspecific(env: &mut Environment, regs: &mut Regs) {
         .get(&(thread, key))
         .copied()
         .unwrap_or(0);
-    if val == 0 {
-        // NULL TLS lookups are the classic pre-abort signature (games
-        // abort when a per-thread context was never stored) - make the
-        // missing key and thread visible in the crash report.
-        log_once!("TLS miss: key={key} thread={thread:#x}");
-    }
+    // One line per (key, thread): misses are the classic pre-abort
+    // signature, hits tell us which key each accessor reads.
+    tls_log_once(format!(
+        "TLS get: key={key} thread={thread:#x} -> {:#x}",
+        val
+    ));
     regs.set_ret_int(val);
 }
 
@@ -1736,26 +1759,49 @@ pub fn s_cxa_throw(env: &mut Environment, regs: &mut Regs) {
                 });
             }
             i2d64_log::log_warn!("exception object @{:#x} bytes: {}", object, ascii);
-            // Scan the first 192 bytes for embedded guest pointers to strings.
-            let mut shown = 0;
-            for off in (0..184).step_by(8) {
-                if shown >= 8 {
-                    break;
+            // Parse the object as [vptr][libc++ string members...]. The
+            // alternate string layout: long iff byte23 bit7 set (ptr@0,
+            // size@8, cap@16), else short (data@0..23, size = byte23>>1).
+            // This prints reason/input/line verbatim (escaped) - the AB SW2
+            // JSON parse input IS the decode output we need to see.
+            for slot in [8usize, 32, 56, 80] {
+                let bytes = &raw[slot..slot + 24];
+                let is_long = bytes[23] & 0x80 != 0;
+                let (content, len) = if is_long {
+                    let ptr = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
+                    let size = u64::from_le_bytes(bytes[8..16].try_into().unwrap()) as usize;
+                    let size = size.min(512);
+                    if i2d64_core::mem::is_valid_guest_ptr(ptr) && size > 0 {
+                        (crate::guest_read(ptr, size), size)
+                    } else {
+                        (Vec::new(), 0)
+                    }
+                } else {
+                    let size = (bytes[23] >> 1) as usize;
+                    let size = size.min(23);
+                    (bytes[..size].to_vec(), size)
+                };
+                if len == 0 {
+                    continue;
                 }
-                let candidate = u64::from_le_bytes(raw[off..off + 8].try_into().unwrap());
-                if (0x10000..0x0000_8000_0000_0000).contains(&candidate) {
-                    if let Some(s) = crate::guest_cstring(env, candidate) {
-                        if !s.is_empty() && s.is_ascii() {
-                            let preview: String = s.chars().take(240).collect();
-                            i2d64_log::log_warn!(
-                                "exception member @+{}: '{}'",
-                                off,
-                                preview
-                            );
-                            shown += 1;
-                        }
+                let mut esc = String::new();
+                for b in &content {
+                    match b {
+                        b'\n' => esc.push_str("\\n"),
+                        b'\r' => esc.push_str("\\r"),
+                        b'\t' => esc.push_str("\\t"),
+                        b'"' => esc.push_str("\\\""),
+                        b'\\' => esc.push_str("\\\\"),
+                        0x20..=0x7e => esc.push(*b as char),
+                        _ => esc.push_str(&format!("\\x{b:02x}")),
                     }
                 }
+                i2d64_log::log_warn!(
+                    "exception string @+{} ({}): \"{}\"",
+                    slot,
+                    if is_long { "long" } else { "short" },
+                    esc
+                );
             }
         }
     }

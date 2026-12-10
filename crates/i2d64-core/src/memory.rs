@@ -248,6 +248,8 @@ pub fn translate_errno(host: i32) -> i32 {
 pub const DARWIN_ENOSYS: i32 = 78;
 /// Darwin `EINVAL`.
 pub const DARWIN_EINVAL: i32 = 22;
+/// Darwin EAGAIN.
+pub const DARWIN_EAGAIN: i32 = 35;
 /// Darwin `EBADF`.
 pub const DARWIN_EBADF: i32 = 9;
 /// Darwin `ENOENT`.
