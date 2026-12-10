@@ -274,10 +274,39 @@ pub fn call_count() -> u64 {
     CALL_COUNT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Allocator / lifecycle boilerplate that floods the trace ring without
+/// ever being the interesting signal (hundreds of entries per frame).
+/// I/O, pthread, syscalls, rand and string *algorithms* stay in.
+fn trace_is_noise(sym: &str) -> bool {
+    if sym == "free" {
+        return true;
+    }
+    const NOISE: &[&str] = &[
+        "malloc", "calloc", "_Znwm", "_ZdlPv", "_ZdaPv", "memset", "bzero",
+        "__cxa_atexit", "__shared_weak_count",
+    ];
+    if NOISE.iter().any(|n| sym.contains(n)) {
+        return true;
+    }
+    // libc++ string lifecycle only - keep find/resize/append/reserve/substr.
+    if sym.contains("basic_string") {
+        return sym.contains("D1Ev")
+            || sym.contains("C1ERKS5_")
+            || sym.contains("C1Ev")
+            || sym.contains("__initEPKc")
+            || sym.contains("aSERKS5_");
+    }
+    false
+}
+
 /// Record one traced guest->host call (symbol name + guest caller).
 pub fn record_call(description: String) {
     CALL_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if !TRACE_ANY.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let sym = description.split(" (").next().unwrap_or("");
+    if trace_is_noise(sym.trim()) {
         return;
     }
     let _ = with_logger(|logger| {
@@ -445,7 +474,19 @@ impl CrashReport {
             self.traced_calls = recent_calls();
         }
         if self.log_lines.is_empty() {
-            self.log_lines = recent_lines(CRASH_LOG_LINES);
+            // Pull a wide window, drop pure spam (ObjC class registration
+            // storms etc.), then keep the newest useful lines.
+            const SPAM: &[&str] = &[
+                "registered guest ObjC class",
+                "registering guest ObjC class",
+            ];
+            let mut lines: Vec<String> = recent_lines(4096)
+                .into_iter()
+                .filter(|l| !SPAM.iter().any(|s| l.contains(s)))
+                .collect();
+            let skip = lines.len().saturating_sub(CRASH_LOG_LINES);
+            lines.drain(..skip);
+            self.log_lines = lines;
         }
     }
 
@@ -468,6 +509,13 @@ impl CrashReport {
         if !self.registers.is_empty() {
             out.push_str("\nregisters:\n");
             for (name, value) in &self.registers {
+                // Zero callee-saved registers carry no information - skip
+                // them to keep the report readable (core regs always print).
+                if *value == 0
+                    && !matches!(name.as_str(), "x0" | "x1" | "x2" | "x3" | "fp" | "lr" | "sp")
+                {
+                    continue;
+                }
                 out.push_str(&format!("  {name} = {value:#018x}\n"));
             }
         }
