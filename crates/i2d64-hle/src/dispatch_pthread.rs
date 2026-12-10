@@ -20,7 +20,6 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-#[cfg(target_os = "android")]
 #[path = "pthread_native.rs"]
 pub(super) mod native;
 
@@ -32,7 +31,6 @@ pub struct QueuedBlock {
 pub struct DispatchPthreadState {
     pub next_tls_key: u64,
     pub tls_values: HashMap<(u64, u64), u64>,
-    #[cfg(target_os = "android")]
     native: native::Pthreads,
     pub main_queue_ptr: GuestUSize,
     pub global_queue_ptr: GuestUSize,
@@ -71,6 +69,10 @@ pub struct DispatchPthreadState {
     /// attr pointer (Darwin's attr is an opaque value struct the guest
     /// owns; we track the fields games read back).
     pthread_attrs: HashMap<u64, PthreadAttr>,
+    /// Worker stack bounds recorded at `pthread_create` time (handle ->
+    /// (stack_top, stack_size)) so `pthread_get_stackaddr_np` answers
+    /// correctly even before the worker thread has registered itself.
+    worker_stacks: HashMap<u64, (u64, u64)>,
     cancellation_state: i32,
 }
 
@@ -83,7 +85,6 @@ impl DispatchPthreadState {
             // 2=mach thread port, ...). First allocated key is 256.
             next_tls_key: 256,
             tls_values: HashMap::new(),
-            #[cfg(target_os = "android")]
             native: native::Pthreads::default(),
             main_queue_ptr: 0,
             global_queue_ptr: 0,
@@ -106,6 +107,7 @@ impl DispatchPthreadState {
             stream_ios: Vec::new(),
             thread_priorities: HashMap::from([(MAIN_PTHREAD, DEFAULT_PRIORITY)]),
             pthread_attrs: HashMap::new(),
+            worker_stacks: HashMap::new(),
             cancellation_state: 0,
         }
     }
@@ -1087,11 +1089,51 @@ pub fn s_pthread_ok(_env: &mut Environment, regs: &mut Regs) {
 }
 
 pub fn s_pthread_get_stackaddr_np(env: &mut Environment, regs: &mut Regs) {
-    regs.set_ret_int(env.threads.current_stack_top());
+    let handle = regs.arg_int(0);
+    let top = env
+        .threads
+        .find_by_pthread(handle)
+        .map(|t| t.stack_top)
+        .filter(|top| *top != 0)
+        .or_else(|| {
+            crate::state(env)
+                .dispatch
+                .worker_stacks
+                .get(&handle)
+                .map(|(top, _)| *top)
+                .filter(|top| *top != 0)
+        })
+        .unwrap_or_else(|| env.threads.current_stack_top());
+    regs.set_ret_int(top);
 }
 
-pub fn s_pthread_get_stacksize_np(_env: &mut Environment, regs: &mut Regs) {
-    regs.set_ret_int(8 * 1024 * 1024);
+pub fn s_pthread_get_stacksize_np(env: &mut Environment, regs: &mut Regs) {
+    let handle = regs.arg_int(0);
+    let size = env
+        .threads
+        .find_by_pthread(handle)
+        .map(|t| t.stack_size as u64)
+        .filter(|size| *size != 0)
+        .or_else(|| {
+            crate::state(env)
+                .dispatch
+                .worker_stacks
+                .get(&handle)
+                .map(|(_, size)| *size)
+                .filter(|size| *size != 0)
+        })
+        .unwrap_or(8 * 1024 * 1024);
+    regs.set_ret_int(size);
+}
+
+pub fn s_pthread_get_guardsize_np(env: &mut Environment, regs: &mut Regs) {
+    let handle = regs.arg_int(0);
+    let guard = env
+        .threads
+        .find_by_pthread(handle)
+        .map(|_| 0x4000)
+        .unwrap_or(0x4000);
+    regs.set_ret_int(guard);
 }
 
 /// Tracked `pthread_attr_t` fields (games set them, read them back, and
@@ -1199,7 +1241,6 @@ macro_rules! attr_set_i32 {
     };
 }
 
-attr_get_u64!(s_pthread_attr_getstacksize, stacksize);
 attr_set_u64!(s_pthread_attr_setstacksize, stacksize);
 attr_get_u64!(s_pthread_attr_getstackaddr, stackaddr);
 attr_set_u64!(s_pthread_attr_setstackaddr, stackaddr);
@@ -1254,9 +1295,46 @@ pub fn s_pthread_attr_set_qos_class_np(env: &mut Environment, regs: &mut Regs) {
 }
 
 pub fn s_pthread_attr_setstack(env: &mut Environment, regs: &mut Regs) {
+    // Apple libpthread: SUSv3 `stackaddr` is the lowest byte; the attr
+    // stores `stackaddr + stacksize` (the HIGH end, == what
+    // pthread_get_stackaddr_np later reports).
     let attr = pthread_attr(env, regs.x[0]);
-    attr.stackaddr = regs.x[1];
-    attr.stacksize = regs.x[2];
+    let (base, size) = (regs.x[1], regs.x[2]);
+    attr.stackaddr = base.wrapping_add(size);
+    attr.stacksize = size;
+    attr.guardsize = 0; // custom stack: no default guard page
+    regs.set_ret_int(0);
+}
+
+pub fn s_pthread_attr_getstack(env: &mut Environment, regs: &mut Regs) {
+    let (out_addr, out_size) = (regs.x[1], regs.x[2]);
+    let attr = pthread_attr(env, regs.x[0]);
+    let size = if attr.stacksize != 0 {
+        attr.stacksize
+    } else {
+        8 * 1024 * 1024
+    };
+    let base = attr.stackaddr.wrapping_sub(size);
+    if out_addr != 0 {
+        unsafe { crate::guest_write_u64(out_addr, base) };
+    }
+    if out_size != 0 {
+        unsafe { crate::guest_write_u64(out_size, size) };
+    }
+    regs.set_ret_int(0);
+}
+
+pub fn s_pthread_attr_getstacksize(env: &mut Environment, regs: &mut Regs) {
+    let attr = pthread_attr(env, regs.x[0]);
+    let size = if attr.stacksize != 0 {
+        attr.stacksize
+    } else {
+        8 * 1024 * 1024
+    };
+    let out = regs.x[1];
+    if out != 0 {
+        unsafe { crate::guest_write_u64(out, size) };
+    }
     regs.set_ret_int(0);
 }
 
@@ -1376,7 +1454,25 @@ pub fn s_pthread_create(env: &mut Environment, regs: &mut Regs) {
     static NEXT_TID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0x7000_0002);
     let thread_out = regs.arg_int(0);
     let tid = NEXT_TID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    #[cfg(target_os = "android")]
+    // Record the attr's custom stack bounds up front: games query
+    // pthread_get_stackaddr_np(handle) before the worker has registered.
+    let attr_ptr = regs.arg_int(1);
+    let custom = crate::state(env)
+        .dispatch
+        .pthread_attrs
+        .get(&attr_ptr)
+        .map(|attr| {
+            let size = if attr.stacksize != 0 {
+                attr.stacksize
+            } else {
+                8 * 1024 * 1024
+            };
+            (attr.stackaddr, size)
+        })
+        .filter(|(top, _)| *top != 0);
+    if let Some(bounds) = custom {
+        crate::state(env).dispatch.worker_stacks.insert(tid, bounds);
+    }
     if let Some(session) = env.worker_session() {
         native::create(env, regs, session, tid);
         return;
@@ -1743,27 +1839,52 @@ pub fn s_cxa_throw(env: &mut Environment, regs: &mut Regs) {
         object,
         env.symbolicate(regs.guest_lr).unwrap_or_default()
     );
-    // Evidence: dump the exception object's own bytes and any embedded
-    // strings. Games park the real reason/input/line as members next to the
-    // what() template (AB SW2 throws "Parsing JSON failed! ... {0} ..." with
-    // the substitution args as members) - this shows the actual failing text.
+    // Evidence: dump the exception object's own bytes and follow every
+    // embedded pointer. AB SW2's ParseError = {vptr, string template,
+    // i32 line, char* input, char reason[16], ...}: the parse input is a
+    // HEAP POINTER inside the object and can hold arbitrary binary, so
+    // pointers are followed and bytes are printed escaped (never an
+    // is_ascii filter - that hid the input all along).
+    unsafe fn dump_esc(label: &str, ptr: u64, len: usize) {
+        if ptr < 0x10000 || !i2d64_core::mem::is_valid_guest_ptr(ptr) {
+            return;
+        }
+        let data = crate::guest_read(ptr, len);
+        let mut esc = String::new();
+        for b in &data {
+            match b {
+                b'\n' => esc.push_str("\\n"),
+                b'\r' => esc.push_str("\\r"),
+                b'\t' => esc.push_str("\\t"),
+                b'"' => esc.push_str("\\\""),
+                b'\\' => esc.push_str("\\\\"),
+                0x20..=0x7e => esc.push(*b as char),
+                _ => esc.push_str(&format!("\\x{b:02x}")),
+            }
+        }
+        i2d64_log::log_warn!("{label} @{ptr:#x} [{len}] = \"{esc}\"");
+    }
     unsafe {
         if i2d64_core::mem::is_valid_guest_ptr(object) {
             let raw = crate::guest_read(object, 192);
-            let mut ascii = String::new();
-            for b in raw.iter() {
-                ascii.push(if b.is_ascii_graphic() || *b == b' ' || *b == b'\n' {
-                    *b as char
-                } else {
-                    '.'
-                });
+            // Per-slot adaptive dump: show every 8-byte word; follow any
+            // word that points at mapped memory (48 bytes escaped + one
+            // more dereference level when that in turn holds a pointer).
+            for slot in (0..192).step_by(8) {
+                let word = u64::from_le_bytes(raw[slot..slot + 8].try_into().unwrap());
+                i2d64_log::log_warn!("exception obj+{}: {:#018x}", slot, word);
+                if word > 0x10000 && i2d64_core::mem::is_valid_guest_ptr(word) {
+                    dump_esc(&format!("obj+{slot}->"), word, 48);
+                    let inner = crate::guest_read(word, 8);
+                    if inner.len() == 8 {
+                        let p2 = u64::from_le_bytes(inner.try_into().unwrap());
+                        if p2 > 0x10000 && p2 != word && i2d64_core::mem::is_valid_guest_ptr(p2) {
+                            dump_esc(&format!("obj+{slot}->*{p2:#x}"), p2, 48);
+                        }
+                    }
+                }
             }
-            i2d64_log::log_warn!("exception object @{:#x} bytes: {}", object, ascii);
-            // Parse the object as [vptr][libc++ string members...]. The
-            // alternate string layout: long iff byte23 bit7 set (ptr@0,
-            // size@8, cap@16), else short (data@0..23, size = byte23>>1).
-            // This prints reason/input/line verbatim (escaped) - the AB SW2
-            // JSON parse input IS the decode output we need to see.
+            // Known string slots (libc++ alt layout: long iff byte23 bit7).
             for slot in [8usize, 32, 56, 80] {
                 let bytes = &raw[slot..slot + 24];
                 let is_long = bytes[23] & 0x80 != 0;
@@ -4896,6 +5017,7 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
         ("pthread_attr_init", s_pthread_attr_init),
         ("pthread_attr_destroy", s_pthread_attr_destroy),
         ("pthread_attr_getstacksize", s_pthread_attr_getstacksize),
+        ("pthread_attr_getstack", s_pthread_attr_getstack),
         ("pthread_attr_setstacksize", s_pthread_attr_setstacksize),
         ("pthread_attr_getstackaddr", s_pthread_attr_getstackaddr),
         ("pthread_attr_setstackaddr", s_pthread_attr_setstackaddr),
@@ -4915,6 +5037,7 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
         ("pthread_attr_set_qos_class_np", s_pthread_attr_set_qos_class_np),
         ("pthread_attr_setstack", s_pthread_attr_setstack),
         ("pthread_get_stackaddr_np", s_pthread_get_stackaddr_np),
+        ("pthread_get_guardsize_np", s_pthread_get_guardsize_np),
         ("pthread_getschedparam", s_pthread_getschedparam),
         ("pthread_setcancelstate", s_pthread_setcancelstate),
         ("pthread_setschedparam", s_pthread_setschedparam),
@@ -6734,5 +6857,101 @@ mod attr_tests {
         regs.x[1] = out;
         s_pthread_condattr_getclock(&mut env, &mut regs);
         assert_eq!(unsafe { crate::guest_read_u64(out) }, 6);
+    }
+}
+
+#[cfg(test)]
+mod pthread_stack_tests {
+    use super::*;
+    use i2d64_core::settings::Settings;
+
+    #[test]
+    fn attr_setstack_follows_apple_convention() {
+        // Apple libpthread: SUSv3 setstack(low, size) stores low+size as
+        // the attr's stackaddr (the high end, == pthread_get_stackaddr_np).
+        let mut env = Environment::new(Settings::default());
+        env.ensure_host_pool(0x6000_0000).expect("trampoline pool");
+        let attr_addr = guest_malloc(64).to_bits();
+
+        let mut regs = Regs::new();
+        regs.x[0] = attr_addr;
+        regs.x[1] = 0x5000_0000;
+        regs.x[2] = 0x4_0000;
+        s_pthread_attr_setstack(&mut env, &mut regs);
+        assert_eq!(regs.x[0], 0);
+
+        let out = guest_malloc(8).to_bits();
+        let mut regs = Regs::new();
+        regs.x[0] = attr_addr;
+        regs.x[1] = out;
+        s_pthread_attr_getstackaddr(&mut env, &mut regs);
+        assert_eq!(unsafe { crate::guest_read_u64(out) }, 0x5004_0000);
+
+        let out = guest_malloc(16).to_bits();
+        let mut regs = Regs::new();
+        regs.x[0] = attr_addr;
+        regs.x[1] = out;
+        regs.x[2] = out + 8;
+        s_pthread_attr_getstack(&mut env, &mut regs);
+        assert_eq!(unsafe { crate::guest_read_u64(out) }, 0x5000_0000);
+        assert_eq!(unsafe { crate::guest_read_u64(out + 8) }, 0x4_0000);
+    }
+
+    #[test]
+    fn get_stackaddr_np_honors_the_thread_handle() {
+        // MC 1.17.0 shape: mmap a custom stack, setstack it on the attr,
+        // create the worker, then query the worker's stack bounds before
+        // the worker has run a single instruction.
+        let mut env = Environment::new(Settings::default());
+        env.ensure_host_pool(0x6000_0000).expect("trampoline pool");
+        let attr_addr = guest_malloc(64).to_bits();
+
+        let mut regs = Regs::new();
+        regs.x[0] = attr_addr;
+        regs.x[1] = 0x5000_0000;
+        regs.x[2] = 0x4_0000;
+        s_pthread_attr_setstack(&mut env, &mut regs);
+
+        let out = guest_malloc(8).to_bits();
+        let mut regs = Regs::new();
+        regs.x[0] = out;
+        regs.x[1] = attr_addr;
+        regs.x[2] = 0;
+        regs.x[3] = 0;
+        s_pthread_create(&mut env, &mut regs);
+        assert_eq!(regs.x[0], 0);
+        let handle = unsafe { crate::guest_read_u64(out) };
+        assert_ne!(handle, 0);
+
+        let mut regs = Regs::new();
+        regs.x[0] = handle;
+        s_pthread_get_stackaddr_np(&mut env, &mut regs);
+        assert_eq!(regs.x[0], 0x5004_0000);
+
+        let mut regs = Regs::new();
+        regs.x[0] = handle;
+        s_pthread_get_stacksize_np(&mut env, &mut regs);
+        assert_eq!(regs.x[0], 0x4_0000);
+
+        // Main thread keeps the default 8 MiB stack.
+        let mut regs = Regs::new();
+        regs.x[0] = MAIN_PTHREAD;
+        s_pthread_get_stacksize_np(&mut env, &mut regs);
+        assert_eq!(regs.x[0], 8 * 1024 * 1024);
+    }
+
+    #[test]
+    fn attr_getstacksize_defaults_to_8mib() {
+        let mut env = Environment::new(Settings::default());
+        env.ensure_host_pool(0x6000_0000).expect("trampoline pool");
+        let attr_addr = guest_malloc(64).to_bits();
+        let out = guest_malloc(8).to_bits();
+
+        let mut regs = Regs::new();
+        regs.x[0] = attr_addr;
+        regs.x[1] = out;
+        s_pthread_attr_getstacksize(&mut env, &mut regs);
+        assert_eq!(regs.x[0], 0);
+        assert_eq!(unsafe { crate::guest_read_u64(out) }, 8 * 1024 * 1024);
     }
 }

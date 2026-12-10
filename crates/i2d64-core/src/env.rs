@@ -264,7 +264,13 @@ impl GuestSession {
         self.0.get()
     }
 
-    pub fn run_worker(&self, entry: u64, argument: u64, handle: u64) -> Result<u64, String> {
+    pub fn run_worker(
+        &self,
+        entry: u64,
+        argument: u64,
+        handle: u64,
+        custom_stack: Option<(u64, usize)>,
+    ) -> Result<u64, String> {
         let env_ptr = self.as_ptr();
         let lock = unsafe { (*env_ptr).lock.clone() };
         let stack = {
@@ -273,8 +279,18 @@ impl GuestSession {
             if !env.memory.is_mapped(entry, 4) {
                 return Err(format!("invalid guest worker entry {entry:#x}"));
             }
-            env.threads.register_current(&mut env.memory, false, entry, argument)
-                .map_err(|err| err.to_string())?;
+            let registered = match custom_stack {
+                Some((base, size)) => env.threads.register_current_with_stack(
+                    &mut env.memory,
+                    false,
+                    entry,
+                    argument,
+                    base,
+                    size,
+                ),
+                None => env.threads.register_current(&mut env.memory, false, entry, argument),
+            };
+            registered.map_err(|err| err.to_string())?;
             env.threads.current_mut().expect("registered worker").pthread_ptr = handle;
             env.threads.current_stack_top()
         };

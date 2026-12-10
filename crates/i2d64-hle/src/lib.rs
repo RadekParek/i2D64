@@ -313,7 +313,6 @@ pub fn register_all(env: &mut Environment) {
     darwin_math::register(&mut tables);
     objc::register(&mut tables);
     dispatch_pthread::register(&mut tables);
-    #[cfg(target_os = "android")]
     dispatch_pthread::native::register(&mut tables);
     foundation::register(&mut tables);
     metal_vk::register(&mut tables);
