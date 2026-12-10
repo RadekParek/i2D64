@@ -393,7 +393,43 @@ fn resolve_guest_path_with_bundle(
         return gp.to_path_buf();
     }
 
-    // Map iOS container/system paths to the app sandbox
+    // Map iOS container/system paths to the app sandbox. Handles modern
+    // data containers (/var/mobile/Containers/Data/Application/<UUID>/...),
+    // bundle containers (/var/containers/Bundle/Application/<UUID>/...), and
+    // the old iOS <=6 layout (/var/mobile/Applications/<UUID>/...) with ANY
+    // UUID or app-dir name, in both /private-var and plain forms.
+    for marker in [
+        "/Containers/Data/Application/",
+        "/Containers/Bundle/Application/",
+        "/mobile/Containers/Bundle/Application/",
+        "/mobile/Applications/",
+    ] {
+        if let Some(idx) = guest_path.find(marker) {
+            let after = &guest_path[idx + marker.len()..];
+            if let Some(sep) = after.find('/') {
+                let rest = &after[sep + 1..];
+                // Anything inside Some.app/ is bundle content.
+                if let Some(app_idx) = rest.find(".app/") {
+                    let rel = &rest[app_idx + 5..];
+                    if let Some(found) = find_in_app_bundles(sandbox, bundle, rel) {
+                        return found;
+                    }
+                }
+                // Data-container content (Documents/, Library/, tmp/, ...)
+                // maps straight into the sandbox tree.
+                if rest.starts_with("Documents/")
+                    || rest.starts_with("Library/")
+                    || rest.starts_with("tmp/")
+                {
+                    return sandbox.join(rest);
+                }
+                if let Some(found) = find_in_app_bundles(sandbox, bundle, rest) {
+                    return found;
+                }
+                return sandbox.join(rest);
+            }
+        }
+    }
     for prefix in [
         "/var/containers/Bundle/Application/App.app/",
         "/var/mobile/Containers/Bundle/Application/App.app/",
@@ -11791,5 +11827,51 @@ mod timeb_tests {
         let millitm = u16::from_le_bytes(buf[8..10].try_into().unwrap());
         assert!(millitm < 1000);
         assert_eq!(regs.x[0], 0); // ftime returns 0
+    }
+}
+
+#[cfg(test)]
+mod path_tests {
+    use super::*;
+
+    #[test]
+    fn container_paths_map_into_sandbox() {
+        let sandbox = std::path::Path::new("/tmp/i2d64_test_sandbox");
+        // Modern data container with arbitrary UUID.
+        let p = resolve_guest_path(
+            sandbox,
+            "/",
+            "/var/mobile/Containers/Data/Application/ABCD-1234/Documents/save.dat",
+        );
+        assert_eq!(p, sandbox.join("Documents/save.dat"));
+        // /private prefix too.
+        let p = resolve_guest_path(
+            sandbox,
+            "/",
+            "/private/var/mobile/Containers/Data/Application/ABCD-1234/Library/prefs.plist",
+        );
+        assert_eq!(p, sandbox.join("Library/prefs.plist"));
+        // Old iOS <=6 app container.
+        let p = resolve_guest_path(
+            sandbox,
+            "/",
+            "/var/mobile/Applications/DEAD-BEEF/Documents/old.dat",
+        );
+        assert_eq!(p, sandbox.join("Documents/old.dat"));
+        // Bundle container with real .app name resolves inside the bundle
+        // tree even when the bundle is not on disk (falls back to joined path).
+        let p = resolve_guest_path(
+            sandbox,
+            "/",
+            "/var/containers/Bundle/Application/UUID-9/MyGame.app/data/level.bin",
+        );
+        assert!(p.to_string_lossy().ends_with("data/level.bin"));
+    }
+
+    #[test]
+    fn plain_sandbox_paths_untouched() {
+        let sandbox = std::path::Path::new("/tmp/i2d64_test_sandbox");
+        let p = resolve_guest_path(sandbox, "/", "/var/mobile/Documents/x.txt");
+        assert_eq!(p, sandbox.join("Documents/x.txt"));
     }
 }

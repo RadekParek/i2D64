@@ -500,6 +500,28 @@ impl CrashReport {
                 out.push_str(&format!("  {call}\n"));
             }
         }
+        // Warnings and errors never get a dedicated slot in the tail —
+        // DEBUG spam from hot paths can bury them entirely. Pull them out
+        // of the full recent buffer so failures (fopen paths, errno
+        // reports, missing pieces) are always visible.
+        let notable: Vec<String> = recent_lines(4096)
+            .into_iter()
+            .filter(|l| {
+                l.contains("[WARN]")
+                    || l.contains("[ERROR]")
+                    || l.contains("[CRASH]")
+                    || l.contains("panic")
+                    || l.contains("fopen failed")
+                    || l.contains("open failed")
+            })
+            .collect();
+        if !notable.is_empty() {
+            out.push_str("\nwarnings & errors:\n");
+            let skip = notable.len().saturating_sub(16);
+            for line in &notable[skip..] {
+                out.push_str(&format!("  {line}\n"));
+            }
+        }
         if !self.log_lines.is_empty() {
             out.push_str("\nlast log lines:\n");
             for line in &self.log_lines {
