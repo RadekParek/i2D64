@@ -1686,8 +1686,9 @@ fn s_cpp_call_once(env: &mut Environment, regs: &mut Regs) {
 }
 
 pub fn s_cxa_throw(env: &mut Environment, regs: &mut Regs) {
-    let typeinfo = regs.arg_int(0);
-    let object = regs.arg_int(1);
+    // Itanium ABI: __cxa_throw(void *exception, std::type_info *tinfo, void (*dtor)(void*)).
+    let object = regs.arg_int(0);
+    let typeinfo = regs.arg_int(1);
     let what = unsafe { cxa_type_name(env, typeinfo) }.unwrap_or_else(|| "<unknown>".to_string());
     i2d64_log::log_error!(
         "guest threw a C++ exception {} (object {:#x}, thrown from {})",
@@ -1695,6 +1696,45 @@ pub fn s_cxa_throw(env: &mut Environment, regs: &mut Regs) {
         object,
         env.symbolicate(regs.guest_lr).unwrap_or_default()
     );
+    // Evidence: dump the exception object's own bytes and any embedded
+    // strings. Games park the real reason/input/line as members next to the
+    // what() template (AB SW2 throws "Parsing JSON failed! ... {0} ..." with
+    // the substitution args as members) - this shows the actual failing text.
+    unsafe {
+        if i2d64_core::mem::is_valid_guest_ptr(object) {
+            let raw = crate::guest_read(object, 192);
+            let mut ascii = String::new();
+            for b in raw.iter() {
+                ascii.push(if b.is_ascii_graphic() || *b == b' ' || *b == b'\n' {
+                    *b as char
+                } else {
+                    '.'
+                });
+            }
+            i2d64_log::log_warn!("exception object @{:#x} bytes: {}", object, ascii);
+            // Scan the first 192 bytes for embedded guest pointers to strings.
+            let mut shown = 0;
+            for off in (0..184).step_by(8) {
+                if shown >= 8 {
+                    break;
+                }
+                let candidate = u64::from_le_bytes(raw[off..off + 8].try_into().unwrap());
+                if (0x10000..0x0000_8000_0000_0000).contains(&candidate) {
+                    if let Some(s) = crate::guest_cstring(env, candidate) {
+                        if !s.is_empty() && s.is_ascii() {
+                            let preview: String = s.chars().take(240).collect();
+                            i2d64_log::log_warn!(
+                                "exception member @+{}: '{}'",
+                                off,
+                                preview
+                            );
+                            shown += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
     env.stop_with_report(
         &format!("guest threw a C++ exception: {what}"),
         regs,
