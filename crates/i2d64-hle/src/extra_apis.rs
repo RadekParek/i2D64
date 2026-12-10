@@ -563,6 +563,112 @@ fn s_nextafter(_env: &mut Environment, regs: &mut Regs) {
     };
 }
 
+// ---- modern Darwin / libSystem surface (iOS 13..26 era) -----------------
+// Minimal but *real* implementations of the post-iOS-12 C API surface games
+// and SDKs reach for: workgroups, QoS, signposts, JIT write protection,
+// cache maintenance, and GCD block objects.
+
+fn s_ok(_env: &mut Environment, regs: &mut Regs) {
+    regs.set_ret_int(0);
+}
+
+fn s_mach_time_alias(env: &mut Environment, regs: &mut Regs) {
+    // mach_continuous_time / mach_approximate_time share the monotonic
+    // nanosecond clock with mach_absolute_time on single-device sessions.
+    crate::libc::s_mach_absolute_time(env, regs);
+}
+
+fn s_gettid(env: &mut Environment, regs: &mut Regs) {
+    let handle = crate::dispatch_pthread::pthread_handle(env);
+    regs.set_ret_i32(handle as u32 as i32);
+}
+
+fn s_syslog(_env: &mut Environment, regs: &mut Regs) {
+    // void syslog(int priority, const char *fmt, ...) — log the template.
+    let fmt = crate::guest_cstring(_env, regs.x[1]).unwrap_or_default();
+    i2d64_log::log_info!("[syslog] {}", fmt);
+    regs.set_ret_int(0);
+}
+
+fn s_signpost_id(_env: &mut Environment, regs: &mut Regs) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0x51_0000_0000_0000);
+    regs.set_ret_int(NEXT.fetch_add(0x1_0000, Ordering::Relaxed));
+}
+
+fn s_confstr(env: &mut Environment, regs: &mut Regs) {
+    // size_t confstr(int name, char *buf, size_t len) — report a single
+    // sensible value for _CS_PATH so sizing callers make progress.
+    let (buf, len) = (regs.x[1], regs.x[2] as usize);
+    let value = "/";
+    if buf != 0 && len > 0 {
+        let bytes = value.as_bytes();
+        let n = bytes.len().min(len - 1);
+        // SAFETY: caller-provided buffer of `len` bytes.
+        unsafe {
+            crate::guest_write(buf, &bytes[..n]);
+            crate::guest_write(buf + n as u64, &[0]);
+        }
+    }
+    regs.set_ret_int(value.len() as u64 + 1);
+}
+
+fn s_workgroup_create(env: &mut Environment, regs: &mut Regs) {
+    // os_workgroup_t os_workgroup_create(const char *name, os_workgroup_attr_t)
+    // Return a small opaque guest allocation; join/leave are no-ops.
+    let p = guest_malloc(64);
+    let _ = env;
+    regs.set_ret_int(p.to_bits());
+}
+
+fn s_workgroup_join(env: &mut Environment, regs: &mut Regs) {
+    // int os_workgroup_join(wg, os_workgroup_join_token_t token_out)
+    let token = regs.x[1];
+    if token != 0 {
+        // SAFETY: join token is an opaque >=32-byte buffer.
+        unsafe { crate::guest_zero(token, 32) };
+    }
+    regs.set_ret_int(0);
+}
+
+fn s_dispatch_block_create(_env: &mut Environment, regs: &mut Regs) {
+    // dispatch_block_t dispatch_block_create(flags, block) — aliasing the
+    // input block is behaviorally sufficient for single-shot blocks.
+    regs.set_ret_int(regs.x[1]);
+}
+
+fn s_dispatch_block_create_qos(_env: &mut Environment, regs: &mut Regs) {
+    regs.set_ret_int(regs.x[2]);
+}
+
+fn s_dispatch_block_perform(env: &mut Environment, regs: &mut Regs) {
+    let block = regs.x[1];
+    crate::dispatch_pthread::invoke_objc_block(env, block);
+    regs.set_ret_int(0);
+}
+
+fn s_dispatch_block_wait(_env: &mut Environment, regs: &mut Regs) {
+    // Blocks scheduled through our queues run to completion during drains;
+    // report success so waiters proceed.
+    regs.set_ret_int(0);
+}
+
+fn s_dispatch_block_notify(env: &mut Environment, regs: &mut Regs) {
+    // dispatch_block_notify(block, queue, notify_block): run the notifier
+    // now — our queues complete synchronously at drain time.
+    let notify = regs.x[2];
+    crate::dispatch_pthread::invoke_objc_block(env, notify);
+    regs.set_ret_int(0);
+}
+
+fn s_dispatch_block_test(_env: &mut Environment, regs: &mut Regs) {
+    regs.set_ret_int(1); // complete
+}
+
+fn s_dispatch_block_cancel(_env: &mut Environment, regs: &mut Regs) {
+    regs.set_ret_int(0);
+}
+
 // ---- registration -------------------------------------------------------
 
 pub fn register(table: &mut Vec<(&'static str, HostFn)>) {
@@ -636,6 +742,45 @@ pub fn register(table: &mut Vec<(&'static str, HostFn)>) {
         ("nextafter", s_nextafter),
         ("nextafterf", s_nextafter),
         ("nexttoward", s_nextafter),
+        // modern Darwin / libSystem (iOS 13..26 era surface)
+        ("mach_continuous_time", s_mach_time_alias as HostFn),
+        ("mach_approximate_time", s_mach_time_alias),
+        ("pthread_jit_write_protect_np", s_ok),
+        ("pthread_set_qos_class_self_np", s_ok),
+        ("pthread_attr_set_qos_class_np", s_ok),
+        ("os_unfair_lock_lock_with_flags", crate::libc::s_OSSpinLockLock),
+        ("os_unfair_recursive_lock_lock", crate::libc::s_OSSpinLockLock),
+        ("os_unfair_recursive_lock_trylock", crate::libc::s_OSSpinLockTry),
+        ("os_signpost_id_generate", s_signpost_id),
+        ("os_signpost_interval_begin", s_ok),
+        ("os_signpost_interval_end", s_ok),
+        ("os_signpost_with_type", s_ok),
+        ("kdebug_trace", s_ok),
+        ("kdebug_is_enabled", s_ok),
+        ("syslog", s_syslog),
+        ("vsyslog", s_syslog),
+        ("sys_icache_invalidate", s_ok),
+        ("sys_dcache_flush", s_ok),
+        ("posix_madvise", s_ok),
+        ("mlock", s_ok),
+        ("munlock", s_ok),
+        ("getpriority", s_ok),
+        ("setpriority", s_ok),
+        ("confstr", s_confstr),
+        ("gettid", s_gettid),
+        ("os_workgroup_create", s_workgroup_create),
+        ("os_workgroup_join", s_workgroup_join),
+        ("os_workgroup_leave", s_ok),
+        ("os_workgroup_cancel", s_ok),
+        ("os_workgroup_register", s_ok),
+        ("os_workgroup_deregister", s_ok),
+        ("dispatch_block_create", s_dispatch_block_create),
+        ("dispatch_block_create_with_qos_class", s_dispatch_block_create_qos),
+        ("dispatch_block_perform", s_dispatch_block_perform),
+        ("dispatch_block_wait", s_dispatch_block_wait),
+        ("dispatch_block_notify", s_dispatch_block_notify),
+        ("dispatch_block_test", s_dispatch_block_test),
+        ("dispatch_block_cancel", s_dispatch_block_cancel),
     ];
     for (name, handler) in entries {
         table.push((*name, *handler));

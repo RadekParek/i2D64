@@ -930,7 +930,7 @@ const MAIN_PTHREAD: u64 = 0x7000_0001;
 const DEFAULT_PRIORITY: i32 = 31;
 const DARWIN_SCHED_OTHER: i32 = 1;
 
-fn pthread_handle(env: &Environment) -> u64 {
+pub(crate) fn pthread_handle(env: &Environment) -> u64 {
     env.threads.current().map(|thread| thread.pthread_ptr)
         .filter(|handle| *handle != 0).unwrap_or(MAIN_PTHREAD)
 }
@@ -1006,6 +1006,25 @@ pub fn s_pthread_getspecific(env: &mut Environment, regs: &mut Regs) {
         .copied()
         .unwrap_or(0);
     regs.set_ret_int(val);
+}
+
+/// `int pthread_threadid_np(pthread_t, uint64_t*)` — writes the kernel
+/// thread id of `thread` (0 = current) and returns 0. Games use the tid
+/// for logging, keys, and thread affinity bookkeeping.
+pub fn s_pthread_threadid_np(env: &mut Environment, regs: &mut Regs) {
+    let thread = regs.arg_int(0);
+    let out = regs.arg_int(1);
+    let tid = if thread != 0 {
+        thread
+    } else {
+        // Current thread: reuse the fabricated pthread handle so the same
+        // thread always reports the same id.
+        pthread_handle(env)
+    };
+    if out != 0 {
+        unsafe { guest_write_u64(out, tid) };
+    }
+    regs.set_ret_int(0);
 }
 
 pub fn s_pthread_ok(_env: &mut Environment, regs: &mut Regs) {
@@ -4470,6 +4489,7 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
         ("pthread_get_stacksize_np", s_pthread_get_stacksize_np),
         ("pthread_setname_np", s_pthread_ok),
         ("pthread_getname_np", s_pthread_ok),
+        ("pthread_threadid_np", s_pthread_threadid_np),
         ("pthread_mach_thread_np", s_pthread_mach_thread_np),
         ("pthread_create", s_pthread_create),
         ("pthread_join", s_pthread_ok),
@@ -6092,5 +6112,42 @@ mod string_family_tests {
         let tostr = "_ZNSt3__19to_stringEd";
         assert!(family_resolve(tostr).is_some());
         assert!(family_resolve("_ZNSt3__15stollERKNS_12basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEEEPmi").is_some());
+    }
+}
+
+#[cfg(test)]
+mod threadid_tests {
+    use super::*;
+    use i2d64_core::settings::Settings;
+
+    #[test]
+    fn pthread_threadid_np_writes_stable_tid() {
+        let mut env = Environment::new(Settings::default());
+        env.ensure_host_pool(0x6000_0000).expect("trampoline pool");
+
+        let out = guest_malloc(8).to_bits();
+        let mut regs = Regs::new();
+        regs.x[0] = 0; // current thread
+        regs.x[1] = out;
+        s_pthread_threadid_np(&mut env, &mut regs);
+        assert_eq!(regs.x[0], 0);
+        let tid = unsafe { crate::guest_read_u64(out) };
+        assert_ne!(tid, 0);
+
+        // Stable across calls and equal to pthread_self's handle.
+        let mut regs = Regs::new();
+        regs.x[1] = out;
+        s_pthread_threadid_np(&mut env, &mut regs);
+        assert_eq!(unsafe { crate::guest_read_u64(out) }, tid);
+        let mut regs = Regs::new();
+        s_pthread_self(&mut env, &mut regs);
+        assert_eq!(regs.x[0], tid);
+
+        // Explicit thread handle echoes the handle.
+        let mut regs = Regs::new();
+        regs.x[0] = 0x7000_0442;
+        regs.x[1] = out;
+        s_pthread_threadid_np(&mut env, &mut regs);
+        assert_eq!(unsafe { crate::guest_read_u64(out) }, 0x7000_0442);
     }
 }

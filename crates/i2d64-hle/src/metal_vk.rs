@@ -3419,6 +3419,14 @@ pub fn s_UIApplicationMain(env: &mut Environment, regs: &mut Regs) {
         );
         let _ = msg_send_1(env, delegate, "applicationDidFinishLaunching:", app);
     }
+    // Lifecycle *notifications* (engines/SDKs commonly gate boot on these
+    // observers rather than the delegate callbacks).
+    crate::objc::post_local_notification(
+        env,
+        "UIApplicationDidFinishLaunchingNotification",
+        app,
+        0,
+    );
 
     let key_win = crate::state(env).graphics.key_window;
     let existing_root_vc = crate::state(env)
@@ -3456,7 +3464,19 @@ pub fn s_UIApplicationMain(env: &mut Environment, regs: &mut Regs) {
         }
     }
 
+    crate::objc::post_local_notification(
+        env,
+        "UIApplicationWillEnterForegroundNotification",
+        app,
+        0,
+    );
     let _ = msg_send_1(env, delegate, "applicationDidBecomeActive:", app);
+    crate::objc::post_local_notification(
+        env,
+        "UIApplicationDidBecomeActiveNotification",
+        app,
+        0,
+    );
 
     run_interactive_loop(env);
     regs.set_ret_int(0);
