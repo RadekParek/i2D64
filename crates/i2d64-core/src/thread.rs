@@ -198,6 +198,62 @@ impl ThreadManager {
         Ok(guest_id)
     }
 
+    /// Register the calling host thread as a guest thread on a
+    /// caller-provided stack region (`pthread_attr_setstack` custom
+    /// stacks). The region must already be mapped by the guest
+    /// (the game mmap'd it); falls back to an allocated stack when
+    /// it is not. Returns the guest thread id.
+    pub fn register_current_with_stack(
+        &mut self,
+        memory: &mut MemoryManager,
+        is_main: bool,
+        start_routine: GuestUSize,
+        start_arg: GuestUSize,
+        stack_base: GuestUSize,
+        stack_size: usize,
+    ) -> Result<u64, crate::memory::MemError> {
+        if stack_size == 0
+            || stack_base == 0
+            || stack_base.checked_add(stack_size as GuestUSize).is_none()
+            || !memory.is_mapped(stack_base, stack_size as GuestUSize)
+        {
+            return self.register_current(memory, is_main, start_routine, start_arg);
+        }
+        if let Some(&existing) = self.by_host_thread.get(&std::thread::current().id()) {
+            let tls_base = self.threads.get(&existing).map(|t| t.tls_base).unwrap_or(0);
+            set_current_guest_thread_id(existing, tls_base);
+            return Ok(existing);
+        }
+        let guest_id = self.next_id;
+        self.next_id += 1;
+        let tls_base = self.alloc_tls_block();
+        let stack_top = stack_base + stack_size as GuestUSize;
+        self.threads.insert(
+            guest_id,
+            ThreadState {
+                guest_id,
+                is_main,
+                tls_base,
+                stack_base,
+                stack_top,
+                stack_size,
+                pthread_ptr: 0,
+                run_state: ThreadRunState::Running,
+                start_routine,
+                start_arg,
+            },
+        );
+        self.by_host_thread
+            .insert(std::thread::current().id(), guest_id);
+        set_current_guest_thread_id(guest_id, tls_base);
+        Ok(guest_id)
+    }
+
+    /// Look up a thread by its Darwin `pthread_t` handle.
+    pub fn find_by_pthread(&self, handle: u64) -> Option<&ThreadState> {
+        self.threads.values().find(|t| t.pthread_ptr == handle)
+    }
+
     fn map_guest_stack(
         &mut self,
         memory: &mut MemoryManager,

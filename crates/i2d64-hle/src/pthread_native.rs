@@ -68,15 +68,32 @@ pub(super) fn create(
     session: Arc<GuestSession>,
     handle: u64,
 ) {
-    let (output, entry, argument) = (regs.x[0], regs.x[2], regs.x[3]);
+    let (output, attr_ptr, entry, argument) = (regs.x[0], regs.x[1], regs.x[2], regs.x[3]);
     if output == 0 || entry == 0 {
         result(regs, libc::EINVAL);
         return;
     }
+    // Honor `pthread_attr_setstack` custom stacks (Apple pthread.c: the
+    // thread runs on the caller-mmap'd region when attrs->stackaddr is
+    // set). Our PthreadAttr.stackaddr holds the HIGH end (Apple's
+    // internal `t->stackaddr` convention).
+    let custom_stack = crate::state(env)
+        .dispatch
+        .pthread_attrs
+        .get(&attr_ptr)
+        .and_then(|attr| {
+            let top = attr.stackaddr;
+            let size = if attr.stacksize != 0 {
+                attr.stacksize
+            } else {
+                8 * 1024 * 1024
+            };
+            (top != 0).then(|| (top.saturating_sub(size), size as usize))
+        });
     match std::thread::Builder::new()
         .name("ios-worker".to_string())
         .spawn(move || {
-            let result = session.run_worker(entry, argument, handle);
+            let result = session.run_worker(entry, argument, handle, custom_stack);
             if let Err(err) = &result {
                 i2d64_log::log_error!("pthread worker {handle:#x} failed: {err}");
             }

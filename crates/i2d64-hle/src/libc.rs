@@ -2242,6 +2242,40 @@ fn s_abort(env: &mut Environment, regs: &mut Regs) {
         } else if *v != 0 {
             log_error!("abort arg x{i} = {v:#x}");
         }
+        // Struct/pointer evidence: raw hex + escaped bytes + one
+        // dereference level. MC parks its TLS ctx at x0 and a struct
+        // pointer at x1; without the dump the failing field is unknown.
+        if *v > 0x10000 {
+            let data = unsafe { crate::guest_read(*v, 64) };
+            if !data.is_empty() && data.iter().any(|b| *b != 0) {
+                let mut hx = String::new();
+                for b in &data {
+                    hx.push_str(&format!("{b:02x} "));
+                }
+                log_error!(
+                    "abort arg x{i} bytes @{v:#x}: {} | {:?}",
+                    hx.trim_end(),
+                    String::from_utf8_lossy(&data)
+                );
+                if data.len() >= 8 {
+                    let p2 = u64::from_le_bytes(data[0..8].try_into().unwrap());
+                    if p2 > 0x10000 && p2 != *v {
+                        let inner = unsafe { crate::guest_read(p2, 48) };
+                        if !inner.is_empty() && inner.iter().any(|b| *b != 0) {
+                            let mut hx2 = String::new();
+                            for b in &inner {
+                                hx2.push_str(&format!("{b:02x} "));
+                            }
+                            log_error!(
+                                "abort arg x{i}->*{p2:#x}: {} | {:?}",
+                                hx2.trim_end(),
+                                String::from_utf8_lossy(&inner)
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
     env.stop_with_report(&abort_reason("guest called abort()", &where_), regs);
 }
