@@ -98,7 +98,6 @@ impl Default for Config {
 
 struct Logger {
     config: Config,
-    file: Option<File>,
     lines: VecDeque<String>,
     calls: VecDeque<String>,
     last_line: String,
@@ -109,16 +108,8 @@ struct Logger {
 
 impl Logger {
     fn new(config: Config) -> Logger {
-        let file = config.log_file.as_ref().and_then(|path| {
-            std::fs::File::create(path)
-                .map_err(|err| {
-                    eprintln!("i2d64-log: cannot create log file {path:?}: {err}");
-                })
-                .ok()
-        });
         Logger {
             config,
-            file,
             lines: VecDeque::with_capacity(LOG_RING_CAPACITY),
             calls: VecDeque::with_capacity(CALL_RING_CAPACITY),
             last_line: String::new(),
@@ -160,10 +151,9 @@ impl Logger {
         }
         self.last_line = line.clone();
         self.repeat_count = 0;
-        emit_platform_log(level, &line);
-        if let Some(file) = self.file.as_mut() {
-            let _ = writeln!(file, "{line}");
-        }
+        // Platform log + file writes are syscalls; hand them to the sink
+        // thread so hot guest paths never block on logd or disk.
+        sink_send(level, &line);
         push_ring(&mut self.lines, LOG_RING_CAPACITY, line);
     }
 }
@@ -192,6 +182,93 @@ fn emit_platform_log(level: Level, line: &str) {
     if let Ok(text) = CString::new(line) {
         // Both pointers remain valid for the duration of the call.
         unsafe { __android_log_write(priority, c"i2D64".as_ptr(), text.as_ptr()) };
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Async platform sink. Log lines are produced at HLE-call rates (hundreds of
+// thousands per second while a game loads); `__android_log_write`, stderr and
+// file writes are all syscalls that would serialize the guest. A single
+// writer thread drains a bounded queue instead - `emit` only formats, pushes
+// the in-memory ring and does a non-blocking send. Overflow drops lines and
+// reports the drop count on the next delivery so nothing vanishes silently.
+// ---------------------------------------------------------------------------
+
+enum SinkMsg {
+    Line(Level, String),
+    Reopen(Option<std::path::PathBuf>),
+    Flush(std::sync::mpsc::Sender<()>),
+}
+
+static SINK: std::sync::OnceLock<std::sync::mpsc::SyncSender<SinkMsg>> = std::sync::OnceLock::new();
+static SINK_DROPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+const SINK_QUEUE: usize = 8192;
+
+fn sink_sender() -> &'static std::sync::mpsc::SyncSender<SinkMsg> {
+    SINK.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<SinkMsg>(SINK_QUEUE);
+        std::thread::Builder::new()
+            .name("i2d64-log-sink".into())
+            .spawn(move || {
+                let mut file: Option<File> = None;
+                while let Ok(msg) = rx.recv() {
+                    match msg {
+                        SinkMsg::Line(level, line) => {
+                            emit_platform_log(level, &line);
+                            if let Some(f) = file.as_mut() {
+                                let _ = writeln!(f, "{line}");
+                            }
+                        }
+                        SinkMsg::Reopen(path) => {
+                            file = path.and_then(|p| {
+                                std::fs::File::create(&p)
+                                    .map_err(|err| {
+                                        eprintln!("i2d64-log: cannot create log file {p:?}: {err}");
+                                    })
+                                    .ok()
+                            });
+                        }
+                        SinkMsg::Flush(ack) => {
+                            if let Some(f) = file.as_mut() {
+                                let _ = f.flush();
+                            }
+                            let _ = ack.send(());
+                        }
+                    }
+                }
+            })
+            .expect("log sink thread");
+        tx
+    })
+}
+
+fn sink_send(level: Level, line: &str) {
+    // Report accumulated drops just before the next line so the gap is
+    // visible in the log itself.
+    let dropped = SINK_DROPPED.swap(0, std::sync::atomic::Ordering::Relaxed);
+    if dropped > 0 {
+        let marker = format!(
+            "[{}] i2d64_log: {dropped} log lines dropped (sink overflow)",
+            Level::Warn.as_str()
+        );
+        emit_platform_log(Level::Warn, &marker);
+    }
+    // Move an owned copy into the queue; String transport keeps the hot
+    // path allocation count at the one the line already needed.
+    if sink_sender()
+        .try_send(SinkMsg::Line(level, line.to_string()))
+        .is_err()
+    {
+        SINK_DROPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Block until every line queued so far has reached the platform log and
+/// the log file. Called before crash capture so the file tail is complete.
+pub fn flush() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    if sink_sender().send(SinkMsg::Flush(tx)).is_ok() {
+        let _ = rx.recv();
     }
 }
 
@@ -226,15 +303,15 @@ pub fn init(config: Config) {
         .map(|min| Level::Debug <= min)
         .unwrap_or(false)
         || !config.debug_modules.is_empty();
+    let log_file = config.log_file.clone();
     let mut guard = LOGGER.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(existing) = guard.as_mut() {
         if config.log_file != existing.config.log_file {
-            existing.file = config.log_file.as_ref().and_then(|path| {
-                std::fs::File::create(path).ok()
-            });
+            let _ = sink_sender().send(SinkMsg::Reopen(log_file));
         }
         existing.config = config;
     } else {
+        let _ = sink_sender().send(SinkMsg::Reopen(log_file));
         *guard = Some(Logger::new(config));
     }
     DEBUG_ANY.store(debug_any, std::sync::atomic::Ordering::Relaxed);
