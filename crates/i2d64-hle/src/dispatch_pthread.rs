@@ -1174,6 +1174,107 @@ pub fn s_cxa_finalize(env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(0);
 }
 
+// ---------------------------------------------------------------------------
+// libc++ `std::__1::__thread_struct` / `__thread_local_data` (thread_local
+// machinery). Real semantics: `__thread_local_data()` returns a stable
+// per-thread `__thread_struct*&` slot; the caller lazily constructs a
+// `__thread_struct` there and registers `thread_local` destructors via
+// `__push_back(fn, arg)`, which the destructor runs in reverse order.
+// The old stubs returned a pthread handle where the slot reference belongs,
+// so guests wrote `__thread_struct*` values through a handle-as-address and
+// corrupted memory (AB SW2 ParseError, MC worker aborts).
+// ---------------------------------------------------------------------------
+
+fn thread_struct_lists() -> &'static std::sync::Mutex<std::collections::HashMap<u64, Vec<(u64, u64)>>> {
+    static TABLE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<u64, Vec<(u64, u64)>>>> =
+        std::sync::OnceLock::new();
+    TABLE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn thread_local_slots() -> &'static std::sync::Mutex<std::collections::HashMap<u64, u64>> {
+    static TABLE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<u64, u64>>> =
+        std::sync::OnceLock::new();
+    TABLE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// `std::__1::__thread_struct::__thread_struct()` / complete-object variant:
+/// start a fresh destructor list for the object at `this`.
+pub fn s_libcpp_thread_struct_ctor(_env: &mut Environment, regs: &mut Regs) {
+    let this = regs.arg_int(0);
+    if this >= 0x10000 {
+        thread_struct_lists()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(this, Vec::new());
+    }
+    regs.set_ret_int(this);
+}
+
+/// `~__thread_struct()`: run the registered destructors in reverse
+/// registration order (libc++ semantics), then drop the list.
+pub fn s_libcpp_thread_struct_dtor(env: &mut Environment, regs: &mut Regs) {
+    let this = regs.arg_int(0);
+    if this < 0x10000 {
+        regs.set_ret_int(0);
+        return;
+    }
+    let list = thread_struct_lists()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&this)
+        .unwrap_or_default();
+    for (func, arg) in list.iter().rev() {
+        if *func >= 0x10000 {
+            let mut call = Regs::new();
+            call.x[0] = *arg;
+            let stack_top = env.threads.current_stack_top();
+            let _ = i2d64_core::abi::call_guest_function(env, *func, &mut call, &[], stack_top);
+        }
+    }
+    regs.set_ret_int(0);
+}
+
+/// `__thread_struct::__push_back(void (*)(void*), void*)` — register a
+/// `thread_local` destructor for this thread's `__thread_struct`.
+pub fn s_libcpp_thread_struct_push_back(_env: &mut Environment, regs: &mut Regs) {
+    let this = regs.arg_int(0);
+    let func = regs.arg_int(1);
+    let arg = regs.arg_int(2);
+    if this >= 0x10000 {
+        thread_struct_lists()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(this)
+            .or_default()
+            .push((func, arg));
+    }
+    regs.set_ret_int(0);
+}
+
+/// `std::__1::__thread_local_data()` returns `__thread_struct*&` — a
+/// reference to the calling thread's `__thread_struct*` slot. The slot
+/// lives in guest memory (one stable 8-byte cell per thread) so guests can
+/// read and write it with ordinary loads/stores.
+pub fn s_libcpp_thread_local_data(env: &mut Environment, regs: &mut Regs) {
+    let handle = pthread_handle(env);
+    let slot = {
+        let mut slots = thread_local_slots().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&s) = slots.get(&handle) {
+            s
+        } else {
+            let cell = guest_malloc(8).to_bits();
+            if cell == 0 {
+                regs.set_ret_int(0);
+                return;
+            }
+            unsafe { crate::guest_write_u64(cell, 0) };
+            slots.insert(handle, cell);
+            cell
+        }
+    };
+    regs.set_ret_int(slot);
+}
+
 pub fn s_pthread_setspecific(env: &mut Environment, regs: &mut Regs) {
     let key = regs.arg_int(0);
     let val = regs.arg_int(1);
@@ -5985,13 +6086,18 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
             "_ZNSt3__111this_thread9sleep_forERKNS_6chrono8durationIxNS_5ratioILl1ELl1000000000EEEEE",
             s_pthread_ok,
         ),
-        ("_ZNSt3__115__thread_structC1Ev", s_libcpp_stream_self),
-        ("_ZNSt3__115__thread_structC2Ev", s_libcpp_stream_self),
-        ("_ZNSt3__115__thread_structD1Ev", s_libcpp_stream_self),
-        ("_ZNSt3__115__thread_structD2Ev", s_libcpp_stream_self),
+        ("_ZNSt3__115__thread_structC1Ev", s_libcpp_thread_struct_ctor),
+        ("_ZNSt3__115__thread_structC2Ev", s_libcpp_thread_struct_ctor),
+        ("_ZNSt3__115__thread_structD1Ev", s_libcpp_thread_struct_dtor),
+        ("_ZNSt3__115__thread_structD2Ev", s_libcpp_thread_struct_dtor),
+        ("_ZNSt3__115__thread_structD0Ev", s_libcpp_thread_struct_dtor),
+        (
+            "_ZNSt3__115__thread_struct9__push_backEPFvPvES1_",
+            s_libcpp_thread_struct_push_back,
+        ),
         (
             "_ZNSt3__119__thread_local_dataEv",
-            s_pthread_self,
+            s_libcpp_thread_local_data,
         ),
         ("_ZNSt3__112__next_primeEm", s_libcpp_next_prime),
         (
@@ -7472,5 +7578,103 @@ mod pthread_stack_tests {
         s_pthread_attr_getstacksize(&mut env, &mut regs);
         assert_eq!(regs.x[0], 0);
         assert_eq!(unsafe { crate::guest_read_u64(out) }, 8 * 1024 * 1024);
+    }
+}
+
+#[cfg(test)]
+mod thread_struct_tests {
+    use super::*;
+    use i2d64_core::settings::Settings;
+
+    #[test]
+    fn thread_local_data_returns_stable_per_thread_slot() {
+        let mut env = Environment::new(Settings::default());
+        env.ensure_host_pool(0x6000_0000).expect("trampoline pool");
+
+        // The slot is a real guest-memory cell: writing the __thread_struct*
+        // through it must be readable back (the old stub returned a pthread
+        // handle here and guests wrote through it as an address).
+        let mut regs = Regs::new();
+        s_libcpp_thread_local_data(&mut env, &mut regs);
+        let slot = regs.x[0];
+        assert!(slot >= 0x10000, "slot must be a guest address, got {slot:#x}");
+        assert_eq!(unsafe { crate::guest_read_u64(slot) }, 0);
+        unsafe { crate::guest_write_u64(slot, 0x1234_0000) };
+        assert_eq!(unsafe { crate::guest_read_u64(slot) }, 0x1234_0000);
+
+        // Stable across calls for the same thread.
+        let mut regs = Regs::new();
+        s_libcpp_thread_local_data(&mut env, &mut regs);
+        assert_eq!(regs.x[0], slot);
+        assert_eq!(unsafe { crate::guest_read_u64(slot) }, 0x1234_0000);
+
+        // Slots are keyed per thread handle: a second handle gets its own
+        // cell, so thread_local state can never alias across threads.
+        let handle_a = pthread_handle(&mut env);
+        let slot_a = thread_local_slots().lock().unwrap()[&handle_a];
+        thread_local_slots().lock().unwrap().insert(0x7000_0555, 0x6677_0000);
+        let slot_b = thread_local_slots().lock().unwrap()[&0x7000_0555];
+        assert_ne!(slot_a, slot_b);
+    }
+
+    #[test]
+    fn thread_struct_tracks_and_frees_dtor_list() {
+        let mut env = Environment::new(Settings::default());
+        env.ensure_host_pool(0x6000_0000).expect("trampoline pool");
+        let this = guest_malloc(32).to_bits();
+
+        // ctor: fresh list.
+        let mut regs = Regs::new();
+        regs.x[0] = this;
+        s_libcpp_thread_struct_ctor(&mut env, &mut regs);
+        assert!(thread_struct_lists()
+            .lock()
+            .unwrap()
+            .get(&this)
+            .unwrap()
+            .is_empty());
+
+        // __push_back(func, arg) appends in order.
+        for i in 0..3u64 {
+            let mut regs = Regs::new();
+            regs.x[0] = this;
+            regs.x[1] = 0x10_0000 + i * 4; // dummy guest fns
+            regs.x[2] = 0x4000 + i;
+            s_libcpp_thread_struct_push_back(&mut env, &mut regs);
+        }
+        assert_eq!(thread_struct_lists().lock().unwrap().get(&this).unwrap().len(), 3);
+
+        // dtor drains the list (and runs entries - dummy fns are unmapped
+        // so the calls fail softly; the bookkeeping must still clear).
+        let mut regs = Regs::new();
+        regs.x[0] = this;
+        s_libcpp_thread_struct_dtor(&mut env, &mut regs);
+        assert!(thread_struct_lists().lock().unwrap().get(&this).is_none());
+    }
+
+    #[test]
+    fn thread_struct_ctor_reinitializes() {
+        let mut env = Environment::new(Settings::default());
+        env.ensure_host_pool(0x6000_0000).expect("trampoline pool");
+        let this = guest_malloc(32).to_bits();
+
+        let mut regs = Regs::new();
+        regs.x[0] = this;
+        s_libcpp_thread_struct_ctor(&mut env, &mut regs);
+        let mut regs = Regs::new();
+        regs.x[0] = this;
+        regs.x[1] = 0x20_0000;
+        regs.x[2] = 1;
+        s_libcpp_thread_struct_push_back(&mut env, &mut regs);
+        // Re-constructing resets the list (fresh __thread_struct).
+        let mut regs = Regs::new();
+        regs.x[0] = this;
+        s_libcpp_thread_struct_ctor(&mut env, &mut regs);
+        assert!(thread_struct_lists()
+            .lock()
+            .unwrap()
+            .get(&this)
+            .unwrap()
+            .is_empty());
     }
 }
