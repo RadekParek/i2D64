@@ -49,7 +49,7 @@ public final class SettingsScreen {
         SharedPreferences prefs = c.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
         String deviceId = prefs.getString("device_id", "iPhone14,7");
         boolean autoStub = prefs.getBoolean("auto_stub", false);
-        boolean traceHle = prefs.getBoolean("trace_hle", false);
+        boolean traceHle = prefs.getBoolean("trace_hle", true);
         boolean verboseLog = prefs.getBoolean("verbose_log", false);
         boolean vsync = prefs.getBoolean("vsync", true);
         int refreshHz = prefs.getInt("refresh_rate_hz", 120);
@@ -151,7 +151,7 @@ public final class SettingsScreen {
         LinearLayout logCard = Ui.card(a);
 
         final Switch traceHleSwitch = new Switch(a);
-        traceHleSwitch.setChecked(prefs.getBoolean("trace_hle", false));
+        traceHleSwitch.setChecked(prefs.getBoolean("trace_hle", true));
         logCard.addView(switchRow(a,
                 "Trace HLE Calls",
                 "Record HLE calls and objc_msgSend traffic to the Logs tab.",

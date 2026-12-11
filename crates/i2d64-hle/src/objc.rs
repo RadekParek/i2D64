@@ -131,9 +131,6 @@ pub struct ObjCState {
     pub active_guest_dispatches: Vec<(GuestUSize, GuestUSize)>,
     /// Cached singleton instances per class name for `+shared*` / `+default*` / `+current*` / `+main*`.
     pub singletons: HashMap<String, GuestUSize>,
-    /// Fast dispatch cache: (class ptr, interned sel, is_class) -> resolved IMP.
-    /// Cleared on every class/method table change so it can never go stale.
-    pub method_cache: HashMap<(GuestUSize, GuestUSize, bool), Option<MethodImp>>,
 }
 
 /// Strip Mach-O PAC / chained-fixup upper 16-bit tags while preserving
@@ -170,7 +167,6 @@ impl ObjCState {
             host_imp_stubs: HashMap::new(),
             active_guest_dispatches: Vec::new(),
             singletons: HashMap::new(),
-            method_cache: HashMap::new(),
         }
     }
 
@@ -244,7 +240,6 @@ impl ObjCState {
             .insert(class_mem, (name.to_string(), false));
         self.ptr_to_class.insert(meta_mem, (name.to_string(), true));
         self.classes.insert(name.to_string(), info);
-        self.method_cache.clear();
         class_mem
     }
 
@@ -254,7 +249,6 @@ impl ObjCState {
         if let Some(cls) = self.classes.get_mut(class_name) {
             cls.instance_methods.insert(sel.to_string(), imp);
         }
-        self.method_cache.clear();
     }
 
     pub fn add_class_method(&mut self, class_name: &str, sel: &str, imp: MethodImp) {
@@ -263,7 +257,6 @@ impl ObjCState {
         if let Some(cls) = self.classes.get_mut(class_name) {
             cls.class_methods.insert(sel.to_string(), imp);
         }
-        self.method_cache.clear();
     }
 
     /// Allocate a new Objective-C object of `class_name` in guest memory.
@@ -347,49 +340,19 @@ impl ObjCState {
 
     /// Resolve a method along the class hierarchy.
     pub fn lookup_method(
-        &mut self,
-        start_class: &str,
-        sel: &str,
-        is_class_method: bool,
-    ) -> Option<MethodImp> {
-        // Fast path: one cached lookup keyed by (class ptr, interned sel,
-        // kind). The uncached walk hashes class/superclass names per level
-        // and used to allocate Strings per level - this is the hot path for
-        // every objc_msgSend a game makes.
-        let class_key = self
-            .classes
-            .get(start_class)
-            .map(|c| c.class_ptr)
-            .filter(|&p| p != 0)
-            .unwrap_or(0);
-        let sel_key = self.sel_to_addr.get(sel).copied().unwrap_or(0);
-        if class_key != 0 && sel_key != 0 {
-            if let Some(&hit) = self.method_cache.get(&(class_key, sel_key, is_class_method)) {
-                return hit;
-            }
-        }
-        let result = self.lookup_method_uncached(start_class, sel, is_class_method);
-        if class_key != 0 && sel_key != 0 {
-            self.method_cache
-                .insert((class_key, sel_key, is_class_method), result);
-        }
-        result
-    }
-
-    fn lookup_method_uncached(
         &self,
         start_class: &str,
         sel: &str,
         is_class_method: bool,
     ) -> Option<MethodImp> {
-        let mut cur = Some(start_class);
+        let mut cur = Some(start_class.to_string());
         let mut depth = 0;
         while let Some(name) = cur {
             if depth > 32 {
                 break;
             }
             depth += 1;
-            if let Some(cls) = self.classes.get(name) {
+            if let Some(cls) = self.classes.get(&name) {
                 let table = if is_class_method {
                     &cls.class_methods
                 } else {
@@ -398,7 +361,7 @@ impl ObjCState {
                 if let Some(&imp) = table.get(sel) {
                     return Some(imp);
                 }
-                cur = cls.superclass.as_deref();
+                cur = cls.superclass.clone();
             } else {
                 break;
             }
@@ -977,9 +940,6 @@ fn register_guest_objc_class(env: &mut Environment, cls_ptr: GuestUSize, slide: 
         }
         entry.superclass = super_name;
         entry.instance_size = computed_instance_size.clamp(64, 65536);
-        // Class table changed (new class, possibly new superclass chain):
-        // cached resolutions may no longer hold.
-        objc.method_cache.clear();
     }
 
     // Parse instance method_list_t at `method_list_ptr`.
@@ -1885,36 +1845,16 @@ pub fn s_NSSelectorFromString(env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(sel);
 }
 
-/// Selector baked into a patched `objc_msgSend$<sel>` / `objc_msgSendSuper2$<sel>`
-/// stub name. Copies the name out of the immutable env borrow through a
-/// stack scratch so the hot path allocates nothing.
-fn stub_selector(env: &mut Environment, prefix: &str) -> Option<GuestUSize> {
-    let mut buf = [0u8; 128];
-    let mut len = 0usize;
-    let mut found = false;
-    if let Some(stub_sym) = env.current_dispatch_symbol() {
-        let clean = stub_sym.strip_prefix('_').unwrap_or(stub_sym);
-        if let Some(sel) = clean.strip_prefix(prefix) {
-            let bytes = sel.as_bytes();
-            len = bytes.len().min(128);
-            buf[..len].copy_from_slice(&bytes[..len]);
-            found = true;
-        }
-    }
-    if !found {
-        return None;
-    }
-    let sel_str = std::str::from_utf8(&buf[..len]).unwrap_or("");
-    Some(crate::state(env).objc.intern_sel(sel_str))
-}
-
 /// `objc_msgSend(id self, SEL _cmd, ...)`
 pub fn s_objc_msgSend(env: &mut Environment, regs: &mut Regs) {
     let receiver = regs.x[0];
     let mut sel_ptr = regs.x[1];
-    if let Some(interned) = stub_selector(env, "objc_msgSend$") {
-        sel_ptr = interned;
-        regs.x[1] = sel_ptr;
+    if let Some(stub_sym) = env.current_dispatch_symbol().map(str::to_string) {
+        let clean = stub_sym.strip_prefix('_').unwrap_or(&stub_sym);
+        if let Some(sel_str) = clean.strip_prefix("objc_msgSend$") {
+            sel_ptr = crate::state(env).objc.intern_sel(sel_str);
+            regs.x[1] = sel_ptr;
+        }
     }
     if receiver == 0 {
         regs.x[0] = 0;
@@ -1978,9 +1918,12 @@ pub fn s_objc_msgSendSuper(env: &mut Environment, regs: &mut Regs) {
 pub fn s_objc_msgSendSuper2(env: &mut Environment, regs: &mut Regs) {
     let super_struct = regs.x[0];
     let mut sel_ptr = regs.x[1];
-    if let Some(interned) = stub_selector(env, "objc_msgSendSuper2$") {
-        sel_ptr = interned;
-        regs.x[1] = sel_ptr;
+    if let Some(stub_sym) = env.current_dispatch_symbol().map(str::to_string) {
+        let clean = stub_sym.strip_prefix('_').unwrap_or(&stub_sym);
+        if let Some(sel_str) = clean.strip_prefix("objc_msgSendSuper2$") {
+            sel_ptr = crate::state(env).objc.intern_sel(sel_str);
+            regs.x[1] = sel_ptr;
+        }
     }
     if super_struct == 0 {
         regs.x[0] = 0;
