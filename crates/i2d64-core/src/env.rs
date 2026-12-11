@@ -937,6 +937,35 @@ impl Environment {
             regs.guest_lr,
             regs.sp
         );
+        // PCs outside every image (corrupted return addresses, wild
+        // function pointers) are undiagnosable without the map - log a
+        // compact image-range line so the report says what IS mapped.
+        if self.symbolicate(regs.pc).is_none() && !self.images.is_empty() {
+            let map = self
+                .images
+                .iter()
+                .map(|img| {
+                    format!(
+                        "{} {:#x}-{:#x}",
+                        img.name,
+                        img.runtime_base,
+                        img.runtime_base + img.size
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            log_error!("PC outside all loaded images; image map: [{map}]");
+            if let Some(region) = self
+                .memory
+                .regions()
+                .iter()
+                .find(|r| r.contains(regs.pc, 1))
+            {
+                log_error!("PC region: {}", region.describe());
+            } else {
+                log_error!("PC region: UNMAPPED");
+            }
+        }
         log_error!(
             "Registers: x0={:#x} x1={:#x} x2={:#x} x3={:#x} x4={:#x} x5={:#x} x6={:#x} x7={:#x}",
             regs.x[0],
