@@ -547,7 +547,10 @@ impl Environment {
         self.current_dispatch_index = index;
         match self.dyld.entry(index).map(|e| (e.name.clone(), e.func)) {
             Some((name, func)) => {
-                if i2d64_log::trace_hle_calls_enabled() {
+                let trace = i2d64_log::trace_hle_calls_enabled();
+                let args = if trace { self.describe_call_args(regs) } else { String::new() };
+                func(self, regs);
+                if trace {
                     let clean = name.strip_prefix('_').unwrap_or(&name);
                     let is_noisy_arc = matches!(
                         clean,
@@ -560,17 +563,66 @@ impl Environment {
                             | "objc_retainAutoreleaseReturnValue"
                             | "objc_claimAutoreleasedReturnValue"
                     );
+                    let line = format!(
+                        "{name} (pc {:#x}){args} -> {:#x}",
+                        regs.pc, regs.x[0]
+                    );
+                    // Crash-report ring stays noise-filtered; the verbose
+                    // log gets EVERY call with args and return value.
                     if !is_noisy_arc && !clean.starts_with("objc_msgSend") {
-                        i2d64_log::record_call(format!("{name} (pc {:#x})", regs.pc));
+                        i2d64_log::record_call(line.clone());
                     }
+                    i2d64_log::log_dbg!("hle: {line}");
                 }
-                func(self, regs);
             }
             None => {
                 self.unimplemented(&format!("<host function #{index}>"), regs);
             }
         }
         self.current_dispatch_index = previous;
+    }
+
+    /// Render x0-x3 for verbose call tracing: guest C strings shown as
+    /// text when the pointer looks like one, everything else as hex. This
+    /// is what makes the verbose log enough to reconstruct every call a
+    /// game made and what it saw back.
+    fn describe_call_args(&self, regs: &Regs) -> String {
+        let mut out = String::new();
+        for (i, val) in regs.x[..4].iter().enumerate() {
+            out.push_str(&format!(" x{i}="));
+            let untagged = val & 0x00ff_ffff_ffff_ffff;
+            if *val >= 0x10000
+                && untagged < (1u64 << 48)
+                && self.memory.is_mapped(untagged, 16)
+            {
+                // Peek a bounded C string at the pointer.
+                let mut bytes = Vec::new();
+                let mut ok = true;
+                for off in 0..120u64 {
+                    if !self.memory.is_mapped(untagged + off, 1) {
+                        ok = false;
+                        break;
+                    }
+                    let b = unsafe { *((untagged + off) as *const u8) };
+                    if b == 0 {
+                        break;
+                    }
+                    if !(0x20..0x7f).contains(&b) && b != b'\n' && b != b'\t' {
+                        ok = false;
+                        break;
+                    }
+                    bytes.push(b);
+                }
+                if ok && !bytes.is_empty() {
+                    out.push('"');
+                    out.push_str(&String::from_utf8_lossy(&bytes));
+                    out.push('"');
+                    continue;
+                }
+            }
+            out.push_str(&format!("{val:#x}"));
+        }
+        out
     }
 
     fn dispatch_patch(&mut self, site_id: u32, regs: &mut Regs) {

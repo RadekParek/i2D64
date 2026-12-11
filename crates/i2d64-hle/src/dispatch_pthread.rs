@@ -1015,8 +1015,81 @@ fn tls_log_once(msg: String) {
     }
 }
 
+/// Registered TSD destructors: key -> guest destructor fn. Apple's
+/// `pthread_key_create` takes `void (*)(void*)` and runs it for every
+/// non-null value when the thread exits (up to 4 passes).
+fn tls_destructors() -> &'static std::sync::Mutex<std::collections::HashMap<u64, u64>> {
+    static TABLE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<u64, u64>>> =
+        std::sync::OnceLock::new();
+    TABLE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// C++ `thread_local` destructor registry (`__cxa_thread_atexit`): per
+/// thread, an ordered list of (dtor, obj, dso) run at thread exit.
+fn thread_atexit_entries(
+) -> &'static std::sync::Mutex<std::collections::HashMap<u64, Vec<(u64, u64, u64)>>> {
+    static TABLE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<u64, Vec<(u64, u64, u64)>>>,
+    > = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Run every per-thread destructor for `handle` (TSD destructors + C++
+/// `thread_local` at-exit list). Called when a guest worker thread
+/// finishes; the main thread's run at process exit via `__cxa_finalize`.
+pub fn run_thread_destructors(env: &mut Environment, handle: u64) {
+    let (tdors, entries) = {
+        let dtors = tls_destructors().lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let mut per_thread = thread_atexit_entries().lock().unwrap_or_else(|e| e.into_inner());
+        (dtors, per_thread.remove(&handle).unwrap_or_default())
+    };
+    // C++ thread_local destructors run in reverse registration order.
+    for (dtor, obj, _) in entries.iter().rev() {
+        if *dtor >= 0x10000 {
+            let mut call = Regs::new();
+            call.x[0] = *obj;
+            let stack_top = env.threads.current_stack_top();
+            let _ = i2d64_core::abi::call_guest_function(env, *dtor, &mut call, &[], stack_top);
+        }
+    }
+    // POSIX TSD destructors: up to 4 passes over non-null slots.
+    for _ in 0..4 {
+        let doomed: Vec<(u64, u64)> = {
+            let st = &mut crate::state(env).dispatch;
+            let found: Vec<(u64, u64)> = st
+                .tls_values
+                .iter()
+                .filter(|(&(thread, key), &val)| {
+                    thread == handle && val != 0 && tdors.contains_key(&key)
+                })
+                .map(|(&(_, key), &val)| (key, val))
+                .collect();
+            for (key, _) in &found {
+                st.tls_values.remove(&(handle, *key));
+            }
+            found
+        };
+        if doomed.is_empty() {
+            break;
+        }
+        for (key, val) in doomed {
+            let Some(&dtor) = tdors.get(&key) else { continue };
+            if dtor >= 0x10000 {
+                tls_log_once(format!(
+                    "TLS destructor: key={key} dtor={dtor:#x} val={val:#x} thread={handle:#x}"
+                ));
+                let mut call = Regs::new();
+                call.x[0] = val;
+                let stack_top = env.threads.current_stack_top();
+                let _ = i2d64_core::abi::call_guest_function(env, dtor, &mut call, &[], stack_top);
+            }
+        }
+    }
+}
+
 pub fn s_pthread_key_create(env: &mut Environment, regs: &mut Regs) {
     let key_ptr = regs.arg_int(0);
+    let destructor = regs.arg_int(1);
     let st = &mut crate::state(env).dispatch;
     if st.next_tls_key >= 768 {
         // _INTERNAL_POSIX_THREAD_KEYS_END: key space exhausted (EAGAIN).
@@ -1028,13 +1101,76 @@ pub fn s_pthread_key_create(env: &mut Environment, regs: &mut Regs) {
     if key_ptr != 0 {
         unsafe { guest_write_u64(key_ptr, key) };
     }
-    tls_log_once(format!("TLS key_create: key={key} (out {key_ptr:#x})"));
+    if destructor != 0 {
+        tls_destructors()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, destructor);
+    }
+    tls_log_once(format!(
+        "TLS key_create: key={key} (out {key_ptr:#x}) dtor={destructor:#x}"
+    ));
     regs.set_ret_int(0);
 }
 
 pub fn s_pthread_key_delete(env: &mut Environment, regs: &mut Regs) {
     let key = regs.arg_int(0);
     crate::state(env).dispatch.tls_values.retain(|&(_, stored_key), _| stored_key != key);
+    tls_destructors()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&key);
+    regs.set_ret_int(0);
+}
+
+/// `int __cxa_thread_atexit(void (*)(void*), void*, void*)` and the
+/// `_impl` spelling: register a C++ `thread_local` destructor for the
+/// calling thread.
+pub fn s_cxa_thread_atexit(env: &mut Environment, regs: &mut Regs) {
+    let (dtor, obj, dso) = (regs.arg_int(0), regs.arg_int(1), regs.arg_int(2));
+    if dtor >= 0x10000 {
+        let handle = pthread_handle(env);
+        thread_atexit_entries()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(handle)
+            .or_default()
+            .push((dtor, obj, dso));
+    }
+    regs.set_ret_int(0);
+}
+
+/// `void __cxa_finalize(void *dso)`: run (and drop) the calling thread's
+/// registered destructors whose DSO matches (`dso == NULL` = all).
+pub fn s_cxa_finalize(env: &mut Environment, regs: &mut Regs) {
+    let dso = regs.arg_int(0);
+    let handle = pthread_handle(env);
+    let taken: Vec<(u64, u64, u64)> = {
+        let mut table = thread_atexit_entries().lock().unwrap_or_else(|e| e.into_inner());
+        let Some(list) = table.get_mut(&handle) else {
+            regs.set_ret_int(0);
+            return;
+        };
+        let mut kept = Vec::new();
+        let mut run = Vec::new();
+        for entry in list.drain(..) {
+            if dso == 0 || entry.2 == dso {
+                run.push(entry);
+            } else {
+                kept.push(entry);
+            }
+        }
+        *list = kept;
+        run
+    };
+    for (dtor, obj, _) in taken.iter().rev() {
+        if *dtor >= 0x10000 {
+            let mut call = Regs::new();
+            call.x[0] = *obj;
+            let stack_top = env.threads.current_stack_top();
+            let _ = i2d64_core::abi::call_guest_function(env, *dtor, &mut call, &[], stack_top);
+        }
+    }
     regs.set_ret_int(0);
 }
 
@@ -1065,19 +1201,41 @@ pub fn s_pthread_getspecific(env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(val);
 }
 
+/// Stable kernel-style thread id for a pthread handle. On Darwin the
+/// tid (`pthread_threadid_np`, `__thread_selfid`) is the *kernel* thread
+/// id and is never equal to the `pthread_t` pointer - games that pair
+/// `pthread_self()` with `pthread_threadid_np()` and assert they differ
+/// abort when the two come back identical. Minted from one small counter
+/// so ids look like real Darwin tids (main thread 0x1f03-like) and stay
+/// stable per thread for the whole process.
+pub(crate) fn thread_kernel_tid(handle: u64) -> u64 {
+    static TIDS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<u64, u64>>> =
+        std::sync::OnceLock::new();
+    let mut t = TIDS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let mut t = t.lock().unwrap_or_else(|e| e.into_inner());
+    let next = t.len() as u64;
+    // Main thread keeps Darwin's classic main-thread tid look-alike.
+    *t.entry(handle).or_insert_with(|| {
+        if handle == MAIN_PTHREAD {
+            0x1f03
+        } else {
+            0x2a03 + next * 0x1000
+        }
+    })
+}
+
 /// `int pthread_threadid_np(pthread_t, uint64_t*)` — writes the kernel
 /// thread id of `thread` (0 = current) and returns 0. Games use the tid
 /// for logging, keys, and thread affinity bookkeeping.
 pub fn s_pthread_threadid_np(env: &mut Environment, regs: &mut Regs) {
     let thread = regs.arg_int(0);
     let out = regs.arg_int(1);
-    let tid = if thread != 0 {
+    let handle = if thread != 0 {
         thread
     } else {
-        // Current thread: reuse the fabricated pthread handle so the same
-        // thread always reports the same id.
         pthread_handle(env)
     };
+    let tid = thread_kernel_tid(handle);
     if out != 0 {
         unsafe { guest_write_u64(out, tid) };
     }
@@ -1398,9 +1556,10 @@ pub fn s_pthread_mach_thread_np(env: &mut Environment, regs: &mut Regs) {
 }
 
 /// `long __thread_selfid(void)` — the kernel thread id. Must agree with
-/// pthread_threadid_np/pthread_mach_thread_np so same-thread checks pass.
+/// pthread_threadid_np so same-thread checks pass (and differ from
+/// pthread_self(), which returns the pthread_t).
 pub fn s_thread_selfid(env: &mut Environment, regs: &mut Regs) {
-    regs.set_ret_int(pthread_handle(env));
+    regs.set_ret_int(thread_kernel_tid(pthread_handle(env)));
 }
 
 fn s_pthread_setcancelstate(env: &mut Environment, regs: &mut Regs) {
@@ -2587,15 +2746,23 @@ search_family!(StrSearch::FirstNotOf, s_str_first_not_of_pkc_m, s_str_first_not_
 search_family!(StrSearch::LastNotOf, s_str_last_not_of_pkc_m, s_str_last_not_of_str_m, s_str_last_not_of_str_mm);
 
 /// `std::__1::basic_string<char>::substr(unsigned long, unsigned long) const`
-/// with the 1-arg spelling `substr(pos)` -> npos length.
+/// with the 1-arg spelling `substr(pos)` -> npos length. The result string
+/// is the sret pointer in `x8` (AArch64 Darwin indirect result), NOT an
+/// argument - reading x2 left the caller's return slot uninitialized and
+/// every `substr(pos)` slice came back as stack garbage.
 pub fn s_libcpp_string_substr_m(_env: &mut Environment, regs: &mut Regs) {
+    let sret = regs.x[8];
     let this = regs.arg_int(0);
     let pos = regs.arg_int(1) as usize;
-    let out = regs.arg_int(2);
     let hay = unsafe { libcpp_string_read_bytes(this) };
     let bytes = if pos <= hay.len() { &hay[pos..] } else { &[][..] };
-    unsafe { libcpp_string_write_bytes(out, bytes, 0) };
-    regs.set_ret_int(0);
+    let dst = if sret >= 0x10000 {
+        sret
+    } else {
+        i2d64_core::memory::guest_malloc(24).to_bits()
+    };
+    unsafe { libcpp_string_write_bytes(dst, bytes, 0) };
+    regs.set_ret_int(dst);
 }
 
 /// `std::__1::basic_string<char>::find(char, unsigned long) const`
@@ -5342,6 +5509,9 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
         ("__cxa_guard_acquire", s_cxa_guard_acquire),
         ("__cxa_guard_release", s_cxa_guard_release),
         ("__cxa_guard_abort", s_cxa_guard_abort),
+        ("__cxa_thread_atexit", s_cxa_thread_atexit),
+        ("__cxa_thread_atexit_impl", s_cxa_thread_atexit),
+        ("__cxa_finalize", s_cxa_finalize),
         ("__cxa_allocate_exception", s_cxa_allocate_exception),
         ("__cxa_free_exception", s_pthread_ok),
         ("__cxa_throw", s_cxa_throw),
@@ -7097,21 +7267,27 @@ mod threadid_tests {
         let tid = unsafe { crate::guest_read_u64(out) };
         assert_ne!(tid, 0);
 
-        // Stable across calls and equal to pthread_self's handle.
+        // Stable across calls.
         let mut regs = Regs::new();
         regs.x[1] = out;
         s_pthread_threadid_np(&mut env, &mut regs);
         assert_eq!(unsafe { crate::guest_read_u64(out) }, tid);
+        // Darwin truth: the kernel tid is never the pthread_t pointer.
+        // Games pair pthread_self() with pthread_threadid_np() and abort
+        // when they come back identical.
         let mut regs = Regs::new();
         s_pthread_self(&mut env, &mut regs);
-        assert_eq!(regs.x[0], tid);
+        assert_ne!(regs.x[0], tid, "kernel tid must differ from pthread_t");
+        assert_eq!(thread_kernel_tid(regs.x[0]), tid);
 
-        // Explicit thread handle echoes the handle.
+        // A different thread handle gets its own, different kernel tid.
         let mut regs = Regs::new();
         regs.x[0] = 0x7000_0442;
         regs.x[1] = out;
         s_pthread_threadid_np(&mut env, &mut regs);
-        assert_eq!(unsafe { crate::guest_read_u64(out) }, 0x7000_0442);
+        let other = unsafe { crate::guest_read_u64(out) };
+        assert_ne!(other, tid);
+        assert_eq!(other, thread_kernel_tid(0x7000_0442));
     }
 }
 

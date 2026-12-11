@@ -12810,8 +12810,10 @@ mod pid_consistency_tests {
         };
 
         assert_ne!(self_id, 0);
-        assert_eq!(kern, self_id, "__thread_selfid must agree with pthread_self");
-        assert_eq!(tid_out, self_id, "pthread_threadid_np must agree");
+        // Darwin truth: __thread_selfid and pthread_threadid_np both return
+        // the KERNEL tid, which differs from pthread_self()'s pthread_t.
+        assert_eq!(kern, tid_out, "__thread_selfid must agree with pthread_threadid_np");
+        assert_ne!(kern, self_id, "kernel tid must differ from pthread_t handle");
         // Mach ports are a real per-task namespace, distinct from pthread
         // handles: stable per thread and identical from both entry points.
         assert_ne!(mach, 0);

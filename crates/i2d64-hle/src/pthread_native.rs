@@ -97,6 +97,15 @@ pub(super) fn create(
             if let Err(err) = &result {
                 i2d64_log::log_error!("pthread worker {handle:#x} failed: {err}");
             }
+            // Thread-exit destructors: POSIX TSD destructors and C++
+            // `thread_local` at-exit entries registered for this thread.
+            {
+                let env_ptr = session.as_ptr();
+                let lock = unsafe { (*env_ptr).lock.clone() };
+                let _guard = lock.lock();
+                let env = unsafe { &mut *env_ptr };
+                crate::dispatch_pthread::run_thread_destructors(env, handle);
+            }
             result
         }) {
         Ok(worker) => {

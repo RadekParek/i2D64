@@ -50,12 +50,14 @@ public final class SettingsScreen {
         String deviceId = prefs.getString("device_id", "iPhone14,7");
         boolean autoStub = prefs.getBoolean("auto_stub", false);
         boolean traceHle = prefs.getBoolean("trace_hle", true);
-        boolean verboseLog = prefs.getBoolean("verbose_log", false);
+        boolean verboseLog = prefs.getBoolean("verbose_log", true);
         boolean vsync = prefs.getBoolean("vsync", true);
         int refreshHz = prefs.getInt("refresh_rate_hz", 120);
-        String logLevel = verboseLog ? "debug" : prefs.getString("log_level", "info");
-        NativeBridge.applySettings(deviceId, autoStub, traceHle, logLevel, SCALES[scaleChoice(prefs)],
-                prefs.getBoolean("network_access", false));
+        // Verbose logging (on by default) = the most detailed log we can
+        // produce: trace level + every HLE call with args/returns.
+        String logLevel = verboseLog ? "trace" : prefs.getString("log_level", "info");
+        NativeBridge.applySettings(deviceId, autoStub, traceHle || verboseLog, logLevel,
+                SCALES[scaleChoice(prefs)], prefs.getBoolean("network_access", false));
         NativeBridge.setDisplayRefreshRate(vsync, refreshHz);
         NativeBridge.setUncappedFps(prefs.getBoolean("uncapped_fps", false));
     }
@@ -165,10 +167,10 @@ public final class SettingsScreen {
         logCard.addView(div1, divLp1);
 
         final Switch verboseSwitch = new Switch(a);
-        verboseSwitch.setChecked(prefs.getBoolean("verbose_log", false));
+        verboseSwitch.setChecked(prefs.getBoolean("verbose_log", true));
         logCard.addView(switchRow(a,
                 "Verbose Logging (Debug)",
-                "Extra loader and runtime detail in the log.",
+                "Every HLE call with arguments and return values, every objc_msgSend, every symbol, file I/O, signals and threads. On by default: the log is enough to diagnose any failure.",
                 verboseSwitch));
         root.addView(logCard);
 
@@ -249,7 +251,7 @@ public final class SettingsScreen {
                 boolean verbose = verboseSwitch.isChecked();
                 boolean vsync = vsyncSwitch.isChecked();
                 boolean uncapped = uncappedSwitch.isChecked();
-                String level = verbose ? "debug" : "info";
+                String level = verbose ? "trace" : "info";
                 int selected = 0;
                 for (int i = 0; i < scaleIds.length; i++) {
                     if (scaleIds[i] == scaleOptions.getCheckedRadioButtonId()) selected = i;
@@ -268,8 +270,8 @@ public final class SettingsScreen {
                         .putInt("scalehack", selected)
                         .apply();
 
-                NativeBridge.applySettings(devId, autoStub, traceHle, level, SCALES[selected],
-                        networkSwitch.isChecked());
+                NativeBridge.applySettings(devId, autoStub, traceHle || verbose, level,
+                        SCALES[selected], networkSwitch.isChecked());
                 NativeBridge.setDisplayRefreshRate(vsync, prefs.getInt("refresh_rate_hz", 120));
             }
         };
