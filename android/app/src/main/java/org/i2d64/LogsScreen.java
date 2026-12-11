@@ -3,13 +3,25 @@ package org.i2d64;
 import android.app.Activity;
 import android.content.ClipData;
 import android.content.ClipboardManager;
+import android.content.ContentValues;
 import android.content.Context;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Environment;
+import android.provider.MediaStore;
 import android.view.Gravity;
 import android.view.View;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
+
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.OutputStream;
+import java.text.SimpleDateFormat;
+import java.util.Date;
+import java.util.Locale;
 
 /**
  * Real-time ring-buffer log and HLE call trace viewer with filter pills,
@@ -25,6 +37,53 @@ public final class LogsScreen {
     private static int filterMode = 0; // 0 = All, 1 = Runtime Log, 2 = HLE Calls
 
     private LogsScreen() {}
+
+    /**
+     * Save the currently visible log text as a .txt file in the shared
+     * Downloads folder (MediaStore on Android 10+, direct file below).
+     */
+    static void saveToDownloads(Activity a, String text) {
+        String name = "i2d64-log-"
+                + new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(new Date())
+                + ".txt";
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                ContentValues values = new ContentValues();
+                values.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
+                values.put(MediaStore.MediaColumns.MIME_TYPE, "text/plain");
+                values.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS);
+                Uri uri = a.getContentResolver()
+                        .insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+                if (uri == null) {
+                    throw new IllegalStateException("Downloads insert failed");
+                }
+                OutputStream out = a.getContentResolver().openOutputStream(uri);
+                if (out == null) {
+                    throw new IllegalStateException("Downloads open failed");
+                }
+                try {
+                    out.write(text.getBytes("UTF-8"));
+                } finally {
+                    out.close();
+                }
+            } else {
+                File dir = Environment.getExternalStoragePublicDirectory(
+                        Environment.DIRECTORY_DOWNLOADS);
+                if (!dir.exists() && !dir.mkdirs()) {
+                    throw new IllegalStateException("Downloads folder unavailable");
+                }
+                FileOutputStream out = new FileOutputStream(new File(dir, name));
+                try {
+                    out.write(text.getBytes("UTF-8"));
+                } finally {
+                    out.close();
+                }
+            }
+            Toast.makeText(a, "Saved to Downloads/" + name, Toast.LENGTH_LONG).show();
+        } catch (Throwable t) {
+            Toast.makeText(a, "Save failed: " + t, Toast.LENGTH_LONG).show();
+        }
+    }
 
     public static View create(final Activity a) {
         LinearLayout root = new LinearLayout(a);
@@ -83,6 +142,17 @@ public final class LogsScreen {
                 0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
         lp2.rightMargin = Ui.dp(a, 8);
         actions.addView(copyBtn, lp2);
+
+        TextView saveBtn = Ui.button(a, "Save", false, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                saveToDownloads(a, logView.getText().toString());
+            }
+        });
+        LinearLayout.LayoutParams lpSave = new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        lpSave.rightMargin = Ui.dp(a, 8);
+        actions.addView(saveBtn, lpSave);
 
         TextView clearBtn = Ui.button(a, "Clear", false, new View.OnClickListener() {
             @Override
