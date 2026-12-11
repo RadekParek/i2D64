@@ -446,6 +446,9 @@ pub fn resolve_dynamic_hle_variable(env: &mut Environment, symbol: &str) -> Opti
         env.hle_variables.insert(format!("_{clean}"), slot);
         return Some(slot);
     }
+    if symbol == crate::dispatch_pthread::future::VTABLE || clean == &crate::dispatch_pthread::future::VTABLE[1..] {
+        return Some(crate::dispatch_pthread::future::vtable(env, &mut Regs::new()));
+    }
     // Itanium C++ ABI vtables (`__ZTV*` / `_ZTV*`).
     // Guest code adds `+16` to point past `[offset_to_top, rtti_ptr]` and then
     // indexes 64-bit function pointers `vptr[0..N]` for virtual calls.
@@ -1511,6 +1514,58 @@ pub fn s_class_respondsToSelector(_env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int((cls_ptr != 0) as u64);
 }
 
+/// Construct native ivars for guest classes after the object has an isa.
+pub(crate) fn alloc_constructed_object(env: &mut Environment, class_name: &str) -> GuestUSize {
+    let object = crate::state(env).objc.alloc_object(class_name);
+    if object == 0 {
+        return 0;
+    }
+    let mut constructors = Vec::new();
+    let objc = &mut crate::state(env).objc;
+    let mut current = objc.classes.get(class_name);
+    while let Some(class) = current {
+        let constructor = class.instance_methods.get(".cxx_construct");
+        let destructor = class.instance_methods.get(".cxx_destruct");
+        if let Some(MethodImp::Guest(construct)) = constructor {
+            let destruct = match destructor {
+                Some(MethodImp::Guest(address)) => Some(*address),
+                _ => None,
+            };
+            constructors.push((*construct, destruct));
+        }
+        current = class.superclass.as_ref().and_then(|name| objc.classes.get(name));
+    }
+    if constructors.is_empty() {
+        return object;
+    }
+    let ctor_sel = objc.intern_sel(".cxx_construct");
+    let dtor_sel = objc.intern_sel(".cxx_destruct");
+    let mut initialized = Vec::new();
+    for (construct, destruct) in constructors.into_iter().rev() {
+        let mut call = Regs::new();
+        call.x[0] = object;
+        call.x[1] = ctor_sel;
+        match abi::call_guest_function(env, construct, &mut call, &[], 0) {
+            Ok(_) if call.x[0] != 0 => {
+                initialized.extend(destruct);
+                continue;
+            }
+            Err(error) => env.stop_with_report(&format!("-[{class_name} .cxx_construct] failed: {error}"), &call),
+            Ok(_) => {}
+        }
+        for destruct in initialized.into_iter().rev() {
+            let mut call = Regs::new();
+            call.x[0] = object;
+            call.x[1] = dtor_sel;
+            let _ = abi::call_guest_function(env, destruct, &mut call, &[], 0);
+        }
+        crate::state(env).objc.objects.remove(&object);
+        i2d64_core::memory::guest_free(i2d64_core::mem::MutVoidPtr::from_bits(object));
+        return 0;
+    }
+    object
+}
+
 pub fn s_class_createInstance(env: &mut Environment, regs: &mut Regs) {
     let cls_ptr = regs.arg_int(0);
     let class_name = crate::state(env)
@@ -1519,7 +1574,7 @@ pub fn s_class_createInstance(env: &mut Environment, regs: &mut Regs) {
         .get(&cls_ptr)
         .map(|(n, _)| n.clone())
         .unwrap_or_else(|| "NSObject".to_string());
-    let obj = crate::state(env).objc.alloc_object(&class_name);
+    let obj = alloc_constructed_object(env, &class_name);
     regs.set_ret_int(obj);
 }
 
@@ -1576,7 +1631,7 @@ pub fn s_objc_alloc(env: &mut Environment, regs: &mut Regs) {
         .get(&cls_ptr)
         .map(|(n, _)| n.clone())
         .unwrap_or_else(|| "NSObject".to_string());
-    let obj = crate::state(env).objc.alloc_object(&class_name);
+    let obj = alloc_constructed_object(env, &class_name);
     regs.set_ret_int(obj);
 }
 
@@ -2287,7 +2342,7 @@ fn hm_nsobject_alloc(env: &mut Environment, regs: &mut Regs, receiver: GuestUSiz
         .get(&receiver)
         .map(|(n, _)| n.clone())
         .unwrap_or_else(|| "NSObject".to_string());
-    let obj = crate::state(env).objc.alloc_object(&class_name);
+    let obj = alloc_constructed_object(env, &class_name);
     regs.set_ret_int(obj);
 }
 
@@ -2311,6 +2366,22 @@ fn hm_nsobject_self(_env: &mut Environment, regs: &mut Regs, receiver: GuestUSiz
 fn hm_nsobject_class(env: &mut Environment, regs: &mut Regs, receiver: GuestUSize, _sel: &str) {
     regs.x[0] = receiver;
     s_object_getClass(env, regs);
+}
+
+fn hm_nsobject_is_kind_of_class(env: &mut Environment, regs: &mut Regs, receiver: GuestUSize, _sel: &str) {
+    let (class, _) = resolve_receiver_class(env, receiver);
+    let objc = &crate::state(env).objc;
+    let expected = objc.ptr_to_class.get(&regs.x[2]).map(|(name, _)| name.as_str());
+    let mut current = Some(class.as_str());
+    for _ in 0..64 {
+        let Some(name) = current else { break };
+        if Some(name) == expected {
+            regs.set_ret_bool(true);
+            return;
+        }
+        current = objc.classes.get(name).and_then(|cls| cls.superclass.as_deref());
+    }
+    regs.set_ret_bool(false);
 }
 
 fn hm_nsobject_responds_to_selector(
@@ -3091,6 +3162,7 @@ pub fn init(env: &mut Environment) {
     objc.add_instance_method("NSObject", "init", MethodImp::Host(hm_nsobject_init));
     objc.add_instance_method("NSObject", "self", MethodImp::Host(hm_nsobject_self));
     objc.add_instance_method("NSObject", "class", MethodImp::Host(hm_nsobject_class));
+    objc.add_instance_method("NSObject", "isKindOfClass:", MethodImp::Host(hm_nsobject_is_kind_of_class));
     objc.add_instance_method("NSObject", "retain", MethodImp::Host(hm_nsobject_self));
     objc.add_instance_method("NSObject", "release", MethodImp::Host(hm_nsobject_self));
     objc.add_instance_method("NSObject", "autorelease", MethodImp::Host(hm_nsobject_self));

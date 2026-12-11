@@ -16,6 +16,7 @@ type Worker = JoinHandle<Result<u64, String>>;
 pub(super) struct Pthreads {
     workers: HashMap<u64, Worker>,
     mutexes: HashMap<u64, Arc<NativeMutex>>,
+    mutex_types: HashMap<u64, i32>,
     conditions: HashMap<u64, Arc<NativeCond>>,
     rwlocks: HashMap<u64, Arc<NativeRwLock>>,
 }
@@ -144,7 +145,7 @@ fn join(env: &mut Environment, regs: &mut Regs) {
     }
 }
 
-fn detach(env: &mut Environment, regs: &mut Regs) {
+pub(super) fn detach(env: &mut Environment, regs: &mut Regs) {
     let removed = native(env).workers.remove(&regs.x[0]);
     result(regs, if removed.is_some() { 0 } else { libc::ESRCH });
 }
@@ -174,17 +175,60 @@ fn condition(env: &mut Environment, address: u64) -> Arc<NativeCond> {
 }
 
 fn mutex_init(env: &mut Environment, regs: &mut Regs) {
-    native(env).mutexes.remove(&regs.x[0]);
-    mutex(env, regs.x[0]);
+    let kind = native(env)
+        .mutex_types
+        .get(&regs.x[1])
+        .copied()
+        .unwrap_or(libc::PTHREAD_MUTEX_NORMAL);
+    let lock = Arc::new(NativeMutex(UnsafeCell::new(unsafe { std::mem::zeroed() })));
+    let code = unsafe {
+        let mut attr = std::mem::zeroed();
+        let mut code = libc::pthread_mutexattr_init(&mut attr);
+        if code == 0 {
+            code = libc::pthread_mutexattr_settype(&mut attr, kind);
+            if code == 0 {
+                code = libc::pthread_mutex_init(lock.0.get(), &attr);
+            }
+            libc::pthread_mutexattr_destroy(&mut attr);
+        }
+        code
+    };
+    if code == 0 {
+        native(env).mutexes.insert(regs.x[0], lock);
+    }
+    result(regs, code);
+}
+
+fn mutexattr_init(env: &mut Environment, regs: &mut Regs) {
+    native(env).mutex_types.insert(regs.x[0], libc::PTHREAD_MUTEX_NORMAL);
     result(regs, 0);
 }
 
-fn mutex_destroy(env: &mut Environment, regs: &mut Regs) {
+fn mutexattr_settype(env: &mut Environment, regs: &mut Regs) {
+    let kind = match regs.arg_i32(1) {
+        0 => libc::PTHREAD_MUTEX_NORMAL,
+        1 => libc::PTHREAD_MUTEX_ERRORCHECK,
+        2 => libc::PTHREAD_MUTEX_RECURSIVE,
+        _ => return result(regs, libc::EINVAL),
+    };
+    let Some(current) = native(env).mutex_types.get_mut(&regs.x[0]) else {
+        return result(regs, libc::EINVAL);
+    };
+    *current = kind;
+    result(regs, 0);
+}
+
+fn mutexattr_destroy(env: &mut Environment, regs: &mut Regs) {
+    native(env).mutex_types.remove(&regs.x[0]);
+    result(regs, 0);
+}
+
+pub(super) fn mutex_destroy(env: &mut Environment, regs: &mut Regs) {
     native(env).mutexes.remove(&regs.x[0]);
     result(regs, 0);
 }
 
-fn mutex_lock(env: &mut Environment, regs: &mut Regs) {
+pub(super) fn mutex_lock(env: &mut Environment, regs: &mut Regs) {
     let mutex = mutex(env, regs.x[0]);
     let lock = env.lock.clone();
     let depth = lock.release_all();
@@ -198,9 +242,14 @@ fn mutex_trylock(env: &mut Environment, regs: &mut Regs) {
     result(regs, unsafe { libc::pthread_mutex_trylock(mutex.0.get()) });
 }
 
-fn mutex_unlock(env: &mut Environment, regs: &mut Regs) {
+pub(super) fn mutex_unlock(env: &mut Environment, regs: &mut Regs) {
     let mutex = mutex(env, regs.x[0]);
     result(regs, unsafe { libc::pthread_mutex_unlock(mutex.0.get()) });
+}
+
+fn shared_ptr_mutex(_env: &mut Environment, regs: &mut Regs) {
+    // Use the address of the shared_ptr as a stable key in the mutex table.
+    regs.set_ret_int(regs.x[0]);
 }
 
 fn cpp_mutex_trylock(env: &mut Environment, regs: &mut Regs) {
@@ -214,7 +263,7 @@ fn cond_init(env: &mut Environment, regs: &mut Regs) {
     result(regs, 0);
 }
 
-fn cond_destroy(env: &mut Environment, regs: &mut Regs) {
+pub(super) fn cond_destroy(env: &mut Environment, regs: &mut Regs) {
     native(env).conditions.remove(&regs.x[0]);
     result(regs, 0);
 }
@@ -224,12 +273,12 @@ fn cond_signal(env: &mut Environment, regs: &mut Regs) {
     result(regs, unsafe { libc::pthread_cond_signal(cond.0.get()) });
 }
 
-fn cond_broadcast(env: &mut Environment, regs: &mut Regs) {
+pub(super) fn cond_broadcast(env: &mut Environment, regs: &mut Regs) {
     let cond = condition(env, regs.x[0]);
     result(regs, unsafe { libc::pthread_cond_broadcast(cond.0.get()) });
 }
 
-fn wait(
+pub(super) fn wait(
     env: &mut Environment,
     regs: &mut Regs,
     mutex_address: u64,
@@ -367,13 +416,16 @@ fn cpp_timedwait(env: &mut Environment, regs: &mut Regs) {
     wait(env, regs, mutex, Some(deadline));
 }
 
-pub(crate) fn register(table: &mut [(&str, HostFn)]) {
-    let hooks: &[(&str, HostFn)] = &[
+pub(crate) fn register(table: &mut Vec<(&'static str, HostFn)>) {
+    let hooks: &[(&'static str, HostFn)] = &[
         ("pthread_join", join),
         ("pthread_detach", detach),
         ("pthread_mutex_init", mutex_init),
         ("pthread_mutex_destroy", mutex_destroy),
         ("pthread_mutex_lock", mutex_lock),
+        ("pthread_mutexattr_init", mutexattr_init),
+        ("pthread_mutexattr_settype", mutexattr_settype),
+        ("pthread_mutexattr_destroy", mutexattr_destroy),
         ("pthread_mutex_trylock", mutex_trylock),
         ("pthread_mutex_unlock", mutex_unlock),
         ("pthread_cond_init", cond_init),
@@ -391,6 +443,9 @@ pub(crate) fn register(table: &mut [(&str, HostFn)]) {
         ("pthread_rwlock_trywrlock", rwlock_trywrlock),
         ("pthread_rwlock_unlock", rwlock_unlock),
         ("_ZNSt3__15mutex4lockEv", mutex_lock),
+        ("_ZNSt3__112__get_sp_mutEPKv", shared_ptr_mutex),
+        ("_ZNSt3__18__sp_mut4lockEv", mutex_lock),
+        ("_ZNSt3__18__sp_mut6unlockEv", mutex_unlock),
         ("_ZNSt3__15mutex6unlockEv", mutex_unlock),
         ("_ZNSt3__15mutex8try_lockEv", cpp_mutex_trylock),
         ("_ZNSt3__15mutexD1Ev", mutex_destroy),
@@ -402,9 +457,11 @@ pub(crate) fn register(table: &mut [(&str, HostFn)]) {
         ("_ZNSt3__118condition_variableD1Ev", cond_destroy),
         ("_ZNSt3__118condition_variableD2Ev", cond_destroy),
     ];
-    for (name, handler) in table {
-        if let Some((_, hook)) = hooks.iter().find(|(symbol, _)| symbol == name) {
-            *handler = *hook;
+    for &(name, hook) in hooks {
+        if let Some((_, handler)) = table.iter_mut().find(|(symbol, _)| *symbol == name) {
+            *handler = hook;
+        } else {
+            table.push((name, hook));
         }
     }
 }

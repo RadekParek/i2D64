@@ -25,7 +25,7 @@ use crate::fixups::{
 use crate::macho::{
     export_trie_lookup, MachO, MachOError, S_INIT_FUNC_OFFSETS, S_LAZY_SYMBOL_POINTERS,
     S_MOD_INIT_FUNC_POINTERS, S_NON_LAZY_SYMBOL_POINTERS, S_THREAD_LOCAL_REGULAR,
-    S_THREAD_LOCAL_ZEROFILL,
+    S_THREAD_LOCAL_VARIABLES, S_THREAD_LOCAL_ZEROFILL,
 };
 use crate::mem::{align_up, GuestUSize};
 use crate::memory::{MemError, PROT_EXEC, PROT_READ, PROT_WRITE};
@@ -473,7 +473,7 @@ fn load_image(
 
     // --- defined symbols ------------------------------------------------
     let mut exports: HashMap<String, GuestUSize> = HashMap::new();
-    collect_exports(&macho, data, slide, &mut exports);
+    collect_exports(&macho, data, runtime_base, slide, &mut exports);
     for (name, addr) in &exports {
         env.defined_symbols.insert(name.clone(), *addr);
     }
@@ -780,6 +780,7 @@ fn resolve_dependency(
 fn collect_exports(
     macho: &MachO,
     data: &[u8],
+    runtime_base: GuestUSize,
     slide: i64,
     out: &mut HashMap<String, GuestUSize>,
 ) {
@@ -795,7 +796,7 @@ fn collect_exports(
     });
     if let Some((off, size)) = trie_range {
         if let Some(trie) = data.get(off as usize..(off + size) as usize) {
-            collect_trie_exports(trie, slide, out);
+            collect_trie_exports(trie, runtime_base, out);
         }
     }
     // External defined symbols from the symtab.
@@ -830,7 +831,7 @@ fn collect_exports(
 
 fn collect_trie_exports(
     trie: &[u8],
-    slide: i64,
+    runtime_base: GuestUSize,
     out: &mut HashMap<String, GuestUSize>,
 ) {
     fn read_uleb(data: &[u8], pos: &mut usize) -> Option<u64> {
@@ -840,7 +841,7 @@ fn collect_trie_exports(
         trie: &[u8],
         node: usize,
         prefix: &mut Vec<u8>,
-        slide: i64,
+        runtime_base: GuestUSize,
         out: &mut HashMap<String, GuestUSize>,
         depth: usize,
     ) {
@@ -852,13 +853,28 @@ fn collect_trie_exports(
             return;
         };
         if terminal_size > 0 {
-            let mut tpos = pos;
-            if let (Some(_flags), Some(addr)) = (read_uleb(trie, &mut tpos), read_uleb(trie, &mut tpos)) {
-                let name = String::from_utf8_lossy(prefix).into_owned();
-                out.entry(name)
-                    .or_insert(addr.wrapping_add(slide as u64));
+            let end = pos.saturating_add(terminal_size as usize);
+            let Some(terminal) = trie.get(pos..end) else {
+                return;
+            };
+            let mut offset = 0;
+            const REEXPORT: u64 = 0x08;
+            const KIND_MASK: u64 = 0x03;
+            const KIND_ABSOLUTE: u64 = 0x02;
+            if let Some(flags) = read_uleb(terminal, &mut offset) {
+                if flags & REEXPORT == 0 {
+                    if let Some(value) = read_uleb(terminal, &mut offset) {
+                        let addr = if flags & KIND_MASK == KIND_ABSOLUTE {
+                            value
+                        } else {
+                            runtime_base.wrapping_add(value)
+                        };
+                        out.entry(String::from_utf8_lossy(prefix).into_owned())
+                            .or_insert(addr);
+                    }
+                }
             }
-            pos += terminal_size as usize;
+            pos = end;
         }
         let Some(child_count) = read_uleb(trie, &mut pos) else {
             return;
@@ -875,11 +891,11 @@ fn collect_trie_exports(
             };
             let saved = prefix.len();
             prefix.extend_from_slice(label);
-            walk(trie, child_offset as usize, prefix, slide, out, depth + 1);
+            walk(trie, child_offset as usize, prefix, runtime_base, out, depth + 1);
             prefix.truncate(saved);
         }
     }
-    walk(trie, 0, &mut Vec::new(), slide, out, 0);
+    walk(trie, 0, &mut Vec::new(), runtime_base, out, 0);
 }
 
 fn setup_tls(
@@ -919,16 +935,15 @@ fn setup_tls(
     }
     let template_offset = env.threads.add_tls_area(area_size, init_copies);
 
-    // Patch __thread_vars descriptors: offset += this image's area
-    // offset in the template. Descriptor: reserved, key, func, offset.
-    if let Some(section) = macho.section("__DATA", "__thread_vars") {
+    // Darwin uses three pointers per TLV descriptor: thunk, key and offset.
+    for section in macho.all_sections().filter(|s| s.sect_type() == S_THREAD_LOCAL_VARIABLES) {
         let runtime = section.addr.wrapping_add(env.images[image_index].slide as u64);
-        let count = (section.size / 32) as usize;
+        let count = (section.size / 24) as usize;
         for i in 0..count {
-            let desc = runtime + (i as GuestUSize) * 32;
+            let desc = runtime + (i as GuestUSize) * 24;
             // SAFETY: descriptor is inside the mapped __DATA segment.
             unsafe {
-                let offset_ptr = (desc + 24) as *mut i64;
+                let offset_ptr = (desc + 16) as *mut i64;
                 let old = offset_ptr.read_unaligned();
                 offset_ptr.write_unaligned(old + template_offset as i64);
                 // key (offset +8) is unused by our single-block TLS

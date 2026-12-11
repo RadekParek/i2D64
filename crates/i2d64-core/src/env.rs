@@ -58,6 +58,7 @@ pub enum RunOutcome {
 pub struct ReentrantState {
     owner: Option<std::thread::ThreadId>,
     count: u32,
+    waiters: usize,
 }
 
 /// A small reentrant mutex with owner tracking (see module docs).
@@ -72,34 +73,27 @@ impl ReentrantMutex {
             state: Mutex::new(ReentrantState {
                 owner: None,
                 count: 0,
+                waiters: 0,
             }),
             condvar: Condvar::new(),
         }
     }
 
     pub fn lock(&self) -> ReentrantGuard<'_> {
+        self.acquire(1);
+        ReentrantGuard { mutex: self }
+    }
+
+    fn acquire(&self, count: u32) {
         let me = std::thread::current().id();
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        loop {
-            match state.owner {
-                None => {
-                    state.owner = Some(me);
-                    state.count = 1;
-                    break;
-                }
-                Some(owner) if owner == me => {
-                    state.count += 1;
-                    break;
-                }
-                Some(_) => {
-                    state = self
-                        .condvar
-                        .wait(state)
-                        .unwrap_or_else(|e| e.into_inner());
-                }
-            }
+        while state.owner.is_some_and(|owner| owner != me) {
+            state.waiters += 1;
+            state = self.condvar.wait(state).unwrap_or_else(|e| e.into_inner());
+            state.waiters -= 1;
         }
-        ReentrantGuard { mutex: self }
+        state.owner = Some(me);
+        state.count += count;
     }
 
     /// Release the lock completely and return the recursion count.
@@ -114,7 +108,11 @@ impl ReentrantMutex {
             let count = state.count;
             state.owner = None;
             state.count = 0;
-            self.condvar.notify_all();
+            let wake = state.waiters != 0;
+            drop(state);
+            if wake {
+                self.condvar.notify_one();
+            }
             count
         } else {
             0
@@ -123,29 +121,8 @@ impl ReentrantMutex {
 
     /// Restore a count previously returned by [release_all].
     pub fn reacquire(&self, count: u32) {
-        if count == 0 {
-            return;
-        }
-        let me = std::thread::current().id();
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        loop {
-            match state.owner {
-                None => {
-                    state.owner = Some(me);
-                    state.count = count;
-                    break;
-                }
-                Some(owner) if owner == me => {
-                    state.count += count;
-                    break;
-                }
-                Some(_) => {
-                    state = self
-                        .condvar
-                        .wait(state)
-                        .unwrap_or_else(|e| e.into_inner());
-                }
-            }
+        if count != 0 {
+            self.acquire(count);
         }
     }
 
@@ -156,7 +133,11 @@ impl ReentrantMutex {
             state.count = state.count.saturating_sub(1);
             if state.count == 0 {
                 state.owner = None;
-                self.condvar.notify_all();
+                let wake = state.waiters != 0;
+                drop(state);
+                if wake {
+                    self.condvar.notify_one();
+                }
             }
         }
     }
@@ -528,6 +509,7 @@ impl Environment {
     }
 
     fn dispatch_locked(&mut self, index: u32, regs: &mut Regs) {
+        i2d64_log::note_guest_call();
         // Async signal delivery safe point: run queued guest handlers
         // between guest calls (skipped while a handler is already running,
         // so handlers execute with delivery blocked - like real sigmasks).
@@ -545,12 +527,12 @@ impl Environment {
         }
         let previous = self.current_dispatch_index;
         self.current_dispatch_index = index;
-        match self.dyld.entry(index).map(|e| (e.name.clone(), e.func)) {
+        let trace = i2d64_log::trace_hle_calls_enabled();
+        match self.dyld.entry(index).map(|e| (trace.then(|| e.name.clone()), e.func)) {
             Some((name, func)) => {
-                let trace = i2d64_log::trace_hle_calls_enabled();
                 let args = if trace { self.describe_call_args(regs) } else { String::new() };
                 func(self, regs);
-                if trace {
+                if let Some(name) = name {
                     let clean = name.strip_prefix('_').unwrap_or(&name);
                     let is_noisy_arc = matches!(
                         clean,
@@ -591,18 +573,13 @@ impl Environment {
         for (i, val) in regs.x[..4].iter().enumerate() {
             out.push_str(&format!(" x{i}="));
             let untagged = val & 0x00ff_ffff_ffff_ffff;
-            if *val >= 0x10000
-                && untagged < (1u64 << 48)
-                && self.memory.is_mapped(untagged, 16)
-            {
+            if let Some(region) = self.memory.region_containing(untagged).filter(|region| {
+                region.prot & crate::memory::PROT_READ != 0 && region.contains(untagged, 1)
+            }) {
                 // Peek a bounded C string at the pointer.
                 let mut bytes = Vec::new();
                 let mut ok = true;
-                for off in 0..120u64 {
-                    if !self.memory.is_mapped(untagged + off, 1) {
-                        ok = false;
-                        break;
-                    }
+                for off in 0..(region.end() - untagged).min(120) {
                     let b = unsafe { *((untagged + off) as *const u8) };
                     if b == 0 {
                         break;

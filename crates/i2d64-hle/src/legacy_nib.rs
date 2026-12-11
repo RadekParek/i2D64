@@ -49,17 +49,24 @@ impl<'a> Archive<'a> {
             text.split(['{', '}', ',', ' '])
                 .filter_map(|part| part.parse().ok())
         }
-        let mut bounds = numbers(self.string(record, "UIBounds")?);
+        fn geometry(data: &Value) -> Option<Vec<f64>> {
+            let Value::Data(raw) = data else { return None };
+            let raw = raw.strip_prefix(&[7])?;
+            if raw.len() % 8 != 0 { return None; }
+            Some(raw.chunks_exact(8).map(|part| f64::from_le_bytes(part.try_into().unwrap())).collect())
+        }
+        let bounds = geometry(record.get("UIBounds")?)
+            .or_else(|| Some(numbers(self.string(record, "UIBounds")?).collect()))?;
+        let mut bounds = bounds.into_iter();
         let [x, y, width, height] = [
             bounds.next()?,
             bounds.next()?,
             bounds.next()?,
             bounds.next()?,
         ];
-        let mut center = self
-            .string(record, "UICenter")
-            .into_iter()
-            .flat_map(numbers);
+        let mut center = record.get("UICenter").and_then(geometry)
+            .unwrap_or_else(|| self.string(record, "UICenter").into_iter().flat_map(numbers).collect())
+            .into_iter();
         let left = center.next().map_or(x, |cx| cx - width / 2.0);
         let top = center.next().map_or(y, |cy| cy - height / 2.0);
         [left, top, width, height]
@@ -109,13 +116,124 @@ pub(crate) fn load_nib(env: &mut Environment, name: &str, owner: GuestUSize) {
             path
         };
         let bytes = std::fs::read(path).ok()?;
-        parse(&bytes).ok()
+        if bytes.starts_with(b"NIBArchive") {
+            parse_nib_archive(&bytes)
+        } else {
+            parse(&bytes).ok()
+        }
     });
     if let Some(value) = value {
         if bind_archive(env, &value, owner).is_some() {
             i2d64_log::log_info!("loaded UIKit nib {nib_name}");
         }
     }
+}
+
+// Normalize the compact UIKit archive to the records consumed by bind_archive.
+fn parse_nib_archive(bytes: &[u8]) -> Option<Value> {
+    fn take<'a>(data: &mut &'a [u8], len: usize) -> Option<&'a [u8]> {
+        let (head, tail) = data.split_at_checked(len)?;
+        *data = tail;
+        Some(head)
+    }
+    fn word(data: &[u8]) -> Option<usize> {
+        Some(u32::from_le_bytes(data.get(..4)?.try_into().ok()?) as usize)
+    }
+    fn var(data: &mut &[u8]) -> Option<usize> {
+        let mut value = 0;
+        for shift in (0..32).step_by(7) {
+            let byte = take(data, 1)?[0];
+            value |= usize::from(byte & 0x7f) << shift;
+            if byte & 0x80 != 0 {
+                return Some(value);
+            }
+        }
+        None
+    }
+    fn table(bytes: &[u8], offset: usize) -> Option<(usize, &[u8])> {
+        let count = word(bytes.get(offset..)?)?;
+        let start = word(bytes.get(offset + 4..)?)?;
+        (count <= bytes.len()).then_some((count, bytes.get(start..)?))
+    }
+    let (object_count, mut objects) = table(bytes, 18)?;
+    let (key_count, mut key_data) = table(bytes, 26)?;
+    let (value_count, mut value_data) = table(bytes, 34)?;
+    let (class_count, mut class_data) = table(bytes, 42)?;
+    let mut keys = Vec::new();
+    for _ in 0..key_count {
+        let len = var(&mut key_data)?;
+        keys.push(std::str::from_utf8(take(&mut key_data, len)?).ok()?);
+    }
+    let mut classes = Vec::new();
+    for _ in 0..class_count {
+        let len = var(&mut class_data)?;
+        let extras = var(&mut class_data)?.checked_mul(4)?;
+        take(&mut class_data, extras)?;
+        let name = take(&mut class_data, len)?.strip_suffix(b"\0")?;
+        classes.push(std::str::from_utf8(name).ok()?);
+    }
+    let mut values = Vec::new();
+    for _ in 0..value_count {
+        let key = *keys.get(var(&mut value_data)?)?;
+        let kind = take(&mut value_data, 1)?[0];
+        let value = match kind {
+            0..=3 => { take(&mut value_data, 1 << kind)?; None }
+            4 | 5 | 9 => None,
+            6 | 7 => { take(&mut value_data, if kind == 6 { 4 } else { 8 })?; None }
+            8 => {
+                let len = var(&mut value_data)?;
+                let raw = take(&mut value_data, len)?;
+                Some(Value::Data(raw.to_vec()))
+            }
+            10 => Some(Value::Integer(word(take(&mut value_data, 4)?)? as i64)),
+            _ => return None,
+        };
+        values.push((key, value));
+    }
+
+    let mut records = Vec::new();
+    for _ in 0..object_count {
+        let class_index = var(&mut objects)?;
+        let class = *classes.get(class_index)?;
+        let start = var(&mut objects)?;
+        let count = var(&mut objects)?;
+        let fields = values.get(start..start.checked_add(count)?)?;
+        let record = match class {
+            "NSString" => fields.iter().find_map(|(key, value)| {
+                if let ("NS.bytes", Some(Value::Data(raw))) = (*key, value) {
+                    Some(Value::String(std::str::from_utf8(raw).ok()?.to_owned()))
+                } else {
+                    None
+                }
+            }).unwrap_or_else(|| Value::String(String::new())),
+            "NSArray" | "NSMutableArray" => Value::Dict(vec![(
+                "NS.objects".into(),
+                Value::Array(fields.iter().filter_map(|(key, value)| {
+                    (*key == "UINibEncoderEmptyKey").then(|| value.clone()).flatten()
+                }).collect()),
+            )]),
+            _ => {
+                let index = object_count.checked_add(class_index)?;
+                let mut out = vec![("$class".into(), Value::Integer(index as i64))];
+                for (key, value) in fields {
+                    if let Some(value) = value {
+                        out.push(((*key).into(), value.clone()));
+                    }
+                }
+                Value::Dict(out)
+            }
+        };
+        records.push(record);
+    }
+    let top = records.first()?.clone();
+    for class in classes {
+        records.push(Value::Dict(vec![("$classname".into(), Value::String(class.into()))]));
+    }
+    Some(Value::Dict(vec![
+        ("$archiver".into(), Value::String("NSKeyedArchiver".into())),
+        ("$objects".into(), Value::Array(records)),
+        ("$top".into(), top),
+    ]))
 }
 
 fn bind_archive(env: &mut Environment, root: &Value, owner: GuestUSize) -> Option<()> {
@@ -155,7 +273,7 @@ fn bind_archive(env: &mut Environment, root: &Value, owner: GuestUSize) -> Optio
         if !crate::state(env).objc.classes.contains_key(class_name) {
             continue;
         }
-        let object = crate::state(env).objc.alloc_object(class_name);
+        let object = crate::objc::alloc_constructed_object(env, class_name);
         let initialized = if let Some(frame) = archive.frame(record) {
             let objc = &mut crate::state(env).objc;
             let coder = objc.alloc_object("NSCoder");
@@ -213,6 +331,11 @@ fn bind_archive(env: &mut Environment, root: &Value, owner: GuestUSize) -> Optio
     }
     for object in created {
         msg_send_0(env, object, "awakeFromNib");
+    }
+    for window in archive.list("UINibVisibleWindowsKey").unwrap_or_default() {
+        if let Some(&window) = window.as_i64().and_then(|index| addresses.get(&index)) {
+            msg_send_0(env, window, "makeKeyAndVisible");
+        }
     }
     Some(())
 }

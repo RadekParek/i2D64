@@ -5256,7 +5256,7 @@ fn hm_shared_singleton(env: &mut Environment, regs: &mut Regs, recv: GuestUSize,
         .get(&recv)
         .map(|(name, _)| name.clone())
         .unwrap_or_else(|| "NSObject".to_string());
-    let obj = crate::state(env).objc.alloc_object(&cls_name);
+    let obj = crate::objc::alloc_constructed_object(env, &cls_name);
     regs.set_ret_int(obj);
 }
 

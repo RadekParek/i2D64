@@ -29,11 +29,15 @@ use std::ffi::CString;
 
 #[path = "network.rs"]
 mod network;
+#[cfg(any(target_os = "android", target_os = "linux"))]
+#[path = "kqueue.rs"]
+mod kqueue;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Component, Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 // Darwin errno numbers (xnu `sys/errno.h`); only the ones used here.
 pub const DEPERM: i32 = 1;
@@ -156,8 +160,13 @@ pub struct DirStream {
 }
 
 pub struct LibcState {
+    mach_ports: HashMap<u32, std::collections::VecDeque<Vec<u8>>>,
+    mach_semaphores: HashMap<u32, Arc<MachSemaphore>>,
+    locale_conv: GuestUSize,
     /// Guest fd -> host fd (guest 0/1/2 map to host 0/1/2).
     pub fd_map: HashMap<i32, i32>,
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    event_queues: HashMap<i32, kqueue::EventQueue>,
     pub stdio_files: HashMap<GuestUSize, Box<StdioFile>>,
     pub stdin_file: GuestUSize,
     pub stdout_file: GuestUSize,
@@ -224,7 +233,12 @@ impl LibcState {
         fd_map.insert(2, 2);
         let tz = local_tz();
         LibcState {
+            mach_ports: HashMap::new(),
+            mach_semaphores: HashMap::new(),
+            locale_conv: 0,
             fd_map,
+            #[cfg(any(target_os = "android", target_os = "linux"))]
+            event_queues: HashMap::new(),
             stdio_files: HashMap::new(),
             stdin_file: 0,
             stdout_file: 0,
@@ -278,6 +292,13 @@ impl LibcState {
     }
 
     pub fn remove_guest_fd(&mut self, guest_fd: i32) -> Option<i32> {
+        #[cfg(any(target_os = "android", target_os = "linux"))]
+        {
+            self.event_queues.remove(&guest_fd);
+            for (&queue, events) in &mut self.event_queues {
+                events.remove_descriptor(self.fd_map[&queue], guest_fd);
+            }
+        }
         self.fd_map.remove(&guest_fd)
     }
 
@@ -771,10 +792,11 @@ fn now_unix() -> (i64, i64) {
 
 fn s_strlen(_env: &mut Environment, regs: &mut Regs) {
     let ptr = regs.arg_int(0);
-    // SAFETY: C string per the libc contract.
-    let len = match unsafe { guest_string(ptr) } {
-        Some(s) => s.len(),
-        None => 0,
+    let len = if i2d64_core::mem::is_valid_guest_ptr(ptr) {
+        // SAFETY: ptr points to a NUL-terminated string in host-mapped guest memory.
+        unsafe { libc::strlen(ptr as *const libc::c_char) }
+    } else {
+        0
     };
     regs.set_ret_int(len as u64);
 }
@@ -924,23 +946,28 @@ fn s_memset(_env: &mut Environment, regs: &mut Regs) {
 
 fn s_memchr(_env: &mut Environment, regs: &mut Regs) {
     let (ptr, val, n) = (regs.arg_int(0), regs.arg_int(1) as u8, regs.arg_int(2) as usize);
-    // SAFETY: memchr contract.
-    let bytes = unsafe { guest_read(ptr, n) };
-    match bytes.iter().position(|&b| b == val) {
-        Some(i) => regs.set_ret_int(ptr + i as u64),
-        None => regs.set_ret_int(0),
-    }
+    let found = if n != 0 && i2d64_core::mem::is_valid_guest_ptr(ptr) {
+        // SAFETY: the caller provides n readable bytes.
+        unsafe { libc::memchr(ptr as *const libc::c_void, val.into(), n) as GuestUSize }
+    } else {
+        0
+    };
+    regs.set_ret_int(found);
 }
 
 fn s_memcmp(_env: &mut Environment, regs: &mut Regs) {
     let (a, b, n) = (regs.arg_int(0), regs.arg_int(1), regs.arg_int(2) as usize);
-    // SAFETY: memcmp contract.
-    let (ba, bb) = unsafe { (guest_read(a, n), guest_read(b, n)) };
-    regs.set_ret_i32(match ba.cmp(&bb) {
-        std::cmp::Ordering::Less => -1,
-        std::cmp::Ordering::Equal => 0,
-        std::cmp::Ordering::Greater => 1,
-    });
+    let valid_a = i2d64_core::mem::is_valid_guest_ptr(a);
+    let valid_b = i2d64_core::mem::is_valid_guest_ptr(b);
+    let result = if n != 0 && a != b && valid_a && valid_b {
+        // SAFETY: each argument points to n readable bytes.
+        unsafe { libc::memcmp(a as *const libc::c_void, b as *const libc::c_void, n) }.signum()
+    } else if n != 0 {
+        i32::from(valid_a) - i32::from(valid_b)
+    } else {
+        0
+    };
+    regs.set_ret_i32(result);
 }
 
 fn read_cstr_arg(regs: &Regs, i: usize) -> Option<String> {
@@ -1159,7 +1186,7 @@ fn s_strerror_r(env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_i64(0);
 }
 
-fn darwin_strerror(err: i32) -> String {
+pub(crate) fn darwin_strerror(err: i32) -> String {
     let msg = match err {
         0 => "Undefined error: 0",
         1 => "Operation not permitted",
@@ -1746,7 +1773,7 @@ fn parse_double_prefix(text: &str) -> (f64, usize) {
         return (sign * mantissa * (2f64).powi(exp), j);
     }
     // Decimal: longest valid prefix.
-    let mut j = start;
+    let mut j = i;
     let mut seen_digit = false;
     let mut seen_dot = false;
     while j < bytes.len() {
@@ -2232,6 +2259,21 @@ fn s__exit(env: &mut Environment, regs: &mut Regs) {
 fn s_abort(env: &mut Environment, regs: &mut Regs) {
     let where_ = env.symbolicate(regs.pc).unwrap_or_default();
     log_error!("guest called abort() at {where_}");
+    let mut frame = regs.x[29];
+    for _ in 0..12 {
+        if !env.memory.region_containing(frame).is_some_and(|region| {
+            region.prot & i2d64_core::memory::PROT_READ != 0 && region.contains(frame, 16)
+        }) {
+            break;
+        }
+        let return_pc = unsafe { crate::guest_read_u64(frame + 8) };
+        log_error!("guest abort caller {return_pc:#x}");
+        let parent = unsafe { crate::guest_read_u64(frame) };
+        if parent <= frame {
+            break;
+        }
+        frame = parent;
+    }
     // Games funnel every failed assert through an abort wrapper whose
     // leftover argument registers hold the assertion text / operands
     // (MC 1.17.0: x1 = static format string, x22 = pid). Dump whatever
@@ -2542,34 +2584,18 @@ fn static_zone_string() -> GuestUSize {
     *BUF.get_or_init(|| crate::guest_strdup("UTC"))
 }
 
-fn tm_result(env: &mut Environment, regs: &mut Regs, tm: TmParts) {
-    let out = regs.arg_int(0);
-    let zone = {
-        let s = state(env);
-        s.libc.tz_name.clone()
-    };
-    let zone_ptr = if out == 0 {
-        // localtime()/gmtime() (non-_r): write into the static buffer.
-        let buf = static_tm_buffer();
-        // SAFETY: static buffer sized for struct tm.
-        unsafe { guest_write_string(static_zone_string(), &zone) };
-        write_tm(buf, &tm, static_zone_string());
-        regs.set_ret_int(buf);
-        return;
-    } else {
-        let zp = crate::guest_strdup(&zone);
-        // SAFETY: caller-provided tm buffer (56 bytes).
-        write_tm(out, &tm, zp);
-        zp
-    };
-    let _ = zone_ptr;
-    regs.set_ret_int(out);
-}
-
 fn s_localtime_r(env: &mut Environment, regs: &mut Regs) {
-    let t = regs.arg_i64(0);
-    let offset = state(env).libc.tz_offset_secs;
-    tm_result(env, regs, tm_from_unix(t, offset, -1));
+    let time = regs.arg_int(0);
+    let out = regs.arg_int(1);
+    if time == 0 || out == 0 {
+        regs.set_ret_int(0);
+        return;
+    }
+    let seconds = unsafe { crate::guest_read_u64(time) as i64 };
+    let libc = &mut state(env).libc;
+    let tm = tm_from_unix(seconds, libc.tz_offset_secs, -1);
+    write_tm(out, &tm, crate::guest_strdup(&libc.tz_name));
+    regs.set_ret_int(out);
 }
 fn s_localtime(env: &mut Environment, regs: &mut Regs) {
     // localtime(time_t*) — pointer argument, static result.
@@ -2585,14 +2611,14 @@ fn s_localtime(env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(buf);
 }
 fn s_gmtime_r(env: &mut Environment, regs: &mut Regs) {
-    let t = regs.arg_i64(0);
-    let tm = tm_from_unix(t, 0, 0);
+    let time = regs.arg_int(0);
     let out = regs.arg_int(1);
-    if out == 0 {
+    if time == 0 || out == 0 {
         regs.set_ret_int(0);
         return;
     }
-    write_tm(out, &tm, static_zone_string());
+    let seconds = unsafe { crate::guest_read_u64(time) as i64 };
+    write_tm(out, &tm_from_unix(seconds, 0, 0), static_zone_string());
     regs.set_ret_int(out);
 }
 fn s_gmtime(env: &mut Environment, regs: &mut Regs) {
@@ -3385,7 +3411,7 @@ fn s_fclose(env: &mut Environment, regs: &mut Regs) {
     if (f.path.contains("registry") || f.path.ends_with(".json"))
         && (f.bytes_written > 0 || f.bytes_read > 0)
     {
-        log_warn!(
+        i2d64_log::log_dbg!(
             "fclose '{}': wrote {} bytes, read {} bytes{}",
             f.path,
             f.bytes_written,
@@ -3424,7 +3450,7 @@ fn s_fread(env: &mut Environment, regs: &mut Regs) {
     let n = data.len();
     if let Some(f) = s.libc.stdio_files.get_mut(&file_ptr) {
         f.bytes_read += n as u64;
-        if f.sample.len() < 400 {
+        if f.sample.len() < 400 && i2d64_log::debug_enabled(module_path!()) {
             f.sample.extend_from_slice(&data[..n.min(400 - f.sample.len())]);
         }
     }
@@ -3455,7 +3481,7 @@ fn s_fwrite(env: &mut Environment, regs: &mut Regs) {
     let n = stdio_write_bytes(&mut s.libc, file_ptr, &data);
     if let Some(f) = s.libc.stdio_files.get_mut(&file_ptr) {
         f.bytes_written += n as u64;
-        if f.sample.len() < 400 {
+        if f.sample.len() < 400 && i2d64_log::debug_enabled(module_path!()) {
             f.sample.extend_from_slice(&data[..n.min(400 - f.sample.len())]);
         }
     }
@@ -4102,16 +4128,16 @@ fn fmt_general(av: f64, prec_in: usize, alt: bool, upper: bool) -> Vec<u8> {
     let digits: Vec<u8> = mant.bytes().filter(|b| *b != b'.').collect();
     if p as i32 > x && x >= -4 {
         // Fixed notation.
-        let int_len = (x + 1) as usize;
+        let int_len = (x + 1).max(0) as usize;
         let mut out: Vec<u8> = Vec::new();
-        for i in 0..int_len {
-            out.push(if i < digits.len() { digits[i] } else { b'0' });
-        }
-        let mut frac: Vec<u8> = if int_len < digits.len() {
-            digits[int_len..].to_vec()
+        if int_len == 0 {
+            out.push(b'0');
         } else {
-            Vec::new()
-        };
+            out.extend_from_slice(&digits[..int_len.min(digits.len())]);
+            out.resize(int_len, b'0');
+        }
+        let mut frac = vec![b'0'; (-1 - x).max(0) as usize];
+        frac.extend_from_slice(&digits[int_len.min(digits.len())..]);
         if !alt {
             while frac.last() == Some(&b'0') {
                 frac.pop();
@@ -5316,7 +5342,13 @@ fn metadata_for_host_fd(host_fd: i32) -> Option<std::fs::Metadata> {
 fn open_guest_path(env: &mut Environment, regs: &mut Regs, guest_path: &str, flags: i32, mode: u32) {
     use std::os::unix::fs::OpenOptionsExt;
     use std::os::unix::io::IntoRawFd;
-    let host_path = resolve_guest(env, guest_path);
+    let host_path = if matches!(guest_path, "/dev/urandom" | "/dev/random")
+        && flags & (DO_ACCMODE | DO_APPEND | DO_CREAT | DO_TRUNC) == DO_RDONLY
+    {
+        PathBuf::from(guest_path)
+    } else {
+        resolve_guest(env, guest_path)
+    };
     let umask = state(env).libc.umask;
     let mut opts = std::fs::OpenOptions::new();
     match flags & DO_ACCMODE {
@@ -6669,6 +6701,25 @@ fn s_setlocale(_env: &mut Environment, regs: &mut Regs) {
         ));
     // The libc++ character facets and Darwin ctype tables use the C locale.
     regs.set_ret_int(if supported { c"C".as_ptr() as u64 } else { 0 });
+}
+
+fn s_localeconv(env: &mut Environment, regs: &mut Regs) {
+    let libc = &mut state(env).libc;
+    if libc.locale_conv == 0 {
+        // Darwin lconv has ten pointers followed by fourteen char fields.
+        let ptr = guest_calloc(1, 96).to_bits();
+        if ptr != 0 {
+            unsafe {
+                crate::guest_write_u64(ptr, c".".as_ptr() as u64);
+                for offset in (8..80).step_by(8) {
+                    crate::guest_write_u64(ptr + offset, c"".as_ptr() as u64);
+                }
+                guest_write(ptr + 80, &[i8::MAX as u8; 14]);
+            }
+            libc.locale_conv = ptr;
+        }
+    }
+    regs.set_ret_int(libc.locale_conv);
 }
 
 fn s_newlocale(env: &mut Environment, regs: &mut Regs) {
@@ -9394,6 +9445,9 @@ pub fn init(env: &mut Environment) {
     // stdio FILEs wrapping host fds 0/1/2.
     let (stdin_file, stdout_file, stderr_file) = {
         let s = state(env);
+        // OpenSSL's instruction probes rely on Darwin SIGILL recovery.
+        // Use its portable implementation until those probes can recover.
+        s.libc.set_env("OPENSSL_armcap", "0");
         let stdin_file = make_stdio_file(&mut s.libc, 0, true, false, false, "<stdin>");
         let stdout_file = make_stdio_file(&mut s.libc, 1, false, true, false, "<stdout>");
         let stderr_file = make_stdio_file(&mut s.libc, 2, false, true, false, "<stderr>");
@@ -10542,13 +10596,126 @@ fn s_task_get_exception_ports(_env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(0);
 }
 
-/// `kern_return_t semaphore_create(task_t task, semaphore_t *semaphore, int policy, int value)`
-fn s_semaphore_create(_env: &mut Environment, regs: &mut Regs) {
-    let sem_out = regs.arg_int(1);
-    if sem_out >= 0x1000 {
-        unsafe { crate::guest_write_u32(sem_out, 0x501) };
+#[derive(Default)]
+struct MachSemaphoreValue {
+    count: u64,
+    broadcast: u64,
+    destroyed: bool,
+}
+
+struct MachSemaphore {
+    value: Mutex<MachSemaphoreValue>,
+    ready: Condvar,
+}
+
+fn s_semaphore_create(env: &mut Environment, regs: &mut Regs) {
+    let output = regs.arg_int(1);
+    let count = regs.arg_i32(3);
+    if output == 0 || count < 0 {
+        regs.set_ret_int(KERN_INVALID_ARGUMENT);
+        return;
     }
+    let port = next_mach_port_name();
+    let value = MachSemaphoreValue { count: count as u64, ..Default::default() };
+    state(env).libc.mach_semaphores.insert(port, Arc::new(MachSemaphore {
+        value: Mutex::new(value),
+        ready: Condvar::new(),
+    }));
+    unsafe { crate::guest_write_u32(output, port) };
     regs.set_ret_int(0);
+}
+
+fn s_semaphore_destroy(env: &mut Environment, regs: &mut Regs) {
+    let Some(semaphore) = state(env).libc.mach_semaphores.remove(&regs.arg_u32(1)) else {
+        regs.set_ret_int(KERN_INVALID_ARGUMENT);
+        return;
+    };
+    semaphore.value.lock().unwrap_or_else(|e| e.into_inner()).destroyed = true;
+    semaphore.ready.notify_all();
+    regs.set_ret_int(0);
+}
+
+fn mach_semaphore_signal(env: &mut Environment, port: u32, all: bool) -> u64 {
+    let Some(semaphore) = state(env).libc.mach_semaphores.get(&port) else {
+        return KERN_INVALID_ARGUMENT;
+    };
+    let mut value = semaphore.value.lock().unwrap_or_else(|e| e.into_inner());
+    if all {
+        value.broadcast = value.broadcast.wrapping_add(1);
+        semaphore.ready.notify_all();
+    } else {
+        value.count += 1;
+        semaphore.ready.notify_one();
+    }
+    0
+}
+
+fn s_semaphore_signal(env: &mut Environment, regs: &mut Regs) {
+    regs.set_ret_int(mach_semaphore_signal(env, regs.arg_u32(0), false));
+}
+
+fn s_semaphore_signal_all(env: &mut Environment, regs: &mut Regs) {
+    regs.set_ret_int(mach_semaphore_signal(env, regs.arg_u32(0), true));
+}
+
+fn mach_semaphore_wait(env: &mut Environment, port: u32, deadline: Option<Instant>) -> u64 {
+    const KERN_ABORTED: u64 = 14;
+    const KERN_OPERATION_TIMED_OUT: u64 = 49;
+    let Some(semaphore) = state(env).libc.mach_semaphores.get(&port).cloned() else {
+        return KERN_INVALID_ARGUMENT;
+    };
+    let lock = env.lock.clone();
+    let mut value = semaphore.value.lock().unwrap_or_else(|e| e.into_inner());
+    let broadcast = value.broadcast;
+    let depth = lock.release_all();
+    let result = loop {
+        if value.destroyed || env.exit_requested() {
+            break KERN_ABORTED;
+        }
+        if value.broadcast != broadcast {
+            break 0;
+        }
+        if value.count != 0 {
+            value.count -= 1;
+            break 0;
+        }
+        let poll = Duration::from_millis(100);
+        let interval = deadline.map_or(poll, |end| end.saturating_duration_since(Instant::now()).min(poll));
+        if interval.is_zero() {
+            break KERN_OPERATION_TIMED_OUT;
+        }
+        (value, _) = semaphore.ready.wait_timeout(value, interval).unwrap_or_else(|e| e.into_inner());
+    };
+    drop(value);
+    lock.reacquire(depth);
+    result
+}
+
+fn s_semaphore_wait(env: &mut Environment, regs: &mut Regs) {
+    regs.set_ret_int(mach_semaphore_wait(env, regs.arg_u32(0), None));
+}
+
+fn s_semaphore_timedwait(env: &mut Environment, regs: &mut Regs) {
+    let time = regs.arg_int(1);
+    let seconds = time as u32;
+    let nanos = (time >> 32) as u32;
+    if nanos >= 1_000_000_000 {
+        regs.set_ret_int(KERN_INVALID_ARGUMENT);
+        return;
+    }
+    let deadline = Instant::now() + Duration::new(seconds.into(), nanos);
+    regs.set_ret_int(mach_semaphore_wait(env, regs.arg_u32(0), Some(deadline)));
+}
+
+fn s_semaphore_wait_signal(env: &mut Environment, regs: &mut Regs) {
+    let wait_port = regs.arg_u32(0);
+    if !state(env).libc.mach_semaphores.contains_key(&wait_port) {
+        regs.set_ret_int(KERN_INVALID_ARGUMENT);
+        return;
+    }
+    let signaled = mach_semaphore_signal(env, regs.arg_u32(1), false);
+    let result = if signaled == 0 { mach_semaphore_wait(env, wait_port, None) } else { signaled };
+    regs.set_ret_int(result);
 }
 
 /// `kern_return_t mach_port_allocate(ipc_space_t task, mach_port_right_t right, mach_port_name_t *name)`
@@ -10562,13 +10729,115 @@ pub(crate) fn next_mach_port_name() -> u32 {
     MACH_PORT_NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
-fn s_mach_port_allocate(_env: &mut Environment, regs: &mut Regs) {
+fn s_mach_port_allocate(env: &mut Environment, regs: &mut Regs) {
     let name_out = regs.arg_int(2);
     let name = next_mach_port_name();
     if name_out >= 0x1000 {
         unsafe { crate::guest_write_u32(name_out, name) };
     }
+    if regs.arg_u32(1) == 1 {
+        state(env).libc.mach_ports.insert(name, Default::default());
+    }
     regs.set_ret_int(0);
+}
+
+/// Route inline Mach messages between receive ports in the emulated task.
+fn s_mach_msg(env: &mut Environment, regs: &mut Regs) {
+    const SEND_MSG: u32 = 1;
+    const RCV_MSG: u32 = 2;
+    const RCV_TIMEOUT: u32 = 0x100;
+    const SEND_INVALID_DATA: u32 = 0x10000002;
+    const SEND_INVALID_DEST: u32 = 0x10000003;
+    const RCV_INVALID_NAME: u32 = 0x10004002;
+    const RCV_TIMED_OUT: u32 = 0x10004003;
+    const RCV_TOO_LARGE: u32 = 0x10004004;
+    const RCV_INTERRUPTED: u32 = 0x10004005;
+    const RCV_INVALID_DATA: u32 = 0x10004008;
+    const HEADER: usize = 24;
+
+    let buffer = regs.arg_int(0);
+    let options = regs.arg_u32(1);
+    if options & SEND_MSG != 0 {
+        let size = regs.arg_u32(2) as usize;
+        let readable = env.memory.region_containing(buffer).is_some_and(|region| {
+            region.prot & i2d64_core::memory::PROT_READ != 0
+                && region.contains(buffer, size as u64)
+        });
+        if !(HEADER..=1024 * 1024).contains(&size) || !readable {
+            regs.set_ret_u32(SEND_INVALID_DATA);
+            return;
+        }
+        let mut message = unsafe { guest_read(buffer, size) };
+        let bits = u32::from_le_bytes(message[..4].try_into().unwrap());
+        let destination = u32::from_le_bytes(message[8..12].try_into().unwrap());
+        let Some(queue) = state(env).libc.mach_ports.get_mut(&destination) else {
+            regs.set_ret_u32(SEND_INVALID_DEST);
+            return;
+        };
+        let sent_to = bits & 0x1f;
+        let reply = (bits >> 8) & 0x1f;
+        let received_type = |disposition| match disposition {
+            19 | 20 => 17u32,
+            21 => 18u32,
+            other => other,
+        };
+        let receive_bits =
+            (bits & !0xffff) | received_type(reply) | (received_type(sent_to) << 8);
+        message[..4].copy_from_slice(&receive_bits.to_le_bytes());
+        message[4..8].copy_from_slice(&(size as u32).to_le_bytes());
+        let reply_name: [u8; 4] = message[12..16].try_into().unwrap();
+        message[8..12].copy_from_slice(&reply_name);
+        message[12..16].copy_from_slice(&destination.to_le_bytes());
+        queue.push_back(message);
+    }
+    if options & RCV_MSG == 0 {
+        regs.set_ret_u32(0);
+        return;
+    }
+
+    let name = regs.arg_u32(4);
+    let limit = regs.arg_u32(3) as usize;
+    let deadline = (options & RCV_TIMEOUT != 0).then(|| {
+        std::time::Instant::now() + Duration::from_millis(regs.arg_u32(5) as u64)
+    });
+    loop {
+        let Some(queue) = state(env).libc.mach_ports.get_mut(&name) else {
+            regs.set_ret_u32(RCV_INVALID_NAME);
+            return;
+        };
+        if let Some(message) = queue.pop_front() {
+            let mut message = message;
+            // Darwin appends a format-0 trailer after the aligned message.
+            let trailer = (message.len() + 3) & !3;
+            message.resize(trailer + 8, 0);
+            message[trailer + 4..trailer + 8].copy_from_slice(&8u32.to_le_bytes());
+            if message.len() > limit {
+                regs.set_ret_u32(RCV_TOO_LARGE);
+            } else if !env.memory.is_writable(buffer, message.len() as u64) {
+                regs.set_ret_u32(RCV_INVALID_DATA);
+            } else {
+                unsafe { guest_write(buffer, &message) };
+                regs.set_ret_u32(0);
+            }
+            return;
+        }
+        if env.exit_requested() {
+            regs.set_ret_u32(RCV_INTERRUPTED);
+            return;
+        }
+        let poll = Duration::from_millis(5);
+        let wait = deadline.map_or(poll, |end| {
+            end.saturating_duration_since(std::time::Instant::now()).min(poll)
+        });
+        if wait.is_zero() {
+            regs.set_ret_u32(RCV_TIMED_OUT);
+            return;
+        }
+        let lock = env.lock.clone();
+        let depth = lock.release_all();
+        std::thread::sleep(wait);
+        lock.reacquire(depth);
+    }
 }
 
 /// `mach_port_t mach_thread_self(void)`
@@ -11680,6 +11949,7 @@ pub fn register(table: &mut Vec<(&'static str, HostFn)>) {
     table.push(("getpwnam", s_getpwnam));
     table.push(("getpwuid", s_getpwuid));
     table.push(("setlocale", s_setlocale));
+    table.push(("localeconv", s_localeconv));
     table.push(("newlocale", s_newlocale));
     table.push(("freelocale", s_freelocale));
     table.push(("getopt", s_getopt));
@@ -11754,6 +12024,11 @@ pub fn register(table: &mut Vec<(&'static str, HostFn)>) {
     table.push(("perror", s_perror));
     table.push(("pipe", s_pipe));
     table.push(("poll", s_poll));
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    {
+        table.push(("kqueue", kqueue::s_kqueue));
+        table.push(("kevent", kqueue::s_kevent));
+    }
     table.push(("posix_memalign", s_posix_memalign));
     table.push(("printf", s_printf));
     table.push(("pthread_kill", s_pthread_kill));
@@ -12039,14 +12314,14 @@ pub fn register(table: &mut Vec<(&'static str, HostFn)>) {
     table.push(("mach_port_mod_refs", s_asl_noop));
     table.push(("mach_port_construct", s_asl_noop));
     table.push(("mach_port_destruct", s_asl_noop));
-    table.push(("mach_msg", s_asl_noop));
+    table.push(("mach_msg", s_mach_msg));
     table.push(("semaphore_create", s_semaphore_create));
-    table.push(("semaphore_destroy", s_asl_noop));
-    table.push(("semaphore_signal", s_asl_noop));
-    table.push(("semaphore_signal_all", s_asl_noop));
-    table.push(("semaphore_wait", s_asl_noop));
-    table.push(("semaphore_timedwait", s_asl_noop));
-    table.push(("semaphore_wait_signal", s_asl_noop));
+    table.push(("semaphore_destroy", s_semaphore_destroy));
+    table.push(("semaphore_signal", s_semaphore_signal));
+    table.push(("semaphore_signal_all", s_semaphore_signal_all));
+    table.push(("semaphore_wait", s_semaphore_wait));
+    table.push(("semaphore_timedwait", s_semaphore_timedwait));
+    table.push(("semaphore_wait_signal", s_semaphore_wait_signal));
     table.push(("sigaltstack", s_asl_noop));
     table.push(("backtrace", s_asl_noop));
     table.push(("backtrace_symbols", s_asl_noop));
@@ -12061,8 +12336,6 @@ pub fn register(table: &mut Vec<(&'static str, HostFn)>) {
     table.push(("gethostname", s_gethostname));
     network::register(table);
     table.push(("socketpair", s_unavailable_socket));
-    table.push(("sendmsg", s_unavailable_socket));
-    table.push(("recvmsg", s_unavailable_socket));
     table.push(("gai_strerror", s_gai_strerror));
     table.push(("gethostbyname", s_asl_noop));
     table.push(("gethostbyaddr", s_asl_noop));

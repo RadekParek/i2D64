@@ -392,6 +392,9 @@ macro_rules! argument {
     ($regs:ident, v, $slot:literal, $ty:ty) => {
         $regs.arg_f32($slot)
     };
+    ($regs:ident, stack, $offset:literal, $ty:ty) => {
+        (($regs.sp + $offset) as *const $ty).read_unaligned()
+    };
 }
 
 macro_rules! return_value {
@@ -404,7 +407,7 @@ macro_rules! return_value {
 }
 
 // x and v refer to the separate AArch64 integer and FP argument registers.
-// For these signatures the only spill is the ninth pointer argument.
+// Explicit stack offsets account for Darwin's packed 32-bit stack arguments.
 macro_rules! gles {
     ($(fn $name:ident($($param:ident: $ty:ty = $bank:ident $slot:literal),*) $(-> $ret:ty)?;)* ) => {
         mod driver {
@@ -482,12 +485,15 @@ gles! {
     fn glBindFramebuffer(target: u32 = x 0, framebuffer: u32 = x 1);
     fn glBindRenderbuffer(target: u32 = x 0, renderbuffer: u32 = x 1);
     fn glBindTexture(target: u32 = x 0, texture: u32 = x 1);
+    fn glBindVertexArray(array: u32 = x 0);
     fn glBlendFunc(sfactor: u32 = x 0, dfactor: u32 = x 1);
+    fn glBlendFuncSeparate(src_rgb: u32 = x 0, dst_rgb: u32 = x 1, src_alpha: u32 = x 2, dst_alpha: u32 = x 3);
     fn glBufferData(target: u32 = x 0, size: isize = x 1, data: *const c_void = x 2, usage: u32 = x 3);
     fn glBufferSubData(target: u32 = x 0, offset: isize = x 1, size: isize = x 2, data: *const c_void = x 3);
     fn glCheckFramebufferStatus(target: u32 = x 0) -> u32;
     fn glClear(mask: u32 = x 0);
     fn glClearColor(red: f32 = v 0, green: f32 = v 1, blue: f32 = v 2, alpha: f32 = v 3);
+    fn glClearDepthf(depth: f32 = v 0);
     fn glClearStencil(s: i32 = x 0);
     fn glColorMask(red: u8 = x 0, green: u8 = x 1, blue: u8 = x 2, alpha: u8 = x 3);
     fn glCompileShader(shader: u32 = x 0);
@@ -501,6 +507,7 @@ gles! {
     fn glDeleteRenderbuffers(n: i32 = x 0, renderbuffers: *const u32 = x 1);
     fn glDeleteShader(shader: u32 = x 0);
     fn glDeleteTextures(n: i32 = x 0, textures: *const u32 = x 1);
+    fn glDeleteVertexArrays(n: i32 = x 0, arrays: *const u32 = x 1);
     fn glDepthFunc(func: u32 = x 0);
     fn glDepthMask(flag: u8 = x 0);
     fn glDepthRangef(n: f32 = v 0, f: f32 = v 1);
@@ -511,12 +518,14 @@ gles! {
     fn glDrawElements(mode: u32 = x 0, count: i32 = x 1, value_type: u32 = x 2, indices: *const c_void = x 3);
     fn glEnable(cap: u32 = x 0);
     fn glEnableVertexAttribArray(index: u32 = x 0);
+    fn glFlush();
     fn glFramebufferRenderbuffer(target: u32 = x 0, attachment: u32 = x 1, renderbuffertarget: u32 = x 2, renderbuffer: u32 = x 3);
     fn glFramebufferTexture2D(target: u32 = x 0, attachment: u32 = x 1, textarget: u32 = x 2, texture: u32 = x 3, level: i32 = x 4);
     fn glGenBuffers(n: i32 = x 0, buffers: *mut u32 = x 1);
     fn glGenFramebuffers(n: i32 = x 0, framebuffers: *mut u32 = x 1);
     fn glGenRenderbuffers(n: i32 = x 0, renderbuffers: *mut u32 = x 1);
     fn glGenTextures(n: i32 = x 0, textures: *mut u32 = x 1);
+    fn glGenVertexArrays(n: i32 = x 0, arrays: *mut u32 = x 1);
     fn glGenerateMipmap(target: u32 = x 0);
     fn glGetActiveAttrib(program: u32 = x 0, index: u32 = x 1, bufSize: i32 = x 2, length: *mut i32 = x 3, size: *mut i32 = x 4, value_type: *mut u32 = x 5, name: *mut u8 = x 6);
     fn glGetActiveUniform(program: u32 = x 0, index: u32 = x 1, bufSize: i32 = x 2, length: *mut i32 = x 3, size: *mut i32 = x 4, value_type: *mut u32 = x 5, name: *mut u8 = x 6);
@@ -537,15 +546,21 @@ gles! {
     fn glReadPixels(x: i32 = x 0, y: i32 = x 1, width: i32 = x 2, height: i32 = x 3, format: u32 = x 4, value_type: u32 = x 5, pixels: *mut c_void = x 6);
     fn glReleaseShaderCompiler();
     fn glRenderbufferStorage(target: u32 = x 0, internalformat: u32 = x 1, width: i32 = x 2, height: i32 = x 3);
+    fn glRenderbufferStorageMultisample(target: u32 = x 0, samples: i32 = x 1, internalformat: u32 = x 2, width: i32 = x 3, height: i32 = x 4);
     fn glScissor(x: i32 = x 0, y: i32 = x 1, width: i32 = x 2, height: i32 = x 3);
     fn glShaderSource(shader: u32 = x 0, count: i32 = x 1, string: *const *const u8 = x 2, length: *const i32 = x 3);
     fn glStencilFunc(func: u32 = x 0, reference: i32 = x 1, mask: u32 = x 2);
+    fn glStencilFuncSeparate(face: u32 = x 0, func: u32 = x 1, reference: i32 = x 2, mask: u32 = x 3);
     fn glStencilMask(mask: u32 = x 0);
     fn glStencilOp(fail: u32 = x 0, zfail: u32 = x 1, zpass: u32 = x 2);
+    fn glStencilOpSeparate(face: u32 = x 0, fail: u32 = x 1, zfail: u32 = x 2, zpass: u32 = x 3);
     fn glTexImage2D(target: u32 = x 0, level: i32 = x 1, internalformat: i32 = x 2, width: i32 = x 3, height: i32 = x 4, border: i32 = x 5, format: u32 = x 6, value_type: u32 = x 7, pixels: *const c_void = x 8);
     fn glTexParameteri(target: u32 = x 0, pname: u32 = x 1, param: i32 = x 2);
+    fn glTexStorage2D(target: u32 = x 0, levels: i32 = x 1, internalformat: u32 = x 2, width: i32 = x 3, height: i32 = x 4);
     fn glTexSubImage2D(target: u32 = x 0, level: i32 = x 1, xoffset: i32 = x 2, yoffset: i32 = x 3, width: i32 = x 4, height: i32 = x 5, format: u32 = x 6, value_type: u32 = x 7, pixels: *const c_void = x 8);
+    fn glTexSubImage3D(target: u32 = x 0, level: i32 = x 1, xoffset: i32 = x 2, yoffset: i32 = x 3, zoffset: i32 = x 4, width: i32 = x 5, height: i32 = x 6, depth: i32 = x 7, format: u32 = stack 0, value_type: u32 = stack 4, pixels: *const c_void = stack 8);
     fn glUniform1fv(location: i32 = x 0, count: i32 = x 1, value: *const f32 = x 2);
+    fn glUniform1i(location: i32 = x 0, value: i32 = x 1);
     fn glUniform1iv(location: i32 = x 0, count: i32 = x 1, value: *const i32 = x 2);
     fn glUniform2fv(location: i32 = x 0, count: i32 = x 1, value: *const f32 = x 2);
     fn glUniform2iv(location: i32 = x 0, count: i32 = x 1, value: *const i32 = x 2);

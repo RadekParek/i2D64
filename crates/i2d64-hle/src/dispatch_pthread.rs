@@ -16,16 +16,94 @@ use i2d64_core::mem::GuestUSize;
 use i2d64_core::memory::{guest_aligned_alloc, guest_free, guest_malloc, DARWIN_EINTR, DARWIN_EINVAL};
 use i2d64_log::{log_dbg, log_once};
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[path = "pthread_native.rs"]
 pub(super) mod native;
+#[path = "libcpp_future.rs"]
+pub(super) mod future;
 
 pub struct QueuedBlock {
     pub block_or_ctx: GuestUSize,
     pub func: Option<GuestUSize>,
+}
+
+struct HeapBlock {
+    ptr: GuestUSize,
+    references: usize,
+    dispose: GuestUSize,
+}
+
+impl Drop for HeapBlock {
+    fn drop(&mut self) {
+        guest_free(i2d64_core::mem::MutPtr::from_bits(self.ptr));
+    }
+}
+
+fn copy_block(env: &mut Environment, block: GuestUSize) -> GuestUSize {
+    if let Some(copy) = crate::state(env).dispatch.heap_blocks.get_mut(&block) {
+        copy.references += 1;
+        return block;
+    }
+    let Some(stack_top) = env.threads.threads().find_map(|thread| {
+        (block >= thread.stack_base && block.saturating_add(32) <= thread.stack_top)
+            .then_some(thread.stack_top)
+    }) else {
+        return block;
+    };
+    let descriptor = unsafe { guest_read_u64(block + 24) };
+    if !env.memory.region_containing(descriptor).is_some_and(|region| {
+        region.prot & i2d64_core::memory::PROT_READ != 0 && region.contains(descriptor, 16)
+    }) {
+        return 0;
+    }
+    let size = unsafe { guest_read_u64(descriptor + 8) };
+    if !(32..=1024 * 1024).contains(&size) || size > stack_top - block {
+        return 0;
+    }
+    let flags = unsafe { guest_read_u32(block + 8) };
+    let (copy_helper, dispose) = if flags & (1 << 25) != 0
+        && env.memory.region_containing(descriptor).is_some_and(|r| r.contains(descriptor, 32))
+    {
+        unsafe { (guest_read_u64(descriptor + 16), guest_read_u64(descriptor + 24)) }
+    } else {
+        (0, 0)
+    };
+    let ptr = guest_malloc(size).to_bits();
+    if ptr == 0 {
+        return 0;
+    }
+    unsafe { std::ptr::copy_nonoverlapping(block as *const u8, ptr as *mut u8, size as usize) };
+    crate::state(env).dispatch.heap_blocks.insert(ptr, HeapBlock {
+        ptr, references: 1, dispose,
+    });
+    if copy_helper != 0 {
+        let mut args = Regs::new();
+        args.x[0] = ptr;
+        args.x[1] = block;
+        let _ = abi::call_guest_function(env, copy_helper, &mut args, &[], 0);
+    }
+    ptr
+}
+
+fn release_block(env: &mut Environment, block: GuestUSize) {
+    let blocks = &mut crate::state(env).dispatch.heap_blocks;
+    let Some(copy) = blocks.get_mut(&block) else { return };
+    copy.references -= 1;
+    if copy.references == 0 {
+        let copy = blocks.remove(&block).unwrap();
+        if copy.dispose != 0 {
+            let mut args = Regs::new();
+            args.x[0] = block;
+            let _ = abi::call_guest_function(env, copy.dispose, &mut args, &[], 0);
+        }
+    }
+}
+
+fn queued_block(env: &mut Environment, block: GuestUSize) -> QueuedBlock {
+    QueuedBlock { block_or_ctx: copy_block(env, block), func: None }
 }
 
 pub struct DispatchPthreadState {
@@ -35,6 +113,7 @@ pub struct DispatchPthreadState {
     pub main_queue_ptr: GuestUSize,
     pub global_queue_ptr: GuestUSize,
     pub main_queue_tasks: VecDeque<QueuedBlock>,
+    heap_blocks: HashMap<GuestUSize, HeapBlock>,
     /// `dispatch_set_target_queue` edges: queue -> target queue. Every
     /// async block in this runtime drains on the main queue, so the
     /// edge is recorded for introspection (and for labels) rather than
@@ -57,6 +136,10 @@ pub struct DispatchPthreadState {
     collate: GuestUSize,
     fallback_facet: GuestUSize,
     locale_classic: GuestUSize,
+    system_category: GuestUSize,
+    generic_category: GuestUSize,
+    runtime_error_vtable: GuestUSize,
+    initializers: HashMap<GuestUSize, Arc<GuardInitialization>>,
     /// Counting primitives behind `dispatch_semaphore`, `dispatch_group`
     /// and POSIX `sem_t`, keyed by the guest object address.
     sems: HashMap<u64, Arc<Latch>>,
@@ -89,6 +172,7 @@ impl DispatchPthreadState {
             main_queue_ptr: 0,
             global_queue_ptr: 0,
             main_queue_tasks: VecDeque::new(),
+            heap_blocks: HashMap::new(),
             queue_targets: HashMap::new(),
             queue_labels: HashMap::new(),
             thread_mach_ports: HashMap::new(),
@@ -102,6 +186,10 @@ impl DispatchPthreadState {
             collate: 0,
             fallback_facet: 0,
             locale_classic: 0,
+            system_category: 0,
+            generic_category: 0,
+            runtime_error_vtable: 0,
+            initializers: HashMap::new(),
             sems: HashMap::new(),
             groups: HashMap::new(),
             stream_ios: Vec::new(),
@@ -130,21 +218,27 @@ pub fn invoke_objc_block(env: &mut Environment, block_ptr: GuestUSize) {
 /// Drain any queued tasks on the main GCD queue (called on each frame tick).
 pub fn drain_main_queue(env: &mut Environment) {
     for _ in 0..32 {
-        let task = crate::state(env).dispatch.main_queue_tasks.pop_front();
-        let Some(t) = task else {
+        if !drain_one_main_task(env) {
             break;
-        };
-        if let Some(func) = t.func {
-            if func >= 0x10000 {
-                let mut regs = Regs::new();
-                regs.x[0] = t.block_or_ctx;
-                let stack_top = env.threads.current_stack_top();
-                let _ = abi::call_guest_function(env, func, &mut regs, &[], stack_top);
-            }
-        } else {
-            invoke_objc_block(env, t.block_or_ctx);
         }
     }
+}
+
+pub fn drain_one_main_task(env: &mut Environment) -> bool {
+    let Some(task) = crate::state(env).dispatch.main_queue_tasks.pop_front() else {
+        return false;
+    };
+    if let Some(func) = task.func {
+        if func >= 0x10000 {
+            let mut regs = Regs::new();
+            regs.x[0] = task.block_or_ctx;
+            let _ = abi::call_guest_function(env, func, &mut regs, &[], 0);
+        }
+    } else {
+        invoke_objc_block(env, task.block_or_ctx);
+        release_block(env, task.block_or_ctx);
+    }
+    true
 }
 
 // ---------------------------------------------------------------------------
@@ -364,10 +458,11 @@ pub fn s_dispatch_once(env: &mut Environment, regs: &mut Regs) {
         regs.set_ret_int(0);
         return;
     }
-    let val = unsafe { guest_read_u64(pred) };
-    if val == 0 {
-        unsafe { guest_write_u64(pred, !0u64) };
+    let predicate = unsafe { AtomicU64::from_ptr(pred as *mut u64) };
+    if claim_initializer(env, regs, pred, || predicate.load(Ordering::Acquire) == u64::MAX) {
         invoke_objc_block(env, block);
+        predicate.store(u64::MAX, Ordering::Release);
+        finish_initializer(env, pred);
     }
     regs.set_ret_int(0);
 }
@@ -380,15 +475,19 @@ pub fn s_dispatch_once_f(env: &mut Environment, regs: &mut Regs) {
         regs.set_ret_int(0);
         return;
     }
-    let val = unsafe { guest_read_u64(pred) };
-    if val == 0 {
-        unsafe { guest_write_u64(pred, !0u64) };
+    let predicate = unsafe { AtomicU64::from_ptr(pred as *mut u64) };
+    if claim_initializer(env, regs, pred, || predicate.load(Ordering::Acquire) == u64::MAX) {
         if func >= 0x10000 {
             let mut call_regs = Regs::new();
             call_regs.x[0] = ctx;
             let stack_top = env.threads.current_stack_top();
-            let _ = abi::call_guest_function(env, func, &mut call_regs, &[], stack_top);
+            if let Err(err) = abi::call_guest_function(env, func, &mut call_regs, &[], stack_top) {
+                finish_initializer(env, pred);
+                env.stop_with_report(&format!("dispatch_once initializer failed: {err}"), regs);
+            }
         }
+        predicate.store(u64::MAX, Ordering::Release);
+        finish_initializer(env, pred);
     }
     regs.set_ret_int(0);
 }
@@ -412,20 +511,33 @@ pub fn s_dispatch_sync_f(env: &mut Environment, regs: &mut Regs) {
 }
 
 pub fn s_dispatch_async(env: &mut Environment, regs: &mut Regs) {
-    let block = regs.arg_int(1);
+    let task = queued_block(env, regs.arg_int(1));
     crate::state(env)
         .dispatch
         .main_queue_tasks
-        .push_back(QueuedBlock {
-            block_or_ctx: block,
-            func: None,
-        });
+        .push_back(task);
     regs.set_ret_int(0);
 }
 
 pub fn s_dispatch_async_f(env: &mut Environment, regs: &mut Regs) {
+    let queue = regs.arg_int(0);
     let ctx = regs.arg_int(1);
     let func = regs.arg_int(2);
+    if queue != 0 && queue == crate::state(env).dispatch.global_queue_ptr && env.worker_session().is_some() {
+        let mut handle = 0u64;
+        let mut worker = *regs;
+        worker.x[0] = &mut handle as *mut u64 as u64;
+        worker.x[1] = 0;
+        worker.x[2] = func;
+        worker.x[3] = ctx;
+        s_pthread_create(env, &mut worker);
+        if worker.x[0] != 0 {
+            env.stop_with_report("Could not start a global dispatch queue worker", regs);
+        }
+        worker.x[0] = handle;
+        native::detach(env, &mut worker);
+        return;
+    }
     crate::state(env)
         .dispatch
         .main_queue_tasks
@@ -437,14 +549,11 @@ pub fn s_dispatch_async_f(env: &mut Environment, regs: &mut Regs) {
 }
 
 pub fn s_dispatch_after(env: &mut Environment, regs: &mut Regs) {
-    let block = regs.arg_int(2);
+    let task = queued_block(env, regs.arg_int(2));
     crate::state(env)
         .dispatch
         .main_queue_tasks
-        .push_back(QueuedBlock {
-            block_or_ctx: block,
-            func: None,
-        });
+        .push_back(task);
     regs.set_ret_int(0);
 }
 
@@ -581,7 +690,7 @@ impl Latch {
 
 struct GroupState {
     latch: Latch,
-    notifies: Mutex<Vec<u64>>,
+    notifies: Mutex<Vec<QueuedBlock>>,
 }
 
 // --- POSIX unnamed semaphores (`sem_t` is a pointer on Darwin) ----------------
@@ -781,44 +890,20 @@ pub fn s_dispatch_group_leave(env: &mut Environment, regs: &mut Regs) {
             }
         })
         .unwrap_or_default();
-    for block in drained {
-        crate::state(env)
-            .dispatch
-            .main_queue_tasks
-            .push_back(QueuedBlock {
-                block_or_ctx: block,
-                func: None,
-            });
-    }
+    crate::state(env).dispatch.main_queue_tasks.extend(drained);
     regs.set_ret_int(0);
 }
 
 pub fn s_dispatch_group_notify(env: &mut Environment, regs: &mut Regs) {
     let g = regs.arg_int(0);
-    let block = regs.arg_int(2);
-    let ready = match crate::state(env).dispatch.groups.get(&g) {
-        Some(group) => {
-            if group.latch.is_zero() {
-                true
-            } else {
-                group
-                    .notifies
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .push(block);
-                false
-            }
-        }
-        None => true,
-    };
-    if ready {
+    let task = queued_block(env, regs.arg_int(2));
+    if let Some(group) = crate::state(env).dispatch.groups.get(&g).filter(|group| !group.latch.is_zero()) {
+        group.notifies.lock().unwrap_or_else(|e| e.into_inner()).push(task);
+    } else {
         crate::state(env)
             .dispatch
             .main_queue_tasks
-            .push_back(QueuedBlock {
-                block_or_ctx: block,
-                func: None,
-            });
+            .push_back(task);
     }
     regs.set_ret_int(0);
 }
@@ -903,39 +988,33 @@ pub fn s_dispatch_retain(_env: &mut Environment, regs: &mut Regs) {
 // Objective-C Blocks
 // ---------------------------------------------------------------------------
 
-pub fn s_Block_copy(_env: &mut Environment, regs: &mut Regs) {
-    let blk = regs.arg_int(0);
-    if blk == 0 {
-        regs.set_ret_int(0);
-        return;
-    }
-    // Copy 64 bytes of stack block to heap so escaping blocks stay valid.
-    let copy = guest_malloc(64).to_bits();
-    if copy != 0 {
-        unsafe {
-            let bytes = crate::guest_read(blk, 64);
-            crate::guest_write(copy, &bytes);
-        }
-        regs.set_ret_int(copy);
-    } else {
-        regs.set_ret_int(blk);
-    }
+pub fn s_Block_copy(env: &mut Environment, regs: &mut Regs) {
+    regs.set_ret_int(copy_block(env, regs.arg_int(0)));
 }
 
-pub fn s_Block_release(_env: &mut Environment, regs: &mut Regs) {
+pub fn s_Block_release(env: &mut Environment, regs: &mut Regs) {
+    release_block(env, regs.arg_int(0));
     regs.set_ret_int(0);
 }
 
-pub fn s_Block_object_assign(_env: &mut Environment, regs: &mut Regs) {
+pub fn s_Block_object_assign(env: &mut Environment, regs: &mut Regs) {
     let dest = regs.arg_int(0);
-    let src = regs.arg_int(1);
     if dest != 0 {
-        unsafe { guest_write_u64(dest, src) };
+        let src = regs.arg_int(1);
+        let captured = if regs.arg_u32(2) & 0xf == 7 {
+            copy_block(env, src)
+        } else {
+            src
+        };
+        unsafe { guest_write_u64(dest, captured) };
     }
     regs.set_ret_int(0);
 }
 
-pub fn s_Block_object_dispose(_env: &mut Environment, regs: &mut Regs) {
+pub fn s_Block_object_dispose(env: &mut Environment, regs: &mut Regs) {
+    if regs.arg_u32(1) & 0xf == 7 {
+        release_block(env, regs.arg_int(0));
+    }
     regs.set_ret_int(0);
 }
 
@@ -982,21 +1061,21 @@ pub fn s_pthread_equal(_env: &mut Environment, regs: &mut Regs) {
 pub fn s_pthread_once(env: &mut Environment, regs: &mut Regs) {
     let once_control = regs.arg_int(0);
     let init_routine = regs.arg_int(1);
-    if once_control != 0 {
-        let state = unsafe { guest_read_u32(once_control) };
-        // Darwin's PTHREAD_ONCE_INIT contains this signature before the callback runs.
-        const DARWIN_ONCE_INIT: u32 = 0x30b1_bcba;
-        if state == DARWIN_ONCE_INIT || state == 0 {
-            unsafe { guest_write_u32(once_control, 1) };
-            if init_routine >= 0x10000 {
-                let mut call_regs = Regs::new();
-                let stack_top = env.threads.current_stack_top();
-                if let Err(err) = abi::call_guest_function(env, init_routine, &mut call_regs, &[], stack_top) {
-                    unsafe { guest_write_u32(once_control, state) };
-                    env.stop_with_report(&format!("pthread_once initializer failed: {err}"), regs);
-                }
-            }
+    if once_control == 0 || init_routine < 0x10000 {
+        regs.set_ret_i32(DARWIN_EINVAL);
+        return;
+    }
+    const DARWIN_ONCE_DONE: u64 = 0x4f4e_4345;
+    let signature = unsafe { AtomicU64::from_ptr(once_control as *mut u64) };
+    if claim_initializer(env, regs, once_control, || signature.load(Ordering::Acquire) == DARWIN_ONCE_DONE) {
+        let mut call_regs = Regs::new();
+        let stack_top = env.threads.current_stack_top();
+        if let Err(err) = abi::call_guest_function(env, init_routine, &mut call_regs, &[], stack_top) {
+            finish_initializer(env, once_control);
+            env.stop_with_report(&format!("pthread_once initializer failed: {err}"), regs);
         }
+        signature.store(DARWIN_ONCE_DONE, Ordering::Release);
+        finish_initializer(env, once_control);
     }
     regs.set_ret_int(0);
 }
@@ -1004,14 +1083,18 @@ pub fn s_pthread_once(env: &mut Environment, regs: &mut Regs) {
 /// Log a TLS event once per distinct identity. `log_once!` dedups per
 /// call *site*, which hid every key after the first - this keeps one line
 /// per (event, key, thread) so missing keys are always visible.
-fn tls_log_once(msg: String) {
+fn tls_log_once(message: std::fmt::Arguments<'_>) {
+    if !i2d64_log::debug_enabled(module_path!()) {
+        return;
+    }
     use std::collections::HashSet;
     use std::sync::{Mutex, OnceLock};
     static SEEN: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
     let seen = SEEN.get_or_init(|| Mutex::new(HashSet::new()));
     let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());
+    let msg = message.to_string();
     if seen.insert(msg.clone()) {
-        i2d64_log::log_warn!("{}", msg);
+        i2d64_log::log_dbg!("{}", msg);
     }
 }
 
@@ -1075,7 +1158,7 @@ pub fn run_thread_destructors(env: &mut Environment, handle: u64) {
         for (key, val) in doomed {
             let Some(&dtor) = tdors.get(&key) else { continue };
             if dtor >= 0x10000 {
-                tls_log_once(format!(
+                tls_log_once(format_args!(
                     "TLS destructor: key={key} dtor={dtor:#x} val={val:#x} thread={handle:#x}"
                 ));
                 let mut call = Regs::new();
@@ -1085,6 +1168,13 @@ pub fn run_thread_destructors(env: &mut Environment, handle: u64) {
             }
         }
     }
+}
+
+fn s_tlv_bootstrap(env: &mut Environment, regs: &mut Regs) {
+    let desc = regs.arg_int(0);
+    let offset = unsafe { guest_read_u64(desc + 16) };
+    let base = env.threads.current_tls_base();
+    regs.set_ret_int(if base == 0 { 0 } else { base + offset });
 }
 
 pub fn s_pthread_key_create(env: &mut Environment, regs: &mut Regs) {
@@ -1107,7 +1197,7 @@ pub fn s_pthread_key_create(env: &mut Environment, regs: &mut Regs) {
             .unwrap_or_else(|e| e.into_inner())
             .insert(key, destructor);
     }
-    tls_log_once(format!(
+    tls_log_once(format_args!(
         "TLS key_create: key={key} (out {key_ptr:#x}) dtor={destructor:#x}"
     ));
     regs.set_ret_int(0);
@@ -1126,6 +1216,11 @@ pub fn s_pthread_key_delete(env: &mut Environment, regs: &mut Regs) {
 /// `int __cxa_thread_atexit(void (*)(void*), void*, void*)` and the
 /// `_impl` spelling: register a C++ `thread_local` destructor for the
 /// calling thread.
+fn s_tlv_atexit(env: &mut Environment, regs: &mut Regs) {
+    regs.x[2] = 0;
+    s_cxa_thread_atexit(env, regs);
+}
+
 pub fn s_cxa_thread_atexit(env: &mut Environment, regs: &mut Regs) {
     let (dtor, obj, dso) = (regs.arg_int(0), regs.arg_int(1), regs.arg_int(2));
     if dtor >= 0x10000 {
@@ -1280,7 +1375,7 @@ pub fn s_pthread_setspecific(env: &mut Environment, regs: &mut Regs) {
     let val = regs.arg_int(1);
     let thread = pthread_handle(env);
     crate::state(env).dispatch.tls_values.insert((thread, key), val);
-    tls_log_once(format!("TLS set: key={key} ptr={val:#x} thread={thread:#x}"));
+    tls_log_once(format_args!("TLS set: key={key} ptr={val:#x} thread={thread:#x}"));
     regs.set_ret_int(0);
 }
 
@@ -1295,7 +1390,7 @@ pub fn s_pthread_getspecific(env: &mut Environment, regs: &mut Regs) {
         .unwrap_or(0);
     // One line per (key, thread): misses are the classic pre-abort
     // signature, hits tell us which key each accessor reads.
-    tls_log_once(format!(
+    tls_log_once(format_args!(
         "TLS get: key={key} thread={thread:#x} -> {:#x}",
         val
     ));
@@ -1946,6 +2041,14 @@ pub fn s_dlerror(_env: &mut Environment, regs: &mut Regs) {
 // ---------------------------------------------------------------------------
 
 fn s_libcpp_sort_u64(env: &mut Environment, regs: &mut Regs) {
+    libcpp_sort::<u64>(env, regs);
+}
+
+fn s_libcpp_sort_u32(env: &mut Environment, regs: &mut Regs) {
+    libcpp_sort::<u32>(env, regs);
+}
+
+fn libcpp_sort<T: Ord>(env: &mut Environment, regs: &mut Regs) {
     let (first, last) = (regs.x[0], regs.x[1]);
     if first == last {
         return;
@@ -1953,12 +2056,13 @@ fn s_libcpp_sort_u64(env: &mut Environment, regs: &mut Regs) {
     let Some(bytes) = last.checked_sub(first) else {
         env.stop_with_report("libc++ sort received a reversed range", regs);
     };
-    if first == 0 || first % 8 != 0 || bytes % 8 != 0 || bytes > isize::MAX as u64 {
-        env.stop_with_report("libc++ sort received an invalid uint64 range", regs);
+    let width = std::mem::size_of::<T>() as u64;
+    if first == 0 || first % width != 0 || bytes % width != 0 || bytes > isize::MAX as u64 {
+        env.stop_with_report("libc++ sort received an invalid integer range", regs);
     }
     // SAFETY: libc++ passes a contiguous writable range and a stateless
-    // std::__less<unsigned long long> comparator.
-    let values = unsafe { std::slice::from_raw_parts_mut(first as *mut u64, (bytes / 8) as usize) };
+    // std::__less comparator for T.
+    let values = unsafe { std::slice::from_raw_parts_mut(first as *mut T, (bytes / width) as usize) };
     values.sort_unstable();
 }
 
@@ -2099,133 +2203,19 @@ pub fn s_cxa_throw(env: &mut Environment, regs: &mut Regs) {
         object,
         env.symbolicate(regs.guest_lr).unwrap_or_default()
     );
-    // Evidence: dump the exception object's own bytes and follow every
-    // embedded pointer. AB SW2's ParseError = {vptr, string template,
-    // i32 line, char* input, char reason[16], ...}: the parse input is a
-    // HEAP POINTER inside the object and can hold arbitrary binary, so
-    // pointers are followed and bytes are printed escaped (never an
-    // is_ascii filter - that hid the input all along).
-    unsafe fn dump_esc_err(label: &str, ptr: u64, len: usize) {
-        if ptr < 0x10000 || !i2d64_core::mem::is_valid_guest_ptr(ptr) {
-            return;
-        }
-        let data = crate::guest_read(ptr, len);
-        let mut esc = String::new();
-        for b in &data {
-            match b {
-                b'\n' => esc.push_str("\\n"),
-                b'\r' => esc.push_str("\\r"),
-                b'\t' => esc.push_str("\\t"),
-                b'"' => esc.push_str("\\\""),
-                b'\\' => esc.push_str("\\\\"),
-                0x20..=0x7e => esc.push(*b as char),
-                _ => esc.push_str(&format!("\\x{b:02x}")),
-            }
-        }
-        i2d64_log::log_error!("exception {label} @{ptr:#x} [{len}] = \"{esc}\"");
-    }
-    unsafe fn dump_esc(label: &str, ptr: u64, len: usize) {
-        if ptr < 0x10000 || !i2d64_core::mem::is_valid_guest_ptr(ptr) {
-            return;
-        }
-        let data = crate::guest_read(ptr, len);
-        let mut esc = String::new();
-        for b in &data {
-            match b {
-                b'\n' => esc.push_str("\\n"),
-                b'\r' => esc.push_str("\\r"),
-                b'\t' => esc.push_str("\\t"),
-                b'"' => esc.push_str("\\\""),
-                b'\\' => esc.push_str("\\\\"),
-                0x20..=0x7e => esc.push(*b as char),
-                _ => esc.push_str(&format!("\\x{b:02x}")),
-            }
-        }
-        i2d64_log::log_warn!("{label} @{ptr:#x} [{len}] = \"{esc}\"");
-    }
-    unsafe {
-        if i2d64_core::mem::is_valid_guest_ptr(object) {
-            let raw = crate::guest_read(object, 192);
-            // Per-slot adaptive dump. Compact on purpose: the report
-            // trims long warning lists, so pointers get their own ERROR
-            // lines (they survive) and scalar words share one summary.
-            // AB SW2 ParseError layout: {vptr, string@8, i32 line@32,
-            // char* input@40, char reason[16]@48} - the input pointer is
-            // dumped with 256 bytes first, escaped, never ASCII-filtered.
-            for (label, ptr) in [("obj+40(input)", u64::from_le_bytes(raw[40..48].try_into().unwrap())),
-                                 ("obj+8", u64::from_le_bytes(raw[8..16].try_into().unwrap()))] {
-                if ptr > 0x10000 && i2d64_core::mem::is_valid_guest_ptr(ptr) {
-                    dump_esc_err(label, ptr, 256);
-                }
-            }
-            let mut scalars = String::new();
-            for slot in (0..192).step_by(8) {
-                let word = u64::from_le_bytes(raw[slot..slot + 8].try_into().unwrap());
-                if word == 0 {
-                    continue;
-                }
-                if word > 0x10000 && i2d64_core::mem::is_valid_guest_ptr(word) {
-                    dump_esc_err(&format!("obj+{slot}"), word, 96);
-                    let inner = crate::guest_read(word, 8);
-                    if inner.len() == 8 {
-                        let p2 = u64::from_le_bytes(inner.try_into().unwrap());
-                        if p2 > 0x10000 && p2 != word && i2d64_core::mem::is_valid_guest_ptr(p2) {
-                            dump_esc_err(&format!("obj+{slot}->*{p2:#x}"), p2, 96);
-                        }
-                    }
-                } else if scalars.len() < 200 {
-                    scalars.push_str(&format!("+{slot}={word:#x} "));
-                }
-            }
-            if !scalars.is_empty() {
-                i2d64_log::log_warn!("exception scalars: {}", scalars.trim_end());
-            }
-            // Known string slots (libc++ alt layout: long iff byte23 bit7).
-            for slot in [8usize, 32, 56, 80] {
-                let bytes = &raw[slot..slot + 24];
-                let is_long = bytes[23] & 0x80 != 0;
-                let (content, len) = if is_long {
-                    let ptr = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
-                    let size = u64::from_le_bytes(bytes[8..16].try_into().unwrap()) as usize;
-                    let size = size.min(512);
-                    if i2d64_core::mem::is_valid_guest_ptr(ptr) && size > 0 {
-                        (crate::guest_read(ptr, size), size)
-                    } else {
-                        (Vec::new(), 0)
-                    }
-                } else {
-                    let size = (bytes[23] >> 1) as usize;
-                    let size = size.min(23);
-                    (bytes[..size].to_vec(), size)
-                };
-                if len == 0 {
-                    continue;
-                }
-                let mut esc = String::new();
-                for b in &content {
-                    match b {
-                        b'\n' => esc.push_str("\\n"),
-                        b'\r' => esc.push_str("\\r"),
-                        b'\t' => esc.push_str("\\t"),
-                        b'"' => esc.push_str("\\\""),
-                        b'\\' => esc.push_str("\\\\"),
-                        0x20..=0x7e => esc.push(*b as char),
-                        _ => esc.push_str(&format!("\\x{b:02x}")),
-                    }
-                }
-                i2d64_log::log_warn!(
-                    "exception string @+{} ({}): \"{}\"",
-                    slot,
-                    if is_long { "long" } else { "short" },
-                    esc
-                );
-            }
-        }
-    }
     env.stop_with_report(
         &format!("guest threw a C++ exception: {what}"),
         regs,
     );
+}
+
+fn s_exception_ptr_copy(_env: &mut Environment, regs: &mut Regs) {
+    unsafe { guest_write_u64(regs.x[0], guest_read_u64(regs.x[1])) };
+}
+
+fn s_current_exception(_env: &mut Environment, regs: &mut Regs) {
+    // __cxa_throw stops the guest, so execution never has an active catch.
+    unsafe { guest_write_u64(regs.x[8], 0) };
 }
 
 /// `std::type_info::name()` of an Itanium-ABI type_info object.
@@ -2236,7 +2226,7 @@ unsafe fn cxa_type_name(env: &Environment, typeinfo: GuestUSize) -> Option<Strin
     if typeinfo == 0 {
         return None;
     }
-    let name_ptr = guest_read_u64(typeinfo.wrapping_add(8));
+    let name_ptr = guest_read_u64(typeinfo.wrapping_add(8)) & !(1 << 63);
     if name_ptr == 0 {
         return None;
     }
@@ -2245,81 +2235,68 @@ unsafe fn cxa_type_name(env: &Environment, typeinfo: GuestUSize) -> Option<Strin
 
 /// Guard variables whose static initializer is currently running, with
 /// the owning guest thread (serialized cross-thread init: losers wait).
-fn guard_owners() -> &'static std::sync::Mutex<std::collections::HashMap<u64, u64>> {
-    static TABLE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<u64, u64>>> =
-        std::sync::OnceLock::new();
-    TABLE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+struct GuardInitialization {
+    owner: std::thread::ThreadId,
+    done: Mutex<bool>,
+    ready: Condvar,
+}
+
+// Guest initialization callbacks may release the environment lock. Keep their
+// state pending until they complete so another guest thread cannot proceed early.
+fn claim_initializer(env: &mut Environment, regs: &Regs, address: GuestUSize, is_done: impl Fn() -> bool) -> bool {
+    let owner = std::thread::current().id();
+    loop {
+        if is_done() {
+            return false;
+        }
+        let initializers = &mut crate::state(env).dispatch.initializers;
+        let Some(initializer) = initializers.get(&address).cloned() else {
+            initializers.insert(address, Arc::new(GuardInitialization {
+                owner,
+                done: Mutex::new(false),
+                ready: Condvar::new(),
+            }));
+            return true;
+        };
+        if initializer.owner == owner {
+            env.stop_with_report("Recursive initialization", regs);
+        }
+        let lock = env.lock.clone();
+        let depth = lock.release_all();
+        let done = initializer.done.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = initializer.ready.wait_timeout_while(done, Duration::from_millis(100), |done| !*done);
+        lock.reacquire(depth);
+        if env.exit_requested() {
+            env.stop_with_report("Guest stopped during initialization", regs);
+        }
+    }
+}
+
+fn finish_initializer(env: &mut Environment, address: GuestUSize) {
+    if let Some(initializer) = crate::state(env).dispatch.initializers.remove(&address) {
+        *initializer.done.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        initializer.ready.notify_all();
+    }
 }
 
 pub fn s_cxa_guard_acquire(env: &mut Environment, regs: &mut Regs) {
     let guard = regs.arg_int(0);
-    if guard == 0 {
-        regs.set_ret_int(0);
-        return;
-    }
-    if unsafe { *(guard as *const u8) } != 0 {
-        regs.set_ret_int(0);
-        return;
-    }
-    let me = i2d64_core::thread::current_guest_thread_id();
-    for _ in 0..100_000 {
-        let won = {
-            let mut owners = guard_owners().lock().unwrap_or_else(|e| e.into_inner());
-            match owners.get(&guard) {
-                Some(&holder) if holder != me => None, // another thread inits
-                Some(&_) => Some(true),                // re-entrant: let it run
-                None => {
-                    owners.insert(guard, me);
-                    Some(true)
-                }
-            }
-        };
-        match won {
-            Some(true) => {
-                regs.set_ret_int(1);
-                return;
-            }
-            Some(false) => unreachable!(),
-            None => {
-                // Wait for the initializer to finish.
-                std::thread::yield_now();
-                if unsafe { *(guard as *const u8) } != 0 {
-                    guard_owners()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .remove(&guard);
-                    regs.set_ret_int(0);
-                    return;
-                }
-            }
-        }
-    }
-    // Deadlock-avoiding fallback: run the initializer ourselves.
-    i2d64_log::log_warn!("cxa_guard_acquire({guard:#x}): initializer never finished; running it anyway");
-    regs.set_ret_int(1);
+    let acquired = guard != 0 && claim_initializer(env, regs, guard, || {
+        unsafe { AtomicU8::from_ptr(guard as *mut u8) }.load(Ordering::Acquire) != 0
+    });
+    regs.set_ret_bool(acquired);
 }
 
-pub fn s_cxa_guard_release(_env: &mut Environment, regs: &mut Regs) {
+pub fn s_cxa_guard_release(env: &mut Environment, regs: &mut Regs) {
     let guard = regs.arg_int(0);
     if guard != 0 {
-        unsafe { *(guard as *mut u8) = 1 };
-        guard_owners()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&guard);
+        unsafe { AtomicU8::from_ptr(guard as *mut u8) }.store(1, Ordering::Release);
+        finish_initializer(env, guard);
     }
-    regs.set_ret_int(0);
 }
 
-pub fn s_cxa_guard_abort(_env: &mut Environment, regs: &mut Regs) {
-    let guard = regs.arg_int(0);
-    if guard != 0 {
-        guard_owners()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&guard);
-    }
-    regs.set_ret_int(0);
+pub fn s_cxa_guard_abort(env: &mut Environment, regs: &mut Regs) {
+    finish_initializer(env, regs.arg_int(0));
 }
 
 pub fn s_cxa_allocate_exception(_env: &mut Environment, regs: &mut Regs) {
@@ -2378,6 +2355,15 @@ unsafe fn libcpp_string_write_bytes(this: GuestUSize, bytes: &[u8], min_cap: usi
             return;
         }
     }
+    unsafe { libcpp_string_construct(this, bytes, min_cap) };
+}
+
+/// Initialize a string in storage that may contain a previous object's bytes.
+unsafe fn libcpp_string_construct(this: GuestUSize, bytes: &[u8], min_cap: usize) {
+    if this < 0x10000 {
+        return;
+    }
+    let len = bytes.len();
     if len <= 22 && min_cap <= 22 {
         unsafe {
             crate::guest_zero(this, 24);
@@ -2403,6 +2389,51 @@ unsafe fn libcpp_string_write_bytes(this: GuestUSize, bytes: &[u8], min_cap: usi
     }
 }
 
+fn s_libcpp_string_grow_by(env: &mut Environment, regs: &mut Regs) {
+    let [this, old_capacity, extra_capacity, old_size, prefix, removed, inserted] =
+        [regs.x[0], regs.x[1], regs.x[2], regs.x[3], regs.x[4], regs.x[5], regs.x[6]];
+    let Some(suffix) = old_size.checked_sub(prefix).and_then(|n| n.checked_sub(removed)) else {
+        env.stop_with_report("Invalid libc++ string replacement range", regs);
+    };
+    let Some(capacity) = old_capacity
+        .checked_add(extra_capacity)
+        .map(|required| required.max(old_capacity.saturating_mul(2)))
+        .and_then(|capacity| capacity.checked_add(16))
+        .map(|capacity| capacity & !15)
+    else {
+        env.stop_with_report("libc++ string capacity overflow", regs);
+    };
+    if old_size > old_capacity
+        || prefix.checked_add(inserted).and_then(|n| n.checked_add(suffix)).is_none_or(|n| n >= capacity)
+    {
+        env.stop_with_report("Invalid libc++ string growth size", regs);
+    }
+    let buffer = guest_malloc(capacity).to_bits();
+    if buffer == 0 {
+        env.stop_with_report("Could not grow a libc++ string", regs);
+    }
+    unsafe {
+        let long = guest_read_u64(this + 16) >> 63 != 0;
+        let old = if long { guest_read_u64(this) } else { this };
+        if prefix != 0 {
+            std::ptr::copy_nonoverlapping(old as *const u8, buffer as *mut u8, prefix as usize);
+        }
+        if suffix != 0 {
+            std::ptr::copy_nonoverlapping(
+                (old + prefix + removed) as *const u8,
+                (buffer + prefix + inserted) as *mut u8,
+                suffix as usize,
+            );
+        }
+        if long {
+            guest_free(i2d64_core::mem::MutVoidPtr::from_bits(old));
+        }
+        // The caller fills the gap, updates the size and terminates the string.
+        guest_write_u64(this, buffer);
+        guest_write_u64(this + 16, capacity | (1 << 63));
+    }
+}
+
 /// `std::__1::basic_string<char>::__init(char const*, unsigned long)`
 pub fn s_libcpp_string_init_pkcm(_env: &mut Environment, regs: &mut Regs) {
     let this = regs.arg_int(0);
@@ -2413,7 +2444,7 @@ pub fn s_libcpp_string_init_pkcm(_env: &mut Environment, regs: &mut Regs) {
     } else {
         Vec::new()
     };
-    unsafe { libcpp_string_write_bytes(this, &bytes, sz) };
+    unsafe { libcpp_string_construct(this, &bytes, sz) };
     regs.set_ret_int(this);
 }
 
@@ -2428,7 +2459,7 @@ pub fn s_libcpp_string_init_pkcmm(_env: &mut Environment, regs: &mut Regs) {
     } else {
         Vec::new()
     };
-    unsafe { libcpp_string_write_bytes(this, &bytes, reserve.max(sz)) };
+    unsafe { libcpp_string_construct(this, &bytes, reserve.max(sz)) };
     regs.set_ret_int(this);
 }
 
@@ -2438,11 +2469,28 @@ pub fn s_libcpp_string_init_mc(_env: &mut Environment, regs: &mut Regs) {
     let n = (regs.arg_int(1) as usize).min(16 * 1024 * 1024);
     let ch = (regs.arg_int(2) & 0xff) as u8;
     let bytes = vec![ch; n];
+    unsafe { libcpp_string_construct(this, &bytes, n) };
+    regs.set_ret_int(this);
+}
+
+pub fn s_libcpp_string_assign_mc(_env: &mut Environment, regs: &mut Regs) {
+    let this = regs.arg_int(0);
+    let n = (regs.arg_int(1) as usize).min(16 * 1024 * 1024);
+    let ch = (regs.arg_int(2) & 0xff) as u8;
+    let bytes = vec![ch; n];
     unsafe { libcpp_string_write_bytes(this, &bytes, n) };
     regs.set_ret_int(this);
 }
 
-/// `std::__1::basic_string<char>::basic_string(basic_string const&)` and `operator=(basic_string const&)`
+/// `std::__1::basic_string<char>::basic_string(basic_string const&)`
+fn s_libcpp_string_copy_ctor(_env: &mut Environment, regs: &mut Regs) {
+    let this = regs.arg_int(0);
+    let bytes = unsafe { libcpp_string_read_bytes(regs.arg_int(1)) };
+    unsafe { libcpp_string_construct(this, &bytes, bytes.len()) };
+    regs.set_ret_int(this);
+}
+
+/// `std::__1::basic_string<char>::operator=(basic_string const&)`
 pub fn s_libcpp_string_copy(_env: &mut Environment, regs: &mut Regs) {
     let this = regs.arg_int(0);
     let other = regs.arg_int(1);
@@ -2464,7 +2512,7 @@ pub fn s_libcpp_string_substr_ctor(_env: &mut Environment, regs: &mut Regs) {
     } else {
         &[][..]
     };
-    unsafe { libcpp_string_write_bytes(this, slice, slice.len()) };
+    unsafe { libcpp_string_construct(this, slice, slice.len()) };
     regs.set_ret_int(this);
 }
 
@@ -2486,9 +2534,26 @@ pub fn s_libcpp_string_assign_pkc(_env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(this);
 }
 
+pub fn s_libcpp_string_ctor_pkc(_env: &mut Environment, regs: &mut Regs) {
+    let this = regs.arg_int(0);
+    let s_ptr = regs.arg_int(1);
+    let s = unsafe { crate::guest_string(s_ptr) }.unwrap_or_default();
+    unsafe { libcpp_string_construct(this, s.as_bytes(), s.len()) };
+    regs.set_ret_int(this);
+}
+
 /// `std::__1::basic_string<char>::assign(char const*, unsigned long)`
-pub fn s_libcpp_string_assign_pkcm(env: &mut Environment, regs: &mut Regs) {
-    s_libcpp_string_init_pkcm(env, regs);
+pub fn s_libcpp_string_assign_pkcm(_env: &mut Environment, regs: &mut Regs) {
+    let this = regs.arg_int(0);
+    let s_ptr = regs.arg_int(1);
+    let sz = (regs.arg_int(2) as usize).min(16 * 1024 * 1024);
+    let bytes = if s_ptr >= 0x10000 && sz > 0 {
+        unsafe { std::slice::from_raw_parts(s_ptr as *const u8, sz).to_vec() }
+    } else {
+        Vec::new()
+    };
+    unsafe { libcpp_string_write_bytes(this, &bytes, sz) };
+    regs.set_ret_int(this);
 }
 
 /// `std::__1::basic_string<char>::append(char const*)`
@@ -2862,7 +2927,7 @@ pub fn s_libcpp_string_substr_m(_env: &mut Environment, regs: &mut Regs) {
     } else {
         i2d64_core::memory::guest_malloc(24).to_bits()
     };
-    unsafe { libcpp_string_write_bytes(dst, bytes, 0) };
+    unsafe { libcpp_string_construct(dst, bytes, 0) };
     regs.set_ret_int(dst);
 }
 
@@ -3013,8 +3078,20 @@ pub fn s_libcpp_string_append_substr(_env: &mut Environment, regs: &mut Regs) {
 }
 
 /// `std::__1::basic_string<char>::assign(basic_string const&, unsigned long, unsigned long)`
-pub fn s_libcpp_string_assign_substr(env: &mut Environment, regs: &mut Regs) {
-    s_libcpp_string_substr_ctor(env, regs);
+pub fn s_libcpp_string_assign_substr(_env: &mut Environment, regs: &mut Regs) {
+    let this = regs.arg_int(0);
+    let other = regs.arg_int(1);
+    let pos = regs.arg_int(2) as usize;
+    let n = regs.arg_int(3) as usize;
+    let bytes = unsafe { libcpp_string_read_bytes(other) };
+    let slice = if pos < bytes.len() {
+        let end = pos.saturating_add(n).min(bytes.len());
+        &bytes[pos..end]
+    } else {
+        &[][..]
+    };
+    unsafe { libcpp_string_write_bytes(this, slice, slice.len()) };
+    regs.set_ret_int(this);
 }
 
 /// `std::__1::basic_string<char>::insert(unsigned long, basic_string const&)`
@@ -3200,7 +3277,7 @@ pub fn s_libcpp_string_substr(_env: &mut Environment, regs: &mut Regs) {
         &[][..]
     };
     let dst = if sret >= 0x10000 { sret } else { guest_malloc(24).to_bits() };
-    unsafe { libcpp_string_write_bytes(dst, slice, slice.len()) };
+    unsafe { libcpp_string_construct(dst, slice, slice.len()) };
     regs.set_ret_int(dst);
 }
 
@@ -3244,7 +3321,7 @@ pub fn s_libcpp_to_string_signed(_env: &mut Environment, regs: &mut Regs) {
     let val = regs.arg_i64(0);
     let s = val.to_string();
     let dst = if sret >= 0x10000 { sret } else { guest_malloc(24).to_bits() };
-    unsafe { libcpp_string_write_bytes(dst, s.as_bytes(), s.len()) };
+    unsafe { libcpp_string_construct(dst, s.as_bytes(), s.len()) };
     regs.set_ret_int(dst);
 }
 
@@ -3254,7 +3331,7 @@ pub fn s_libcpp_to_string_unsigned(_env: &mut Environment, regs: &mut Regs) {
     let val = regs.arg_int(0);
     let s = val.to_string();
     let dst = if sret >= 0x10000 { sret } else { guest_malloc(24).to_bits() };
-    unsafe { libcpp_string_write_bytes(dst, s.as_bytes(), s.len()) };
+    unsafe { libcpp_string_construct(dst, s.as_bytes(), s.len()) };
     regs.set_ret_int(dst);
 }
 
@@ -3264,7 +3341,7 @@ pub fn s_libcpp_to_string_float(_env: &mut Environment, regs: &mut Regs) {
     let val = regs.arg_f64(0);
     let s = format!("{val:.6}");
     let dst = if sret >= 0x10000 { sret } else { guest_malloc(24).to_bits() };
-    unsafe { libcpp_string_write_bytes(dst, s.as_bytes(), s.len()) };
+    unsafe { libcpp_string_construct(dst, s.as_bytes(), s.len()) };
     regs.set_ret_int(dst);
 }
 
@@ -3471,7 +3548,7 @@ fn s_libcpp_locale_ne(_env: &mut Environment, regs: &mut Regs) {
 /// `object_size + 16` (two Itanium ABI metadata words precede the
 /// virtual functions), stub entry per slot, then `table_size` bytes of
 /// trailing facet data (`ctype::classic_table`). Returns (object, table).
-fn build_facet(
+fn build_libcpp_object(
     env: &mut Environment,
     regs: &mut Regs,
     vtable_symbols: &[&str],
@@ -3481,7 +3558,7 @@ fn build_facet(
     let mut slots = Vec::with_capacity(vtable_symbols.len());
     for symbol in vtable_symbols {
         let Some(stub) = env.dyld.lookup(symbol).and_then(|index| env.host_stub_for_index(index)) else {
-            env.stop_with_report("Could not allocate the libc++ facet vtable stubs", regs);
+            env.stop_with_report("Could not allocate libc++ vtable stubs", regs);
         };
         slots.push(stub);
     }
@@ -3489,15 +3566,183 @@ fn build_facet(
     let table_offset = vtable_offset + (slots.len() as u64) * 8;
     let facet = guest_malloc(table_offset + table_size).to_bits();
     if facet == 0 {
-        env.stop_with_report("Could not allocate the libc++ character facet", regs);
+        env.stop_with_report("Could not allocate a libc++ object", regs);
     }
     unsafe {
         guest_write_u64(facet, facet + vtable_offset);
+        guest_write_u64(facet + object_size, 0);
+        guest_write_u64(facet + object_size + 8, 0);
         for (i, stub) in slots.into_iter().enumerate() {
             guest_write_u64(facet + vtable_offset + (i as u64) * 8, stub);
         }
     }
     (facet, facet + table_offset)
+}
+
+const ERROR_CATEGORY_VTABLE: &[&str] = &[
+    "_ZNSt3__114error_categoryD1Ev",
+    "_ZNSt3__114error_categoryD0Ev",
+    "i2d64_error_category_name",
+    "i2d64_error_category_message",
+    "_ZNKSt3__114error_category23default_error_conditionEi",
+    "_ZNKSt3__114error_category10equivalentEiRKNS_15error_conditionE",
+    "_ZNKSt3__114error_category10equivalentERKNS_10error_codeEi",
+];
+
+const RUNTIME_ERROR_VTABLE: &[&str] = &[
+    "_ZNSt13runtime_errorD1Ev",
+    "_ZNSt13runtime_errorD0Ev",
+    "_ZNKSt13runtime_error4whatEv",
+];
+// libc++abi stores a pointer to the message after three words of metadata.
+const EXCEPTION_STRING_HEADER: u64 = 24;
+
+fn init_runtime_error(env: &mut Environment, regs: &mut Regs, message: GuestUSize) {
+    let mut vtable = crate::state(env).dispatch.runtime_error_vtable;
+    if vtable == 0 {
+        let (object, _) = build_libcpp_object(env, regs, RUNTIME_ERROR_VTABLE, 8, 0);
+        vtable = unsafe { guest_read_u64(object) };
+        crate::state(env).dispatch.runtime_error_vtable = vtable;
+    }
+    unsafe {
+        guest_write_u64(regs.x[0], vtable);
+        guest_write_u64(regs.x[0] + 8, message);
+    }
+}
+
+fn s_runtime_error_cstr(env: &mut Environment, regs: &mut Regs) {
+    let message = crate::guest_cstring(env, regs.x[1]).unwrap_or_default();
+    let length = message.len() as u64;
+    let header = guest_malloc(EXCEPTION_STRING_HEADER + length + 1).to_bits();
+    if header == 0 {
+        env.stop_with_report("Could not allocate a libc++ exception message", regs);
+    }
+    let text = header + EXCEPTION_STRING_HEADER;
+    unsafe {
+        guest_write_u64(header, length);
+        guest_write_u64(header + 8, length);
+        guest_write_u64(header + 16, 0);
+        crate::guest_write_string(text, &message);
+    }
+    init_runtime_error(env, regs, text);
+}
+
+fn s_runtime_error_copy(env: &mut Environment, regs: &mut Regs) {
+    let message = unsafe { guest_read_u64(regs.x[1] + 8) };
+    if message != 0 {
+        unsafe {
+            let count = message - 8;
+            guest_write_u32(count, guest_read_u32(count) + 1);
+        }
+    }
+    init_runtime_error(env, regs, message);
+}
+
+fn s_runtime_error_what(_env: &mut Environment, regs: &mut Regs) {
+    regs.x[0] = unsafe { guest_read_u64(regs.x[0] + 8) };
+}
+
+fn s_runtime_error_destroy(_env: &mut Environment, regs: &mut Regs) {
+    let message = unsafe { guest_read_u64(regs.x[0] + 8) };
+    if message != 0 {
+        unsafe {
+            let count = guest_read_u32(message - 8);
+            if count == 0 {
+                guest_free(i2d64_core::mem::MutVoidPtr::from_bits(message - EXCEPTION_STRING_HEADER));
+            } else {
+                guest_write_u32(message - 8, count - 1);
+            }
+        }
+    }
+}
+
+fn s_runtime_error_delete(env: &mut Environment, regs: &mut Regs) {
+    s_runtime_error_destroy(env, regs);
+    guest_free(i2d64_core::mem::MutVoidPtr::from_bits(regs.x[0]));
+}
+
+fn libcpp_error_category(env: &mut Environment, regs: &mut Regs, system: bool) -> GuestUSize {
+    let dispatch = &crate::state(env).dispatch;
+    let cached = if system { dispatch.system_category } else { dispatch.generic_category };
+    if cached != 0 {
+        return cached;
+    }
+    let (category, _) = build_libcpp_object(env, regs, ERROR_CATEGORY_VTABLE, 16, 0);
+    let name = guest_strdup(if system { "system" } else { "generic" });
+    unsafe { guest_write_u64(category + 8, name) };
+    let dispatch = &mut crate::state(env).dispatch;
+    if system {
+        dispatch.system_category = category;
+    } else {
+        dispatch.generic_category = category;
+    }
+    category
+}
+
+fn s_system_category(env: &mut Environment, regs: &mut Regs) {
+    regs.x[0] = libcpp_error_category(env, regs, true);
+}
+
+fn s_generic_category(env: &mut Environment, regs: &mut Regs) {
+    regs.x[0] = libcpp_error_category(env, regs, false);
+}
+
+fn s_error_category_name(_env: &mut Environment, regs: &mut Regs) {
+    regs.x[0] = unsafe { guest_read_u64(regs.x[0] + 8) };
+}
+
+fn s_error_category_message(_env: &mut Environment, regs: &mut Regs) {
+    let message = crate::libc::darwin_strerror(regs.x[1] as i32);
+    unsafe { libcpp_string_construct(regs.x[8], message.as_bytes(), 0) };
+}
+
+fn s_error_code_message(env: &mut Environment, regs: &mut Regs) {
+    // error_code contains a signed int followed by its error_category pointer.
+    let value = unsafe { guest_read_u32(regs.x[0]) };
+    let category = unsafe { guest_read_u64(regs.x[0] + 8) };
+    if category == 0 {
+        env.stop_with_report("libc++ error_code has no error category", regs);
+    }
+    let method = unsafe { guest_read_u64(guest_read_u64(category) + 24) };
+    let mut args = *regs;
+    args.x[0] = category;
+    args.x[1] = value.into();
+    if let Err(err) = abi::call_guest_function(env, method, &mut args, &[], 0) {
+        env.stop_with_report(&format!("libc++ error_category::message failed: {err}"), regs);
+    }
+}
+
+fn error_condition_category(env: &mut Environment, regs: &mut Regs) -> GuestUSize {
+    const DARWIN_ELAST: i32 = 107;
+    let category = regs.x[0];
+    if category == crate::state(env).dispatch.system_category && regs.x[1] as i32 <= DARWIN_ELAST {
+        return libcpp_error_category(env, regs, false);
+    }
+    category
+}
+
+fn s_default_error_condition(env: &mut Environment, regs: &mut Regs) {
+    let category = error_condition_category(env, regs);
+    // AArch64 returns the 16-byte error_condition in x0 and x1.
+    regs.x[0] = regs.x[1] as u32 as u64;
+    regs.x[1] = category;
+}
+
+fn s_error_category_eq_condition(env: &mut Environment, regs: &mut Regs) {
+    let category = error_condition_category(env, regs);
+    let condition = regs.x[2];
+    let equal = unsafe {
+        guest_read_u32(condition) == regs.x[1] as u32 && guest_read_u64(condition + 8) == category
+    };
+    regs.set_ret_int(equal as u64);
+}
+
+fn s_error_category_eq_code(_env: &mut Environment, regs: &mut Regs) {
+    let code = regs.x[1];
+    let equal = unsafe {
+        guest_read_u32(code) == regs.x[2] as u32 && guest_read_u64(code + 8) == regs.x[0]
+    };
+    regs.set_ret_int(equal as u64);
 }
 
 fn s_libcpp_use_facet(env: &mut Environment, regs: &mut Regs) {
@@ -3519,7 +3764,7 @@ fn s_libcpp_use_facet(env: &mut Environment, regs: &mut Regs) {
             regs.set_ret_int(crate::state(env).dispatch.fallback_facet);
             return;
         }
-        let (facet, _) = build_facet(env, regs, FALLBACK_VTABLE, 16, 0);
+        let (facet, _) = build_libcpp_object(env, regs, FALLBACK_VTABLE, 16, 0);
         crate::state(env).dispatch.fallback_facet = facet;
         regs.set_ret_int(facet);
         return;
@@ -3539,7 +3784,7 @@ fn s_libcpp_use_facet(env: &mut Environment, regs: &mut Regs) {
         return;
     }
 
-    let (facet, table) = build_facet(env, regs, vtable_symbols, object_size, table_size);
+    let (facet, table) = build_libcpp_object(env, regs, vtable_symbols, object_size, table_size);
     if let CharFacet::CType = kind {
         unsafe {
             guest_write_u64(facet + 16, table);
@@ -3926,8 +4171,9 @@ fn collect_int(
         if c.to_digit(radix).is_some() {
             text.push(c);
             seen_digit = true;
-        } else if radix == 16 && !seen_digit && text.ends_with('0') && matches!(c, 'x' | 'X') {
+        } else if radix == 16 && matches!(text.as_str(), "0" | "+0" | "-0") && matches!(c, 'x' | 'X') {
             text.push(c);
+            seen_digit = false;
         } else {
             break;
         }
@@ -4173,7 +4419,7 @@ fn sret_string(regs: &mut Regs, text: &str) {
     unsafe {
         // sret storage starts uninitialized; normalize before rewriting.
         crate::guest_zero(dst, 24);
-        libcpp_string_write_bytes(dst, text.as_bytes(), 0);
+        libcpp_string_construct(dst, text.as_bytes(), 0);
     }
     regs.set_ret_int(dst);
 }
@@ -4377,7 +4623,7 @@ fn s_string_plus_impl(env: &mut Environment, regs: &mut Regs, ka: StrArgKind, kb
     let mut bytes = read_str_arg(env, ka, regs.x[0]);
     bytes.extend_from_slice(&read_str_arg(env, kb, regs.x[1]));
     if sret >= 0x1000 {
-        unsafe { libcpp_string_write_bytes(sret, &bytes, 0) };
+        unsafe { libcpp_string_construct(sret, &bytes, 0) };
     }
     regs.set_ret_int(sret);
 }
@@ -4624,7 +4870,7 @@ const STR_CMP_PREFIXES: [(&str, usize); 6] = [
 fn to_string_env(env: &mut Environment, regs: &mut Regs, text: String) {
     let sret = regs.x[8];
     if sret >= 0x1000 {
-        unsafe { libcpp_string_write_bytes(sret, text.as_bytes(), 0) };
+        unsafe { libcpp_string_construct(sret, text.as_bytes(), 0) };
     }
     let _ = env;
     regs.set_ret_int(sret);
@@ -5317,6 +5563,31 @@ fn s_streambuf_xsputn(env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(count);
 }
 
+fn s_istream_read(env: &mut Environment, regs: &mut Regs) {
+    let stream = regs.x[0];
+    let requested = regs.arg_i64(2);
+    let offset = unsafe { guest_read_u64(guest_read_u64(stream).wrapping_sub(24)) };
+    let ios = stream.wrapping_add(offset);
+    let buffer = unsafe { guest_read_u64(ios + IOS_BUFFER) };
+    let state = unsafe { guest_read_u32(ios + IOS_STATE) };
+    let mut count = 0;
+    if state == 0 && buffer != 0 && requested > 0 {
+        let func = unsafe { guest_read_u64(guest_read_u64(buffer) + 11 * 8) };
+        let mut args = Regs::new();
+        args.x[0] = buffer;
+        args.x[1] = regs.x[1];
+        args.x[2] = requested as u64;
+        if abi::call_guest_function(env, func, &mut args, &[], 0).is_ok() {
+            count = args.x[0] as i64;
+        }
+    }
+    unsafe { guest_write_u64(stream + 8, count as u64) };
+    if count < requested {
+        clear_ios_state(env, regs, ios, state | IOS_END_AND_FAIL);
+    }
+    regs.set_ret_int(stream);
+}
+
 fn s_istream_sentry(env: &mut Environment, regs: &mut Regs) {
     let sentry = regs.x[0];
     let stream = regs.x[1];
@@ -5362,6 +5633,31 @@ fn s_istream_sentry(env: &mut Environment, regs: &mut Regs) {
     unsafe { (sentry as *mut u8).write(u8::from(ok)) };
 }
 
+fn istream_extract(env: &mut Environment, regs: &mut Regs, get_number: HostFn) {
+    let stream = regs.x[0];
+    let mut ok = 0u8;
+    let mut sentry = *regs;
+    sentry.x[0] = &mut ok as *mut u8 as u64;
+    sentry.x[1] = stream;
+    sentry.x[2] = 0;
+    s_istream_sentry(env, &mut sentry);
+    if ok == 0 {
+        return;
+    }
+    let offset = unsafe { guest_read_u64(guest_read_u64(stream).wrapping_sub(24)) };
+    let ios = stream.wrapping_add(offset);
+    let mut error = 0u32;
+    let mut input = *regs;
+    input.x[1] = unsafe { guest_read_u64(ios + IOS_BUFFER) };
+    input.x[5] = ios;
+    input.x[6] = &mut error as *mut u32 as u64;
+    input.x[7] = regs.x[1];
+    get_number(env, &mut input);
+    if error != 0 {
+        clear_ios_state(env, regs, ios, unsafe { guest_read_u32(ios + IOS_STATE) } | error);
+    }
+}
+
 #[cfg(test)]
 #[test]
 fn istream_sentry_sets_failbit_after_eof() {
@@ -5390,6 +5686,12 @@ pub fn s_libcpp_stream_self(_env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(this);
 }
 
+fn s_ios_xalloc(_env: &mut Environment, regs: &mut Regs) {
+    use std::sync::atomic::{AtomicI32, Ordering};
+    static NEXT_INDEX: AtomicI32 = AtomicI32::new(0);
+    regs.set_ret_i32(NEXT_INDEX.fetch_add(1, Ordering::Relaxed));
+}
+
 pub fn s_swift_allocObject(_env: &mut Environment, regs: &mut Regs) {
     let metadata = regs.arg_int(0);
     let required_size = regs.arg_int(1).max(64);
@@ -5410,6 +5712,7 @@ pub fn s_swift_retain(_env: &mut Environment, regs: &mut Regs) {
 }
 
 pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
+    future::register(tables);
     let entries: &[(&'static str, HostFn)] = &[
         // GCD
         ("dispatch_get_main_queue", s_dispatch_get_main_queue),
@@ -5610,11 +5913,18 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
         ("__cxa_guard_acquire", s_cxa_guard_acquire),
         ("__cxa_guard_release", s_cxa_guard_release),
         ("__cxa_guard_abort", s_cxa_guard_abort),
+        ("_tlv_bootstrap", s_tlv_bootstrap),
+        ("_tlv_atexit", s_tlv_atexit),
         ("__cxa_thread_atexit", s_cxa_thread_atexit),
         ("__cxa_thread_atexit_impl", s_cxa_thread_atexit),
         ("__cxa_finalize", s_cxa_finalize),
         ("__cxa_allocate_exception", s_cxa_allocate_exception),
         ("__cxa_free_exception", s_pthread_ok),
+        ("_ZNSt13exception_ptrC1ERKS_", s_exception_ptr_copy),
+        ("_ZNSt13exception_ptraSERKS_", s_exception_ptr_copy),
+        ("_ZNSt13exception_ptrD1Ev", s_pthread_ok),
+        ("_ZNSt3__114__shared_countD2Ev", s_pthread_ok),
+        ("_ZSt17current_exceptionv", s_current_exception),
         ("__cxa_throw", s_cxa_throw),
         ("__cxa_begin_catch", s_swift_retain),
         ("__cxa_end_catch", s_pthread_ok),
@@ -5622,6 +5932,8 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
         ("_Znwm", s_cpp_new),
         ("_Znam", s_cpp_new),
         ("_ZNSt3__16__sortIRNS_6__lessIyyEEPyEEvT0_S5_T_", s_libcpp_sort_u64),
+        ("_ZNSt3__16__sortIRNS_6__lessImmEEPmEEvT0_S5_T_", s_libcpp_sort_u64),
+        ("_ZNSt3__16__sortIRNS_6__lessIjjEEPjEEvT0_S5_T_", s_libcpp_sort_u32),
         ("_ZnwmSt11align_val_t", s_cpp_new_aligned),
         ("_ZnamSt11align_val_t", s_cpp_new_aligned),
         ("_ZnwmSt11align_val_tRKSt9nothrow_t", s_cpp_new_aligned_nothrow),
@@ -5644,6 +5956,10 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
         ("__gxx_personality_v0", s_pthread_ok),
         // Darwin libc++ std::__1::basic_string<char>
         (
+            "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE9__grow_byEmmmmmm",
+            s_libcpp_string_grow_by,
+        ),
+        (
             "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6__initEPKcm",
             s_libcpp_string_init_pkcm,
         ),
@@ -5657,11 +5973,11 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
         ),
         (
             "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEC1ERKS5_",
-            s_libcpp_string_copy,
+            s_libcpp_string_copy_ctor,
         ),
         (
             "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEC2ERKS5_",
-            s_libcpp_string_copy,
+            s_libcpp_string_copy_ctor,
         ),
         (
             "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEC1ERKS5_mmRKS4_",
@@ -5697,11 +6013,11 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
         ),
         (
             "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEC1EPKc",
-            s_libcpp_string_assign_pkc,
+            s_libcpp_string_ctor_pkc,
         ),
         (
             "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEC2EPKc",
-            s_libcpp_string_assign_pkc,
+            s_libcpp_string_ctor_pkc,
         ),
         (
             "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEC1EPKcm",
@@ -5721,11 +6037,11 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
         ),
         (
             "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEC1EOS5_",
-            s_libcpp_string_copy,
+            s_libcpp_string_copy_ctor,
         ),
         (
             "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEC2EOS5_",
-            s_libcpp_string_copy,
+            s_libcpp_string_copy_ctor,
         ),
         (
             "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEED1Ev",
@@ -5881,7 +6197,7 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
         ),
         (
             "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6assignEmc",
-            s_libcpp_string_init_mc,
+            s_libcpp_string_assign_mc,
         ),
         (
             "_ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE4findEPKcmm",
@@ -6289,7 +6605,18 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
             "_ZNSt3__1lsIcNS_11char_traitsIcEEEERNS_13basic_ostreamIT_T0_EES6_PKv",
             s_libcpp_ostream_ls_ptr,
         ),
+        ("_ZNSt3__115system_categoryEv", s_system_category),
+        ("_ZNSt3__116generic_categoryEv", s_generic_category),
+        ("_ZNSt3__114error_categoryD1Ev", s_pthread_ok),
+        ("_ZNSt3__114error_categoryD0Ev", s_pthread_ok),
+        ("i2d64_error_category_name", s_error_category_name),
+        ("i2d64_error_category_message", s_error_category_message),
+        ("_ZNKSt3__110error_code7messageEv", s_error_code_message),
+        ("_ZNKSt3__114error_category23default_error_conditionEi", s_default_error_condition),
+        ("_ZNKSt3__114error_category10equivalentEiRKNS_15error_conditionE", s_error_category_eq_condition),
+        ("_ZNKSt3__114error_category10equivalentERKNS_10error_codeEi", s_error_category_eq_code),
         ("_ZNSt3__18ios_base4initEPv", s_ios_init),
+        ("_ZNSt3__18ios_base6xallocEv", s_ios_xalloc),
         ("_ZNSt3__18ios_base5clearEj", s_ios_clear),
         ("_ZNSt3__18ios_baseD2Ev", s_pthread_ok),
         ("_ZNKSt3__18ios_base6getlocEv", s_ios_getloc),
@@ -6312,6 +6639,14 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
         ("_ZNSt3__115basic_streambufIcNS_11char_traitsIcEEE4syncEv", s_pthread_ok),
         ("_ZNSt3__115basic_streambufIcNS_11char_traitsIcEEE5imbueERKNS_6localeE", |_, _| {}),
         ("_ZNSt3__113basic_istreamIcNS_11char_traitsIcEEE6sentryC1ERS3_b", s_istream_sentry),
+        ("_ZNSt3__113basic_istreamIcNS_11char_traitsIcEEE4readEPcl", s_istream_read),
+        ("_ZNSt3__113basic_istreamIcNS_11char_traitsIcEEErsERb", |env, regs| istream_extract(env, regs, s_num_get_bool)),
+        ("_ZNSt3__113basic_istreamIcNS_11char_traitsIcEEErsERf", |env, regs| istream_extract(env, regs, s_num_get_f32)),
+        ("_ZNSt3__113basic_istreamIcNS_11char_traitsIcEEErsERj", |env, regs| istream_extract(env, regs, s_num_get_u32)),
+        ("_ZNSt3__113basic_istreamIcNS_11char_traitsIcEEErsERl", |env, regs| istream_extract(env, regs, s_num_get_i64)),
+        ("_ZNSt3__113basic_istreamIcNS_11char_traitsIcEEErsERt", |env, regs| istream_extract(env, regs, s_num_get_u16)),
+        ("_ZNSt3__113basic_istreamIcNS_11char_traitsIcEEErsERx", |env, regs| istream_extract(env, regs, s_num_get_i64)),
+        ("_ZNSt3__113basic_istreamIcNS_11char_traitsIcEEErsERy", |env, regs| istream_extract(env, regs, s_num_get_u64)),
         ("_ZNSt3__113basic_istreamIcNS_11char_traitsIcEEE6sentryC2ERS3_b", s_istream_sentry),
         ("_ZNSt3__115basic_streambufIcNS_11char_traitsIcEEED2Ev", s_libcpp_stream_self),
         ("_ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEED0Ev", s_libcpp_stream_self),
@@ -6349,7 +6684,7 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
         ("_ZNSt3__16localeC2EPKc", s_pthread_ok),
         ("_ZNSt3__16localeC1ERKS0_PKci", s_pthread_ok),
         ("_ZNSt3__16localeC2ERKS0_PKci", s_pthread_ok),
-        ("_ZNSt3__16locale6classicEv", s_libcpp_locale_classic),
+        ("_ZNSt3__16locale7classicEv", s_libcpp_locale_classic),
         ("_ZNSt3__16locale6globalERKS0_", s_libcpp_locale_global),
         ("_ZNKSt3__16locale4nameEv", s_libcpp_locale_name),
         ("_ZNKSt3__16localeeqERKS0_", s_libcpp_locale_eq),
@@ -6421,10 +6756,14 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
         ("_ZNSt11logic_errorC2EPKc", s_libcpp_stream_self),
         ("_ZNSt11logic_errorD1Ev", s_pthread_ok),
         ("_ZNSt11logic_errorD2Ev", s_pthread_ok),
-        ("_ZNSt13runtime_errorC1EPKc", s_libcpp_stream_self),
-        ("_ZNSt13runtime_errorC2EPKc", s_libcpp_stream_self),
-        ("_ZNSt13runtime_errorD1Ev", s_pthread_ok),
-        ("_ZNSt13runtime_errorD2Ev", s_pthread_ok),
+        ("_ZNSt13runtime_errorC1EPKc", s_runtime_error_cstr),
+        ("_ZNSt13runtime_errorC2EPKc", s_runtime_error_cstr),
+        ("_ZNSt13runtime_errorC1ERKS_", s_runtime_error_copy),
+        ("_ZNSt13runtime_errorC2ERKS_", s_runtime_error_copy),
+        ("_ZNSt13runtime_errorD0Ev", s_runtime_error_delete),
+        ("_ZNSt13runtime_errorD1Ev", s_runtime_error_destroy),
+        ("_ZNSt13runtime_errorD2Ev", s_runtime_error_destroy),
+        ("_ZNKSt13runtime_error4whatEv", s_runtime_error_what),
         ("_ZNSt9bad_allocC1Ev", s_libcpp_stream_self),
         ("_ZNSt9bad_allocD1Ev", s_pthread_ok),
         ("__cxa_bad_cast", s_pthread_ok),

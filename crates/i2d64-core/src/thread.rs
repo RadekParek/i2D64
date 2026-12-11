@@ -259,13 +259,12 @@ impl ThreadManager {
         memory: &mut MemoryManager,
         stack_size: usize,
     ) -> Result<GuestUSize, crate::memory::MemError> {
-        // Reserve anywhere near the guest image range is unnecessary;
-        // the kernel picks a free range for a PROT_NONE reservation at
-        // a high hint, then we map the real stack over it.
+        // Keep guest stacks within the iOS user address range. Runtimes
+        // such as ChakraCore index stack addresses in their GC page map.
         let base = memory.reserve(
             stack_size as GuestUSize,
             0x1000,
-            0x200_0000_0000,
+            0x4_0000_0000,
             "guest stack reservation",
         )?;
         memory.map_fixed(base, stack_size as GuestUSize, PROT_READ | PROT_WRITE, "guest stack")?;
