@@ -33,15 +33,6 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, Weak};
 
-// Per-thread scratch for HLE call tracing. Verbose tracing is on by default
-// and games issue hundreds of thousands of HLE calls while loading, so the
-// argument description and the rendered line are built into these reused
-// buffers instead of fresh Strings per call.
-std::thread_local! {
-    static TRACE_ARGS: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
-    static TRACE_LINE: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
-}
-
 /// Panic payload used when an unimplemented-symbol stop must unwind
 /// instead of exiting the process (tests and the desktop runner).
 #[derive(Debug)]
@@ -537,101 +528,78 @@ impl Environment {
         let previous = self.current_dispatch_index;
         self.current_dispatch_index = index;
         let trace = i2d64_log::trace_hle_calls_enabled();
-        let Some(func) = self.dyld.entry(index).map(|e| e.func) else {
-            self.unimplemented(&format!("<host function #{index}>"), regs);
-            self.current_dispatch_index = previous;
-            return;
-        };
-        // Trace rendering reuses per-thread buffers: games issue hundreds of
-        // thousands of HLE calls while loading, and the old per-call String
-        // allocations and clones dominated the run time with verbose on.
-        if trace {
-            self.describe_call_args(regs);
-        }
-        func(self, regs);
-        if trace {
-            // Re-fetch by index after the call: no String clone of the name.
-            if let Some(name) = self.dyld.entry(index).map(|e| e.name.as_str()) {
-                let clean = name.strip_prefix('_').unwrap_or(name);
-                let is_noisy_arc = matches!(
-                    clean,
-                    "objc_retain"
-                        | "objc_release"
-                        | "objc_autorelease"
-                        | "objc_retainAutoreleasedReturnValue"
-                        | "objc_autoreleaseReturnValue"
-                        | "objc_retainAutorelease"
-                        | "objc_retainAutoreleaseReturnValue"
-                        | "objc_claimAutoreleasedReturnValue"
-                );
-                let noisy = is_noisy_arc || clean.starts_with("objc_msgSend");
-                TRACE_LINE.with(|cell| {
-                    use std::fmt::Write as _;
-                    let mut line = cell.borrow_mut();
-                    line.clear();
-                    TRACE_ARGS.with(|args| {
-                        let _ = write!(
-                            line,
-                            "{name} (pc {:#x}){} -> {:#x}",
-                            regs.pc,
-                            &*args.borrow(),
-                            regs.x[0]
-                        );
-                    });
+        match self.dyld.entry(index).map(|e| (trace.then(|| e.name.clone()), e.func)) {
+            Some((name, func)) => {
+                let args = if trace { self.describe_call_args(regs) } else { String::new() };
+                func(self, regs);
+                if let Some(name) = name {
+                    let clean = name.strip_prefix('_').unwrap_or(&name);
+                    let is_noisy_arc = matches!(
+                        clean,
+                        "objc_retain"
+                            | "objc_release"
+                            | "objc_autorelease"
+                            | "objc_retainAutoreleasedReturnValue"
+                            | "objc_autoreleaseReturnValue"
+                            | "objc_retainAutorelease"
+                            | "objc_retainAutoreleaseReturnValue"
+                            | "objc_claimAutoreleasedReturnValue"
+                    );
+                    let line = format!(
+                        "{name} (pc {:#x}){args} -> {:#x}",
+                        regs.pc, regs.x[0]
+                    );
                     // Crash-report ring stays noise-filtered; the verbose
                     // log gets EVERY call with args and return value.
-                    if !noisy {
+                    if !is_noisy_arc && !clean.starts_with("objc_msgSend") {
                         i2d64_log::record_call(line.clone());
                     }
-                    i2d64_log::log_dbg!("hle: {}", &*line);
-                });
+                    i2d64_log::log_dbg!("hle: {line}");
+                }
+            }
+            None => {
+                self.unimplemented(&format!("<host function #{index}>"), regs);
             }
         }
         self.current_dispatch_index = previous;
     }
 
-    /// Render x0-x3 into the per-thread trace buffer: guest C strings shown
-    /// as text when the pointer looks like one, everything else as hex. This
+    /// Render x0-x3 for verbose call tracing: guest C strings shown as
+    /// text when the pointer looks like one, everything else as hex. This
     /// is what makes the verbose log enough to reconstruct every call a
     /// game made and what it saw back.
-    fn describe_call_args(&self, regs: &Regs) {
-        TRACE_ARGS.with(|cell| {
-            let mut out = cell.borrow_mut();
-            out.clear();
-            use std::fmt::Write as _;
-            for (i, val) in regs.x[..4].iter().enumerate() {
-                let _ = write!(out, " x{i}=");
-                let untagged = val & 0x00ff_ffff_ffff_ffff;
-                if let Some(region) = self.memory.region_containing(untagged).filter(|region| {
-                    region.prot & crate::memory::PROT_READ != 0 && region.contains(untagged, 1)
-                }) {
-                    // Peek a bounded C string at the pointer (stack scratch,
-                    // no allocation on this path).
-                    let mut bytes = [0u8; 120];
-                    let mut len = 0usize;
-                    let mut ok = true;
-                    for off in 0..(region.end() - untagged).min(120) {
-                        let b = unsafe { *((untagged + off) as *const u8) };
-                        if b == 0 {
-                            break;
-                        }
-                        if !(0x20..0x7f).contains(&b) && b != b'\n' && b != b'\t' {
-                            ok = false;
-                            break;
-                        }
-                        bytes[len] = b;
-                        len += 1;
+    fn describe_call_args(&self, regs: &Regs) -> String {
+        let mut out = String::new();
+        for (i, val) in regs.x[..4].iter().enumerate() {
+            out.push_str(&format!(" x{i}="));
+            let untagged = val & 0x00ff_ffff_ffff_ffff;
+            if let Some(region) = self.memory.region_containing(untagged).filter(|region| {
+                region.prot & crate::memory::PROT_READ != 0 && region.contains(untagged, 1)
+            }) {
+                // Peek a bounded C string at the pointer.
+                let mut bytes = Vec::new();
+                let mut ok = true;
+                for off in 0..(region.end() - untagged).min(120) {
+                    let b = unsafe { *((untagged + off) as *const u8) };
+                    if b == 0 {
+                        break;
                     }
-                    if ok && len > 0 {
-                        out.push('"');
-                        out.push_str(&String::from_utf8_lossy(&bytes[..len]));
-                        out.push('"');
-                        continue;
+                    if !(0x20..0x7f).contains(&b) && b != b'\n' && b != b'\t' {
+                        ok = false;
+                        break;
                     }
+                    bytes.push(b);
                 }
-                let _ = write!(out, "{val:#x}");
+                if ok && !bytes.is_empty() {
+                    out.push('"');
+                    out.push_str(&String::from_utf8_lossy(&bytes));
+                    out.push('"');
+                    continue;
+                }
             }
-        });
+            out.push_str(&format!("{val:#x}"));
+        }
+        out
     }
 
     fn dispatch_patch(&mut self, site_id: u32, regs: &mut Regs) {
@@ -986,9 +954,6 @@ impl Environment {
             regs.x[6],
             regs.x[7]
         );
-        // The platform log sink is asynchronous; drain it so the crash
-        // report's log tail and the log file end at the crash point.
-        i2d64_log::flush();
         report.capture_buffers();
         let full_text = report.to_text();
         *self

@@ -28,10 +28,5 @@ all = "warn"
 
 [profile.release]
 opt-level = 3
-# Fat LTO + single codegen unit: the Android shell links everything into one
-# .so, so cross-crate inlining (dispatch, string ops, memory helpers) pays off
-# directly in guest-visible speed. Debuginfo is stripped from the .so (crash
-# reports symbolicate from Mach-O tables, not Rust debuginfo).
-lto = true
-codegen-units = 1
-strip = "debuginfo"
+lto = "thin"
+codegen-units = 16
