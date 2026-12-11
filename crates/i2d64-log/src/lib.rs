@@ -31,6 +31,7 @@ pub const LOG_RING_CAPACITY: usize = 1024;
 pub const CALL_RING_CAPACITY: usize = 256;
 /// How many log lines a crash report includes at most.
 pub const CRASH_LOG_LINES: usize = 200;
+const DEFAULT_TRACE_HLE_CALLS: bool = true;
 
 /// Verbosity of a log line. Ordering is by importance.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -88,7 +89,7 @@ impl Default for Config {
         Config {
             level: Some(Level::Info),
             debug_modules: Vec::new(),
-            trace_hle_calls: true,
+            trace_hle_calls: DEFAULT_TRACE_HLE_CALLS,
             trace_transitions: false,
             log_file: None,
         }
@@ -211,11 +212,14 @@ static LOGGER: Mutex<Option<Logger>> = Mutex::new(None);
 /// enabled these atomics answer in a load instead of a mutex acquisition.
 static DEBUG_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static TRACE_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static TRACE_HLE_CALLS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(DEFAULT_TRACE_HLE_CALLS);
 
 /// Install the global logger. Calling again replaces the configuration
 /// (and re-opens the log file), which is what the Android shell wants
 /// when settings change between runs.
 pub fn init(config: Config) {
+    let trace_hle_calls = config.trace_hle_calls;
     let trace_any = config.trace_hle_calls || config.trace_transitions;
     let debug_any = config
         .level
@@ -235,6 +239,7 @@ pub fn init(config: Config) {
     }
     DEBUG_ANY.store(debug_any, std::sync::atomic::Ordering::Relaxed);
     TRACE_ANY.store(trace_any, std::sync::atomic::Ordering::Relaxed);
+    TRACE_HLE_CALLS.store(trace_hle_calls, std::sync::atomic::Ordering::Relaxed);
 }
 
 fn with_logger<R>(f: impl FnOnce(&mut Logger) -> R) -> Option<R> {
@@ -274,6 +279,11 @@ pub fn call_count() -> u64 {
     CALL_COUNT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Mark a guest-to-host call even when tracing is disabled.
+pub fn note_guest_call() {
+    CALL_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Allocator / lifecycle boilerplate that floods the trace ring without
 /// ever being the interesting signal (hundreds of entries per frame).
 /// I/O, pthread, syscalls, rand and string *algorithms* stay in.
@@ -301,7 +311,6 @@ fn trace_is_noise(sym: &str) -> bool {
 
 /// Record one traced guest->host call (symbol name + guest caller).
 pub fn record_call(description: String) {
-    CALL_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if !TRACE_ANY.load(std::sync::atomic::Ordering::Relaxed) {
         return;
     }
@@ -328,7 +337,7 @@ pub fn record_call(description: String) {
 
 /// Whether HLE call tracing is on.
 pub fn trace_hle_calls_enabled() -> bool {
-    with_logger(|logger| logger.config.trace_hle_calls).unwrap_or(false)
+    TRACE_HLE_CALLS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// The last `n` log lines, oldest first.

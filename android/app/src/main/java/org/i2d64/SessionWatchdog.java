@@ -10,12 +10,14 @@ final class SessionWatchdog {
     private static final long EXTRACT_TIMEOUT_MS = 300_000L;
     private static final long BOOT_TIMEOUT_MS = 60_000L;
     private static final long FRAME_TIMEOUT_MS = 15_000L;
+    private static final long BUSY_FRAME_TIMEOUT_MS = 120_000L;
 
     private String stage;
     private String frames;
     private String activity;
     private long stageStartedAt;
     private long frameChangedAt;
+    private long activityChangedAt;
 
     void reset() {
         stage = null;
@@ -32,6 +34,7 @@ final class SessionWatchdog {
             stage = fields[0];
             stageStartedAt = now;
             frameChangedAt = now;
+            activityChangedAt = now;
             frames = fields[1];
             activity = fields[3];
         } else {
@@ -39,14 +42,9 @@ final class SessionWatchdog {
                 frames = fields[1];
                 frameChangedAt = now;
             }
-            // Ongoing guest->host activity means the boot is busy, not
-            // deadlocked (Unity engines take minutes of API traffic before
-            // the first frame). Only a *frozen* guest times out.
             if (!fields[3].equals(activity)) {
                 activity = fields[3];
-                if ("0".equals(fields[2])) {
-                    stageStartedAt = now;
-                }
+                activityChangedAt = now;
             }
         }
 
@@ -57,10 +55,18 @@ final class SessionWatchdog {
             return "Boot timed out while reading the bundle or loading its executable after 60 seconds.";
         }
         if (!"3".equals(stage)) return null;
-        if ("0".equals(fields[2]) && now - stageStartedAt >= BOOT_TIMEOUT_MS) {
+        if ("0".equals(fields[2]) && now - activityChangedAt >= BOOT_TIMEOUT_MS) {
             return "Boot timed out after 60 seconds without guest activity or a visible frame.";
         }
-        if ("1".equals(fields[2]) && now - frameChangedAt >= FRAME_TIMEOUT_MS) {
+        // A scene can keep loading files after the last frame. Give an active
+        // guest extra time while bounding the wait for a stuck render loop.
+        long withoutFrame = now - frameChangedAt;
+        if ("1".equals(fields[2]) && withoutFrame >= FRAME_TIMEOUT_MS
+                && (now - activityChangedAt >= FRAME_TIMEOUT_MS
+                    || withoutFrame >= BUSY_FRAME_TIMEOUT_MS)) {
+            if (withoutFrame >= BUSY_FRAME_TIMEOUT_MS) {
+                return "The game stopped completing frames for 120 seconds.";
+            }
             return "The game stopped completing frames for 15 seconds.";
         }
         return null;

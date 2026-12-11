@@ -13,7 +13,9 @@ use i2d64_core::env::Environment;
 use i2d64_core::mem::GuestUSize;
 use i2d64_core::memory::guest_malloc;
 use i2d64_log::log_info;
+use p256::ecdsa::SigningKey;
 use std::collections::HashMap;
+use std::io::Read;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub struct RegisteredTimer {
@@ -40,6 +42,8 @@ pub struct FoundationState {
     pub defaults_kv: HashMap<String, GuestUSize>,
     pub timers: Vec<RegisteredTimer>,
     pub cstr_cache: HashMap<String, GuestUSize>,
+    keychain: Vec<HashMap<String, GuestUSize>>,
+    sec_keys: HashMap<GuestUSize, (SigningKey, bool)>,
 }
 
 impl FoundationState {
@@ -60,6 +64,8 @@ impl FoundationState {
             defaults_kv: HashMap::new(),
             timers: Vec::new(),
             cstr_cache: HashMap::new(),
+            keychain: Vec::new(),
+            sec_keys: HashMap::new(),
         }
     }
 
@@ -134,7 +140,8 @@ fn hm_nsstring_with_format(env: &mut Environment, regs: &mut Regs, _recv: GuestU
         .objc
         .read_nsstring(fmt_ptr)
         .unwrap_or_default();
-    let ns = crate::state(env).objc.alloc_nsstring(&fmt);
+    let text = format_nslog(env, regs, &fmt);
+    let ns = crate::state(env).objc.alloc_nsstring(&text);
     regs.set_ret_int(ns);
 }
 
@@ -1549,18 +1556,7 @@ fn hm_nsrunloop_main(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, 
 }
 
 fn hm_nsrunloop_run_mode(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
-    if let Some(t) = crate::state(env).dispatch.main_queue_tasks.pop_front() {
-        if let Some(func) = t.func {
-            if func >= 0x10000 {
-                let mut cregs = Regs::new();
-                cregs.x[0] = t.block_or_ctx;
-                let stack_top = env.threads.current_stack_top();
-                let _ = i2d64_core::abi::call_guest_function(env, func, &mut cregs, &[], stack_top);
-            }
-        } else {
-            crate::dispatch_pthread::invoke_objc_block(env, t.block_or_ctx);
-        }
-    }
+    crate::dispatch_pthread::drain_one_main_task(env);
     // Return NO (0) so `while ([[NSRunLoop currentRunLoop] runMode:... beforeDate:...])`
     // exits immediately without spinning forever.
     regs.set_ret_int(0);
@@ -1731,17 +1727,24 @@ fn hm_nsurl_path(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel:
 // CoreFoundation & Foundation C functions
 // ---------------------------------------------------------------------------
 
-/// Best-effort printf-style substitution for NSLog/NSLogv formats: pulls
-/// varargs from x1.. then the stack so Unity's real boot diagnostics
-/// ("Initialize engine version: …") come through instead of raw `%s`.
+/// Substitute the common Foundation format specifiers using Darwin ARM64
+/// variadic argument slots on the caller's stack.
 fn format_nslog(env: &mut Environment, regs: &Regs, fmt: &str) -> String {
     let mut out = String::with_capacity(fmt.len() + 32);
     let mut chars = fmt.chars().peekable();
-    let mut slot = 1usize; // arg 0 = format itself
-    let mut next_arg = |slot: &mut usize| -> u64 {
-        let v = regs.arg_int(*slot);
+    let mut slot = 0usize;
+    let stack_end = env.memory.region_containing(regs.sp)
+        .filter(|region| region.contains(regs.sp, 1)
+            && region.prot & i2d64_core::memory::PROT_READ != 0)
+        .map_or(0, |region| region.end());
+    let next_arg = |slot: &mut usize| -> u64 {
+        let address = regs.sp.saturating_add(*slot as u64 * 8);
         *slot += 1;
-        v
+        if address.saturating_add(8) <= stack_end {
+            unsafe { guest_read_u64(address) }
+        } else {
+            0
+        }
     };
     while let Some(c) = chars.next() {
         if c != '%' {
@@ -1814,7 +1817,6 @@ fn format_nslog(env: &mut Environment, regs: &Regs, fmt: &str) -> String {
             'p' => out.push_str(&format!("{:#x}", next_arg(&mut slot))),
             'c' => out.push(next_arg(&mut slot) as u8 as char),
             'f' | 'g' | 'e' | 'G' | 'E' => {
-                // Float varargs arrive in v-regs; fall back to the raw slot.
                 let v = f64::from_bits(next_arg(&mut slot));
                 out.push_str(&format!("{v}"));
                 let _ = (spec, conv);
@@ -1990,18 +1992,7 @@ pub fn s_CFRunLoopGetMain(env: &mut Environment, regs: &mut Regs) {
 }
 
 pub fn s_CFRunLoopRunInMode(env: &mut Environment, regs: &mut Regs) {
-    if let Some(t) = crate::state(env).dispatch.main_queue_tasks.pop_front() {
-        if let Some(func) = t.func {
-            if func >= 0x10000 {
-                let mut cregs = Regs::new();
-                cregs.x[0] = t.block_or_ctx;
-                let stack_top = env.threads.current_stack_top();
-                let _ = i2d64_core::abi::call_guest_function(env, func, &mut cregs, &[], stack_top);
-            }
-        } else {
-            crate::dispatch_pthread::invoke_objc_block(env, t.block_or_ctx);
-        }
-    }
+    crate::dispatch_pthread::drain_one_main_task(env);
     // Return kCFRunLoopRunFinished (1) so `while (CFRunLoopRunInMode(...) == kCFRunLoopRunHandledSource (4))`
     // and `while (CFRunLoopRunInMode(...) == kCFRunLoopRunTimedOut (3))` exit immediately without hanging.
     regs.set_ret_int(1);
@@ -2811,13 +2802,161 @@ pub fn s_SCNetworkReachabilityGetFlags(_env: &mut Environment, regs: &mut Regs) 
 
 // ---- Security (`SecItem*`, `SecRandomCopyBytes`, `SecTrust*`) ------------------
 
-pub fn s_SecItemCopyMatching(_env: &mut Environment, regs: &mut Regs) {
-    let result_out = regs.arg_int(1);
-    if result_out >= 0x1000 {
-        unsafe { guest_write_u64(result_out, 0) };
+const KEYCHAIN_IDENTITY: &[&str] = &[
+    "kSecClass", "kSecAttrAccount", "kSecAttrService", "kSecAttrAccessGroup",
+    "kSecAttrApplicationTag", "kSecAttrKeyClass", "kSecAttrKeyType", "kSecAttrLabel",
+];
+
+fn keychain_query(env: &mut Environment, object: GuestUSize) -> HashMap<String, GuestUSize> {
+    crate::state(env).objc.objects.get(&object)
+        .map(|object| object.dict_val.clone()).unwrap_or_default()
+}
+
+fn matching_keychain_items(env: &mut Environment, query: &HashMap<String, GuestUSize>) -> Vec<usize> {
+    let state = crate::state(env);
+    state.foundation.keychain.iter().enumerate().filter_map(|(index, attrs)| {
+        KEYCHAIN_IDENTITY.iter().all(|key| {
+            let Some(want) = query.get(*key) else { return true };
+            let Some(have) = attrs.get(*key) else { return false };
+            if want == have {
+                return true;
+            }
+            if let Some(want) = state.objc.read_nsstring(*want) {
+                return state.objc.read_nsstring(*have).as_deref() == Some(&want);
+            }
+            let data = |addr| state.objc.objects.get(addr).map(|o| o.bytes_val.as_slice());
+            data(want).is_some_and(|want| data(have) == Some(want))
+        }).then_some(index)
+    }).collect()
+}
+
+pub fn s_SecItemCopyMatching(env: &mut Environment, regs: &mut Regs) {
+    let query = keychain_query(env, regs.x[0]);
+    let mut matches = matching_keychain_items(env, &query);
+    let all = query.get("kSecMatchLimit").and_then(|value| crate::state(env).objc.read_nsstring(*value))
+        .as_deref() == Some("kSecMatchLimitAll");
+    // Xal loads its permanent device pair on a fresh install through this query.
+    // Supply a session-local pair when the emulated keychain starts empty.
+    if matches.is_empty()
+        && all
+        && query.contains_key("kSecAttrApplicationTag")
+        && query.get("kSecClass").and_then(|value| crate::state(env).objc.read_nsstring(*value))
+            .as_deref() == Some("kSecClassKey")
+        && env.symbolicate(regs.pc).is_some_and(|caller| caller.starts_with("Xal+"))
+    {
+        if generate_sec_keypair(env, &query).is_some() {
+            matches = matching_keychain_items(env, &query);
+        }
     }
-    // errSecItemNotFound = -25300
-    regs.set_ret_i32(-25300);
+    let mut results = Vec::new();
+    for &index in matches.iter().take(if all { usize::MAX } else { 1 }) {
+        let attrs = crate::state(env).foundation.keychain[index].clone();
+        if query.contains_key("kSecReturnAttributes") {
+            let objc = &mut crate::state(env).objc;
+            let result = objc.alloc_object("NSMutableDictionary");
+            if let Some(object) = objc.objects.get_mut(&result) {
+                object.dict_val = attrs;
+            }
+            results.push(result);
+        } else if query.contains_key("kSecReturnData") {
+            results.push(attrs.get("kSecValueData").copied().unwrap_or(0));
+        } else {
+            results.push(attrs.get("kSecValueRef").copied().unwrap_or(0));
+        }
+    }
+    let result = if all && !results.is_empty() {
+        let objc = &mut crate::state(env).objc;
+        let array = objc.alloc_object("NSArray");
+        if let Some(object) = objc.objects.get_mut(&array) {
+            object.array_val = results;
+        }
+        array
+    } else {
+        results.first().copied().unwrap_or(0)
+    };
+    if regs.x[1] != 0 {
+        unsafe { guest_write_u64(regs.x[1], result) };
+    }
+    regs.set_ret_i32(if matches.is_empty() { -25300 } else { 0 });
+}
+
+fn generate_sec_keypair(env: &mut Environment, query: &HashMap<String, GuestUSize>) -> Option<[GuestUSize; 2]> {
+    let mut random = std::fs::File::open("/dev/urandom").ok()?;
+    let key = loop {
+        let mut secret = [0; 32];
+        random.read_exact(&mut secret).ok()?;
+        if let Ok(key) = SigningKey::from_slice(&secret) {
+            break key;
+        }
+    };
+    let mut id = [0u8; 16];
+    random.read_exact(&mut id).ok()?;
+    id[6] = (id[6] & 0x0f) | 0x40;
+    id[8] = (id[8] & 0x3f) | 0x80;
+    let hex: String = id.iter().map(|byte| format!("{byte:02x}")).collect();
+    let label = format!("{}-{}-{}-{}-{}", &hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..]);
+    let label = crate::state(env).objc.alloc_nsstring(&label);
+    let mut pair = [0; 2];
+    for (index, class) in ["kSecAttrKeyClassPublic", "kSecAttrKeyClassPrivate"].into_iter().enumerate() {
+        let state = crate::state(env);
+        let reference = state.objc.alloc_object("NSObject");
+        state.foundation.sec_keys.insert(reference, (key.clone(), index == 1));
+        pair[index] = reference;
+        let mut attrs = query.clone();
+        attrs.insert("kSecAttrKeyClass".into(), state.objc.alloc_nsstring(class));
+        attrs.insert("kSecValueRef".into(), reference);
+        attrs.insert("kSecAttrLabel".into(), label);
+        state.foundation.keychain.push(attrs);
+    }
+    Some(pair)
+}
+
+fn s_SecKeyCopyExternalRepresentation(env: &mut Environment, regs: &mut Regs) {
+    let bytes = crate::state(env).foundation.sec_keys.get(&regs.x[0]).map(|(key, private)| {
+        let mut bytes = key.verifying_key().to_encoded_point(false).as_bytes().to_vec();
+        if *private {
+            bytes.extend_from_slice(&key.to_bytes());
+        }
+        bytes
+    });
+    let result = bytes.map_or(0, |bytes| alloc_nsdata(env, &bytes));
+    if regs.x[1] != 0 {
+        unsafe { guest_write_u64(regs.x[1], 0) };
+    }
+    regs.set_ret_int(result);
+}
+
+fn s_SecItemAdd(env: &mut Environment, regs: &mut Regs) {
+    let attrs = keychain_query(env, regs.x[0]);
+    if !attrs.contains_key("kSecClass") {
+        regs.set_ret_i32(-50);
+        return;
+    }
+    if !matching_keychain_items(env, &attrs).is_empty() {
+        regs.set_ret_i32(-25299);
+        return;
+    }
+    crate::state(env).foundation.keychain.push(attrs);
+    regs.set_ret_i32(0);
+}
+
+fn s_SecItemUpdate(env: &mut Environment, regs: &mut Regs) {
+    let query = keychain_query(env, regs.x[0]);
+    let updates = keychain_query(env, regs.x[1]);
+    let matches = matching_keychain_items(env, &query);
+    for &index in &matches {
+        crate::state(env).foundation.keychain[index].extend(updates.clone());
+    }
+    regs.set_ret_i32(if matches.is_empty() { -25300 } else { 0 });
+}
+
+fn s_SecItemDelete(env: &mut Environment, regs: &mut Regs) {
+    let query = keychain_query(env, regs.x[0]);
+    let matches = matching_keychain_items(env, &query);
+    for &index in matches.iter().rev() {
+        crate::state(env).foundation.keychain.remove(index);
+    }
+    regs.set_ret_i32(if matches.is_empty() { -25300 } else { 0 });
 }
 
 pub fn s_SecItemOk(_env: &mut Environment, regs: &mut Regs) {
@@ -2944,6 +3083,8 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
         ("CFDictionaryCreateMutable", s_CFDictionaryCreateMutable),
         ("CFDictionaryCreateMutableCopy", s_CFDictionaryCreateMutable),
         ("CFDictionaryCreate", s_CFDictionaryCreate),
+        // The guest network stack has no system proxy configuration.
+        ("CFNetworkCopySystemProxySettings", s_CFDictionaryCreateMutable),
         ("CFDictionarySetValue", s_CFDictionarySetValue),
         ("CFDictionaryAddValue", s_CFDictionarySetValue),
         ("CFDictionaryReplaceValue", s_CFDictionarySetValue),
@@ -3013,9 +3154,10 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
         ("SCNetworkReachabilitySetDispatchQueue", s_CFBooleanGetValue),
         // Security / Keychain
         ("SecItemCopyMatching", s_SecItemCopyMatching),
-        ("SecItemAdd", s_SecItemOk),
-        ("SecItemUpdate", s_SecItemOk),
-        ("SecItemDelete", s_SecItemOk),
+        ("SecKeyCopyExternalRepresentation", s_SecKeyCopyExternalRepresentation),
+        ("SecItemAdd", s_SecItemAdd),
+        ("SecItemUpdate", s_SecItemUpdate),
+        ("SecItemDelete", s_SecItemDelete),
         ("SecRandomCopyBytes", s_SecRandomCopyBytes),
         ("SecTrustEvaluate", s_SecItemOk),
         ("SecTrustEvaluateWithError", s_CFBooleanGetValue),
@@ -3024,6 +3166,19 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
 }
 
 pub fn init(env: &mut Environment) {
+    for name in KEYCHAIN_IDENTITY.iter().copied().chain([
+        "kSecClassGenericPassword", "kSecClassInternetPassword", "kSecClassKey",
+        "kSecAttrAccessible", "kSecAttrAccessibleAlwaysThisDeviceOnly",
+        "kSecAttrIsPermanent", "kSecAttrKeyClassPrivate", "kSecAttrKeyClassPublic",
+        "kSecAttrKeySizeInBits", "kSecAttrKeyTypeEC", "kSecAttrSynchronizable",
+        "kSecMatchLimit", "kSecMatchLimitAll", "kSecReturnAttributes",
+        "kSecReturnData", "kSecReturnRef", "kSecValueData", "kSecValueRef",
+    ]) {
+        let value = crate::state(env).objc.alloc_nsstring(name);
+        let cell = guest_malloc(8).to_bits();
+        unsafe { guest_write_u64(cell, value) };
+        env.register_hle_variable(&format!("_{name}"), cell);
+    }
     let classes = [
         "NSString",
         "NSMutableString",

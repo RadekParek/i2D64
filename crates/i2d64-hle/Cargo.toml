@@ -12,6 +12,7 @@ i2d64-core = { path = "../i2d64-core" }
 i2d64-log = { path = "../i2d64-log" }
 i2d64-ipa = { path = "../i2d64-ipa" }
 libc = "0.2"
+p256 = { version = "0.13", default-features = false, features = ["ecdsa"] }
 
 [lints]
 workspace = true

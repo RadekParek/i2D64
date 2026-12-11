@@ -49,12 +49,11 @@ public final class SettingsScreen {
         SharedPreferences prefs = c.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
         String deviceId = prefs.getString("device_id", "iPhone14,7");
         boolean autoStub = prefs.getBoolean("auto_stub", false);
-        boolean traceHle = prefs.getBoolean("trace_hle", true);
-        boolean verboseLog = prefs.getBoolean("verbose_log", true);
+        boolean traceHle = prefs.getBoolean("trace_hle", false);
+        boolean verboseLog = prefs.getBoolean("verbose_log", false);
         boolean vsync = prefs.getBoolean("vsync", true);
         int refreshHz = prefs.getInt("refresh_rate_hz", 120);
-        // Verbose logging (on by default) = the most detailed log we can
-        // produce: trace level + every HLE call with args/returns.
+        // Verbose logging also enables HLE tracing.
         String logLevel = verboseLog ? "trace" : prefs.getString("log_level", "info");
         NativeBridge.applySettings(deviceId, autoStub, traceHle || verboseLog, logLevel,
                 SCALES[scaleChoice(prefs)], prefs.getBoolean("network_access", false));
@@ -152,7 +151,7 @@ public final class SettingsScreen {
         LinearLayout logCard = Ui.card(a);
 
         final Switch traceHleSwitch = new Switch(a);
-        traceHleSwitch.setChecked(prefs.getBoolean("trace_hle", true));
+        traceHleSwitch.setChecked(prefs.getBoolean("trace_hle", false));
         logCard.addView(switchRow(a,
                 "Trace HLE Calls",
                 "Record HLE calls and objc_msgSend traffic to the Logs tab.",
@@ -167,10 +166,10 @@ public final class SettingsScreen {
         logCard.addView(div1, divLp1);
 
         final Switch verboseSwitch = new Switch(a);
-        verboseSwitch.setChecked(prefs.getBoolean("verbose_log", true));
+        verboseSwitch.setChecked(prefs.getBoolean("verbose_log", false));
         logCard.addView(switchRow(a,
                 "Verbose Logging (Debug)",
-                "Every HLE call with arguments and return values, every objc_msgSend, every symbol, file I/O, signals and threads. On by default: the log is enough to diagnose any failure.",
+                "Record detailed HLE calls, symbol resolution, file I/O, signals and threads. This can slow down games.",
                 verboseSwitch));
         root.addView(logCard);
 

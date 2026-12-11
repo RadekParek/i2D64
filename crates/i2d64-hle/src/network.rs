@@ -7,7 +7,7 @@
 //! Darwin IPv4 and IPv6 sockets backed by the host, with guest fd and address translation.
 
 use super::{fail, host_errno_darwin, state, Environment, HostFn, Regs};
-use crate::{guest_read_u32, guest_write_u32};
+use crate::{guest_read_u32, guest_read_u64, guest_write_u32};
 use ::libc as host;
 use std::ptr;
 
@@ -269,6 +269,78 @@ fn receive_from(env: &mut Environment, regs: &mut Regs, has_address: bool) {
     });
 }
 
+fn socket_message(env: &mut Environment, regs: &mut Regs, sending: bool) {
+    on_socket(env, regs, |env, regs, fd| {
+        const MAX_IOVECS: u32 = 1024;
+        let header = regs.x[1];
+        if header == 0 {
+            return Err(super::DEFAULT); // EFAULT
+        }
+        // Darwin's iov count and control length are 32-bit on ARM64.
+        let (name, name_len, vectors, count, control_len) = unsafe {
+            (guest_read_u64(header), guest_read_u32(header + 8), guest_read_u64(header + 16),
+             guest_read_u32(header + 24), guest_read_u32(header + 40))
+        };
+        if count > MAX_IOVECS || (count != 0 && vectors == 0) {
+            return Err(DARWIN_EINVAL);
+        }
+        if sending && control_len != 0 {
+            return Err(super::DEOPNOTSUPP);
+        }
+        let mut iov: Vec<host::iovec> = (0..count)
+            .map(|index| {
+                let vector = vectors + u64::from(index) * 16;
+                unsafe {
+                    host::iovec {
+                        iov_base: guest_read_u64(vector) as *mut _,
+                        iov_len: guest_read_u64(vector + 8) as usize,
+                    }
+                }
+            })
+            .collect();
+        let mut address = if sending && name != 0 {
+            SocketAddress::from_guest(name, name_len)?
+        } else {
+            SocketAddress::output()
+        };
+        let mut message: host::msghdr = unsafe { std::mem::zeroed() };
+        message.msg_iov = iov.as_mut_ptr();
+        message.msg_iovlen = count as _;
+        if name != 0 {
+            message.msg_name = address.as_mut_ptr().cast();
+            message.msg_namelen = address.len;
+        }
+        let flags = message_flags(regs.arg_i32(2), sending);
+        if sending {
+            return blocking_call(env, || unsafe { host::sendmsg(fd, &message, flags) as i64 });
+        }
+        // Leave ancillary messages in the host so descriptor rights cannot cross into the guest.
+        let received =
+            blocking_call(env, || unsafe { host::recvmsg(fd, &mut message, flags) as i64 })?;
+        address.len = message.msg_namelen;
+        write_address(&address, name, header + 8);
+        if address.len == 0 {
+            unsafe { guest_write_u32(header + 8, 0) };
+        }
+        let mut result_flags = 0;
+        for (native, darwin) in [
+            (host::MSG_OOB, 0x1),
+            (host::MSG_EOR, 0x8),
+            (host::MSG_TRUNC, 0x10),
+            (host::MSG_CTRUNC, 0x20),
+        ] {
+            if message.msg_flags & native != 0 {
+                result_flags |= darwin;
+            }
+        }
+        unsafe {
+            guest_write_u32(header + 40, 0);
+            guest_write_u32(header + 44, result_flags);
+        }
+        Ok(received)
+    });
+}
+
 
 fn socket_option(env: &mut Environment, regs: &mut Regs, reading: bool) {
     on_socket(env, regs, |env, regs, fd| {
@@ -447,6 +519,8 @@ pub(super) fn register(table: &mut Vec<(&'static str, HostFn)>) {
         ("sendto", |env, regs| send_to(env, regs, true)),
         ("recv", |env, regs| receive_from(env, regs, false)),
         ("recvfrom", |env, regs| receive_from(env, regs, true)),
+        ("sendmsg", |env, regs| socket_message(env, regs, true)),
+        ("recvmsg", |env, regs| socket_message(env, regs, false)),
         ("getaddrinfo", address_info),
         ("freeaddrinfo", |_, regs| free_address_info(regs.x[0])),
     ]);

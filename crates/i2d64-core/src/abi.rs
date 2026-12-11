@@ -473,6 +473,14 @@ pub fn call_guest_function(
             resolved_stack_top
         };
         let saved_caller_sp = regs.sp;
+        let forwarded_len = env
+            .memory
+            .region_containing(saved_caller_sp)
+            .filter(|region| {
+                region.prot & crate::memory::PROT_READ != 0
+                    && region.contains(saved_caller_sp, 1)
+            })
+            .map_or(0, |region| (region.end() - saved_caller_sp).min(64));
         let sp = if !stack_args.is_empty() {
             let s = crate::mem::align_down(
                 effective_top.saturating_sub(stack_args.len() as GuestUSize),
@@ -488,15 +496,14 @@ pub fn call_guest_function(
                 );
             }
             s
-        } else if saved_caller_sp >= 0x10000 && env.memory.is_mapped(saved_caller_sp, 64) {
-            // Forward up to 64 bytes of caller stack arguments (e.g. when
-            // objc_msgSend dispatches a guest method with >8 parameters).
-            let s = crate::mem::align_down(effective_top.saturating_sub(64), 16);
+        } else if forwarded_len != 0 {
+            // Forward only the bytes available before the caller's stack ends.
+            let s = crate::mem::align_down(effective_top.saturating_sub(forwarded_len), 16);
             unsafe {
-                std::ptr::copy_nonoverlapping(
+                std::ptr::copy(
                     saved_caller_sp as *const u8,
                     s as *mut u8,
-                    64,
+                    forwarded_len as usize,
                 );
             }
             s
@@ -509,6 +516,8 @@ pub fn call_guest_function(
         }
         ensure_signal_handlers_installed();
         clear_pending_signal_crash();
+        let lock = env.lock.clone();
+        let depth = lock.release_all();
         // SAFETY: i2d64_call_guest_asm preserves host callee-saved
         // registers, switches stacks, and returns with results stored
         // back into `regs`. `env` outlives the call.
@@ -520,6 +529,7 @@ pub fn call_guest_function(
                 sp,
             )
         };
+        lock.reacquire(depth);
         regs.sp = saved_caller_sp;
         if let Some(sig_crash) = take_pending_signal_crash() {
             env.force_unlock_current_thread();
