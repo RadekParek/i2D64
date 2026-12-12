@@ -423,6 +423,7 @@ fn s_glDeleteProgram(env: &mut Environment, regs: &mut Regs) {
     if let Ok(mut s) = session().lock() {
         s.programs.remove(&program);
     }
+    crate::gl_state::invalidate_program();
     // SAFETY: the context is current on this thread.
     unsafe {
         driver::glDeleteProgram(program);
@@ -450,6 +451,7 @@ fn s_glLinkProgram(env: &mut Environment, regs: &mut Regs) {
         return;
     };
     let program = regs.arg_int(0) as u32;
+    crate::gl_state::invalidate_uniforms();
     let tag = driver_tag();
     let key = if tag.is_empty() {
         None
