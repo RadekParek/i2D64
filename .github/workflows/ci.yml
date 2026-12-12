@@ -73,6 +73,39 @@ jobs:
           mkdir -p android/app/src/main/jniLibs/arm64-v8a
           cp target/aarch64-linux-android/release/libi2d64_android.so android/app/src/main/jniLibs/arm64-v8a/
 
+      # Bundle the ANGLE driver (GLES-over-Vulkan) so the "ANGLE" graphics
+      # backend works on every device, not only ROMs that ship ANGLE. The
+      # prebuilt arm64 libraries come from a pinned, checksummed release of
+      # chromium/angle builds; this step is failure-tolerant: without it the
+      # APK still builds and the ANGLE backend falls back to the native
+      # GLES driver at runtime.
+      - name: Stage ANGLE driver (arm64)
+        run: |
+          set -u
+          ANGLE_TAG="angle-arm64-v8a-4a5ccd7"
+          ANGLE_BASE="https://github.com/KlugKlugTG/Un1box/releases/download/${ANGLE_TAG}"
+          mkdir -p /tmp/angle-stage
+          if curl -fsSL -o /tmp/angle-stage/angle.tar.gz "${ANGLE_BASE}/angle-lighttouch-arm64-v8a.tar.gz"               && curl -fsSL -o /tmp/angle-stage/angle.tar.gz.sha256 "${ANGLE_BASE}/angle-lighttouch-arm64-v8a.tar.gz.sha256"; then
+            (cd /tmp/angle-stage && awk '{print $1 "  angle.tar.gz"}' angle.tar.gz.sha256 | sha256sum -c -) || {
+              echo "ANGLE checksum mismatch; building without the bundled driver"; exit 0; }
+            tar xzf /tmp/angle-stage/angle.tar.gz -C /tmp/angle-stage
+            mkdir -p android/app/src/main/jniLibs/arm64-v8a android/app/src/main/assets
+            egl=$(find /tmp/angle-stage -name 'libEGL*angle*.so' | head -1)
+            gles=$(find /tmp/angle-stage -name 'libGLESv2*angle*.so' | head -1)
+            if [ -n "$egl" ] && [ -n "$gles" ]; then
+              cp "$egl" android/app/src/main/jniLibs/arm64-v8a/libEGL_angle.so
+              cp "$gles" android/app/src/main/jniLibs/arm64-v8a/libGLESv2_angle.so
+              find /tmp/angle-stage -iname '*NOTICE*' -o -iname 'LICENSE*' -o -iname 'PROVENANCE*' -o -iname 'AUTHORS' \
+                | xargs -r -I{} sh -c 'echo; echo "==== {} ===="; cat "{}"' \
+                > android/app/src/main/assets/ANGLE-NOTICE.txt || true
+              echo "ANGLE driver staged into the APK"
+            else
+              echo "ANGLE libraries not found in the archive; building without the bundled driver"
+            fi
+          else
+            echo "ANGLE download unavailable; building without the bundled driver"
+          fi
+
       - name: Build APK
         run: |
           # Same signed identity every run + rising versionCode, so a new APK

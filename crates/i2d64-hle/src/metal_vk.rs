@@ -1364,13 +1364,16 @@ fn hm_cametaldrawable_texture(
 // ---------------------------------------------------------------------------
 
 fn hm_eaglcontext_init(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
+    let backend = env.settings.graphics_backend.clone();
+    #[cfg(not(target_os = "android"))]
+    let _ = &backend;
     let graphics = &mut crate::state(env).graphics;
     #[cfg(target_os = "android")]
     {
         if regs.x[2] == 3 && (_sel == "initWithAPI:" || regs.x[3] == 0) {
-            if let Some(context) = crate::android_gles::Context::new() {
+            if let Some(context) = crate::android_gles::Context::new(&backend) {
                 graphics.android_gles.insert(recv, context);
-                log_info!("Android GLES: created an EAGL ES 3 context");
+                log_info!("Android GLES: created an EAGL ES 3 context ({backend} backend)");
                 regs.set_ret_int(recv);
                 return;
             }

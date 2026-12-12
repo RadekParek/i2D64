@@ -8,4 +8,7 @@ android/local.properties
 *.iml
 .idea/
 ci-log.txt
+# Build products: the native library and the CI-staged ANGLE driver.
+android/app/src/main/jniLibs/
+android/app/src/main/assets/ANGLE-NOTICE.txt
 *-results/

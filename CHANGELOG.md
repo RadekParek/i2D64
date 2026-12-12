@@ -8,6 +8,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Device profiles now run through the iPhone 18 generation (iPhone 17 / 17 Air /
+  17 Pro / 17 Pro Max, iPhone 18 / 18 Pro / 18 Pro Max, iPhone 16e); the default
+  device is the **iPhone 18 Pro Max**.
+- CI bundles the ANGLE driver (GLES-over-Vulkan, arm64) into the APK so the
+  ANGLE graphics backend is available on every device; the OpenGL ES 3.2 and
+  ANGLE backends now request real ES 3.2 contexts and the EGL/GLES driver is
+  loaded at runtime per backend (native fallback with a log line when a driver
+  is missing).
 - Settings: **Language** (device default or a forced app language that overrides
   `NSLocale`, `+[NSLocale preferredLanguages]` and `CFBundleDevelopmentRegion`),
   **RAM limit** (device default or a fixed ceiling, reported through
