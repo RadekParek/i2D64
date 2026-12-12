@@ -18,7 +18,6 @@ const EGL_SURFACE_TYPE: i32 = 0x3033;
 const EGL_PBUFFER_BIT: i32 = 0x0001;
 const EGL_RENDERABLE_TYPE: i32 = 0x3040;
 const EGL_OPENGL_ES3_BIT: i32 = 0x0040;
-const EGL_CONTEXT_CLIENT_VERSION: i32 = 0x3098;
 const EGL_CONTEXT_MAJOR_VERSION: i32 = 0x3098;
 const EGL_OPENGL_ES_API: u32 = 0x30a0;
 
@@ -45,6 +44,20 @@ const GL_PACK_ROW_LENGTH: u32 = 0x0d02;
 const GL_PACK_SKIP_ROWS: u32 = 0x0d03;
 const GL_PACK_SKIP_PIXELS: u32 = 0x0d04;
 const GL_PACK_ALIGNMENT: u32 = 0x0d05;
+const GL_RENDERER: u32 = 0x1f01;
+const GL_VERSION: u32 = 0x1f02;
+const EGL_CONTEXT_MINOR_VERSION: i32 = 0x30fb;
+
+unsafe fn cstr(ptr: *const u8) -> String {
+    if ptr.is_null() {
+        return String::new();
+    }
+    let mut len = 0;
+    while *ptr.add(len) != 0 {
+        len += 1;
+    }
+    String::from_utf8_lossy(std::slice::from_raw_parts(ptr, len)).into_owned()
+}
 
 // ---------------------------------------------------------------------------
 // Runtime-loaded EGL/GLES driver.
