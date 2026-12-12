@@ -96,23 +96,19 @@ public final class EmulatorActivity extends Activity {
                 finishGame(report.isEmpty() ? crashMessage(timeout) : report);
                 return;
             }
-            boolean audioCmd = pollGuestAudio();
-            maybeStartAudioStream(audioCmd);
+            pollGuestAudio();
             updateHud();
             handler.postDelayed(this, 150);
         }
     };
 
-    /** Returns true when a sound command (PLAY/STOP) was handled. */
-    private boolean pollGuestAudio() {
-        boolean audioCmd = false;
+    private void pollGuestAudio() {
         for (int i = 0; i < 32; i++) {
             String cmd = NativeBridge.pollAudioCommand();
             if (cmd == null || cmd.isEmpty()) {
                 break;
             }
             if (cmd.startsWith("PLAY\t")) {
-                audioCmd = true;
                 String[] parts = cmd.split("\t");
                 if (parts.length >= 2) {
                     String path = parts[1];
@@ -131,7 +127,6 @@ public final class EmulatorActivity extends Activity {
                     playAudioFile(path, loops < 0 || loops > 0, vol);
                 }
             } else if ("STOP".equals(cmd)) {
-                audioCmd = true;
                 stopAudioPlayer();
             } else if ("KBSHOW".equals(cmd)) {
                 runOnUiThread(this::showSoftKeyboard);
@@ -139,7 +134,6 @@ public final class EmulatorActivity extends Activity {
                 runOnUiThread(this::hideSoftKeyboard);
             }
         }
-        return audioCmd;
     }
 
     /**
@@ -206,25 +200,6 @@ public final class EmulatorActivity extends Activity {
                 try { s.release(); } catch (Throwable ignored) {}
             }
             sfxPlayers.clear();
-        }
-    }
-
-    /**
-     * The AudioTrack stream starts on the first real audio activity from the
-     * guest (rendered PCM or a sound command): games with no audio at all
-     * never spin up the audio thread.
-     */
-    private void maybeStartAudioStream(boolean audioCommandSeen) {
-        if (audioRunning) return;
-        short[] probe = new short[4096];
-        int n = NativeBridge.pullAudio(probe);
-        if (n > 0 || audioCommandSeen) {
-            startAudioStream();
-            if (n > 0 && audioTrack != null) {
-                try {
-                    audioTrack.write(probe, 0, n);
-                } catch (Throwable ignored) {}
-            }
         }
     }
 
@@ -723,7 +698,7 @@ public final class EmulatorActivity extends Activity {
         super.onResume();
         Ui.applyImmersiveFullscreen(getWindow());
         if (glView != null) glView.onResume();
-        // Audio starts lazily on the first guest PCM (see maybeStartAudioStream).
+        startAudioStream();
         handler.post(statsTicker);
     }
 
