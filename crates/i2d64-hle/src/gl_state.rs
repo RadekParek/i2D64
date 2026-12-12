@@ -17,11 +17,20 @@
 use std::collections::HashMap;
 
 /// Pure bookkeeping (unit-tested); the HLE wrappers below consult it.
+///
+/// The keying mirrors the real GL state model exactly:
+/// - texture bindings live on `(texture unit, target)`,
+/// - attrib pointers / vertex-attrib enables / element-array bindings
+///   live on the current VAO (any VAO change drops them),
+/// - blend/depth/cull/colormask are global,
+/// - uniforms live on the current program (any program change drops
+///   them),
+/// - texture parameters live on texture *objects* and are not tracked
+///   (the calls are too rare to be worth the keying risk).
 #[derive(Default)]
 pub(crate) struct StateTracker {
-    textures: HashMap<u32, u32>,
+    textures: HashMap<(u32, u32), u32>,
     buffers: HashMap<u32, u32>,
-    tex_params: HashMap<(u32, u32), i32>,
     enables: HashMap<u32, bool>,
     active_tex: Option<u32>,
     blend: Option<(u32, u32)>,
@@ -31,6 +40,7 @@ pub(crate) struct StateTracker {
     cull: Option<u32>,
     color_mask: Option<(u8, u8, u8, u8)>,
     attrib_ptr: HashMap<u32, (i32, u32, u8, i32, u64)>,
+    vao: Option<u32>,
     program: Option<u32>,
     uniforms: HashMap<i32, (u32, u64)>,
 }
@@ -46,11 +56,23 @@ impl StateTracker {
 
     pub(crate) fn on_delete_textures(&mut self) {
         self.textures.clear();
-        self.tex_params.clear();
     }
 
     pub(crate) fn on_delete_buffers(&mut self) {
         self.buffers.clear();
+    }
+
+    /// GL_ELEMENT_ARRAY_BUFFER, attrib pointers and vertex-attrib enables
+    /// are VAO state: forget them whenever the VAO binding changes.
+    pub(crate) fn bind_vertex_array(&mut self, vao: u32) -> bool {
+        if self.vao == Some(vao) {
+            return true;
+        }
+        self.vao = Some(vao);
+        self.attrib_ptr.clear();
+        self.enables.clear();
+        self.buffers.retain(|&target, _| target != 0x8893);
+        false
     }
 
     pub(crate) fn on_delete_program(&mut self) {
@@ -59,11 +81,14 @@ impl StateTracker {
     }
 
     /// Returns `true` when the call can be skipped (state already set).
+    /// Bindings live on the current texture unit, so both take part in
+    /// the key.
     pub(crate) fn bind_texture(&mut self, target: u32, id: u32) -> bool {
-        if self.textures.get(&target) == Some(&id) {
+        let unit = self.active_tex.unwrap_or(0x84c0);
+        if self.textures.get(&(unit, target)) == Some(&id) {
             return true;
         }
-        self.textures.insert(target, id);
+        self.textures.insert((unit, target), id);
         false
     }
 
@@ -75,19 +100,18 @@ impl StateTracker {
         false
     }
 
+    /// Only `GL_ARRAY_BUFFER` and `GL_ELEMENT_ARRAY_BUFFER` are tracked:
+    /// indexed binding points (`glBindBufferBase`/`Range`) also mutate the
+    /// generic binding of other targets behind our back, so those always
+    /// forward. `GL_ELEMENT_ARRAY_BUFFER` state is dropped on VAO changes.
     pub(crate) fn bind_buffer(&mut self, target: u32, id: u32) -> bool {
+        if target != 0x8892 && target != 0x8893 {
+            return false;
+        }
         if self.buffers.get(&target) == Some(&id) {
             return true;
         }
         self.buffers.insert(target, id);
-        false
-    }
-
-    pub(crate) fn tex_parameter(&mut self, target: u32, pname: u32, param: i32) -> bool {
-        if self.tex_params.get(&(target, pname)) == Some(&param) {
-            return true;
-        }
-        self.tex_params.insert((target, pname), param);
         false
     }
 
@@ -247,7 +271,6 @@ mod handlers {
     state_fn!(glBindTexture, bind_texture, target: u32 => 0, id: u32 => 1);
     state_fn!(glActiveTexture, active_texture, tex: u32 => 0);
     state_fn!(glBindBuffer, bind_buffer, target: u32 => 0, id: u32 => 1);
-    state_fn!(glTexParameteri, tex_parameter, target: u32 => 0, pname: u32 => 1, param: i32 => 2);
     state_fn!(glBlendFunc, blend_func, s: u32 => 0, d: u32 => 1);
     state_fn!(glBlendFuncSeparate, blend_func_separate, a: u32 => 0, b: u32 => 1, c: u32 => 2, d: u32 => 3);
     state_fn!(glDepthFunc, depth_func, func: u32 => 0);
@@ -304,6 +327,23 @@ mod handlers {
         }
         // SAFETY: the context is current on this thread.
         unsafe { driver::glUseProgram(program) };
+    }
+
+    #[allow(non_snake_case)]
+    pub(super) fn glBindVertexArray(env: &mut Environment, regs: &mut Regs) {
+        let Some(_) = current(env) else {
+            software("glBindVertexArray", env, regs);
+            return;
+        };
+        let array = regs.arg_int(0) as u32;
+        {
+            let mut t = tracker().lock().expect("gl state");
+            if t.bind_vertex_array(array) {
+                return;
+            }
+        }
+        // SAFETY: the context is current on this thread.
+        unsafe { driver::glBindVertexArray(array) };
     }
 
     #[allow(non_snake_case)]
@@ -481,7 +521,6 @@ pub(super) fn register(tables: &mut [(&'static str, i2d64_core::abi::HostFn)]) {
         ("glBindTexture", handlers::glBindTexture as HostFn),
         ("glActiveTexture", handlers::glActiveTexture as HostFn),
         ("glBindBuffer", handlers::glBindBuffer as HostFn),
-        ("glTexParameteri", handlers::glTexParameteri as HostFn),
         ("glBlendFunc", handlers::glBlendFunc as HostFn),
         ("glBlendFuncSeparate", handlers::glBlendFuncSeparate as HostFn),
         ("glDepthFunc", handlers::glDepthFunc as HostFn),
@@ -491,6 +530,7 @@ pub(super) fn register(tables: &mut [(&'static str, i2d64_core::abi::HostFn)]) {
         ("glEnable", handlers::glEnable as HostFn),
         ("glDisable", handlers::glDisable as HostFn),
         ("glUseProgram", handlers::glUseProgram as HostFn),
+        ("glBindVertexArray", handlers::glBindVertexArray as HostFn),
         ("glVertexAttribPointer", handlers::glVertexAttribPointer as HostFn),
         ("glUniform1i", handlers::glUniform1i as HostFn),
         ("glUniform1fv", handlers::glUniform1fv as HostFn),
@@ -545,6 +585,54 @@ mod gl_state_tests {
         assert!(!t.enable(0x0b71, true));
         t.clear();
         assert!(!t.enable(0x0b71, true), "query flush forces forward");
+    }
+
+    #[test]
+    fn same_texture_on_two_units_both_forward() {
+        // The regression behind the black boxes: texture bindings are
+        // per texture unit, so binding the same texture after switching
+        // units must NOT be skipped.
+        let mut t = StateTracker::default();
+        assert!(!t.active_texture(0x84c0));
+        assert!(!t.bind_texture(0x0de1, 7), "unit 0 binds tex 7");
+        assert!(!t.active_texture(0x84c1));
+        assert!(
+            !t.bind_texture(0x0de1, 7),
+            "same texture on unit 1 must forward"
+        );
+        assert!(t.bind_texture(0x0de1, 7), "immediate repeat may skip");
+        assert!(!t.active_texture(0x84c0));
+        assert!(
+            t.bind_texture(0x0de1, 7),
+            "unit 0 still holds tex 7 — the repeat is genuinely redundant"
+        );
+        assert!(
+            !t.bind_texture(0x0de1, 8),
+            "a different texture on unit 0 must forward"
+        );
+    }
+
+    #[test]
+    fn vao_switch_resets_attribs_enables_and_element_buffers() {
+        let mut t = StateTracker::default();
+        assert!(!t.bind_vertex_array(1));
+        assert!(!t.bind_buffer(0x8893, 5), "element buffer on VAO 1");
+        assert!(!t.vertex_attrib_pointer(0, 3, 0x1406, 0, 12, 0));
+        assert!(!t.enable(0x8642, true), "vertex attrib enable on VAO 1");
+        assert!(!t.bind_vertex_array(2), "VAO switch forwards");
+        assert!(!t.bind_buffer(0x8893, 5), "element buffer re-forwards");
+        assert!(
+            !t.vertex_attrib_pointer(0, 3, 0x1406, 0, 12, 0),
+            "attrib pointer re-forwards after VAO switch"
+        );
+        assert!(!t.enable(0x8642, true), "enable re-forwards after VAO switch");
+    }
+
+    #[test]
+    fn untracked_buffer_targets_always_forward() {
+        let mut t = StateTracker::default();
+        assert!(!t.bind_buffer(0x8a11, 3), "uniform buffer target not cached");
+        assert!(!t.bind_buffer(0x8a11, 3), "still forwards on repeat");
     }
 
     #[test]
