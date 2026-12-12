@@ -93,8 +93,12 @@ jobs:
             egl=$(find /tmp/angle-stage -name 'libEGL*angle*.so' | head -1)
             gles=$(find /tmp/angle-stage -name 'libGLESv2*angle*.so' | head -1)
             if [ -n "$egl" ] && [ -n "$gles" ]; then
+              # Standard names for the in-app loader, original names too so
+              # any DT_NEEDED between the pair still resolves.
               cp "$egl" android/app/src/main/jniLibs/arm64-v8a/libEGL_angle.so
               cp "$gles" android/app/src/main/jniLibs/arm64-v8a/libGLESv2_angle.so
+              cp "$egl" "android/app/src/main/jniLibs/arm64-v8a/$(basename "$egl")"
+              cp "$gles" "android/app/src/main/jniLibs/arm64-v8a/$(basename "$gles")"
               find /tmp/angle-stage -iname '*NOTICE*' -o -iname 'LICENSE*' -o -iname 'PROVENANCE*' -o -iname 'AUTHORS' \
                 | xargs -r -I{} sh -c 'echo; echo "==== {} ===="; cat "{}"' \
                 > android/app/src/main/assets/ANGLE-NOTICE.txt || true
