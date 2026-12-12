@@ -183,6 +183,28 @@ pub struct AutoStubHit {
 /// `[tag] symbol=<name> action=<what> caller=<symbolicated caller> pc=<hex> image=<image>`,
 /// followed by indented lines saying what happened, what was done
 /// about it, and how to fix it.
+/// Push `val` exactly as `format!("{:#x}")` would render it (lowercase,
+/// `0x` prefix, no padding) without the temporary allocations.
+fn push_hex(out: &mut String, val: u64) {
+    out.push_str("0x");
+    if val == 0 {
+        out.push('0');
+        return;
+    }
+    let mut shift = 60;
+    while shift > 0 && (val >> shift) & 0xf == 0 {
+        shift -= 4;
+    }
+    loop {
+        let nibble = ((val >> shift) & 0xf) as u32;
+        out.push(char::from_digit(nibble, 16).unwrap_or('0'));
+        if shift == 0 {
+            break;
+        }
+        shift -= 4;
+    }
+}
+
 fn unimplemented_log_text(
     tag: &str,
     symbol: &str,
@@ -594,14 +616,17 @@ impl Environment {
             .map(|e| (trace.then(|| e.name.clone()), e.func))
         {
             Some((name, func)) => {
-                let args = if trace {
-                    self.describe_call_args(regs)
-                } else {
-                    String::new()
-                };
-                func(self, regs);
-                if let Some(name) = name {
-                    let clean = name.strip_prefix('_').unwrap_or(&name);
+                // The crash-call ring drops allocator / lifecycle
+                // boilerplate (i2d64_log::trace_is_noise) and ObjC ARC /
+                // msgSend spam, and the debug log only prints at debug
+                // level. Building the argument description for those
+                // calls cost more than many handlers themselves at
+                // Minecraft's 100k+ calls per second, so the text is
+                // only assembled when something will actually keep it:
+                // identical ring and verbose output, minus the waste.
+                let dbg_on = i2d64_log::debug_enabled(module_path!());
+                let ring_wants = name.as_ref().is_some_and(|name| {
+                    let clean = name.strip_prefix('_').unwrap_or(name);
                     let is_noisy_arc = matches!(
                         clean,
                         "objc_retain"
@@ -613,13 +638,35 @@ impl Environment {
                             | "objc_retainAutoreleaseReturnValue"
                             | "objc_claimAutoreleasedReturnValue"
                     );
-                    let line = format!("{name} (pc {:#x}){args} -> {:#x}", regs.pc, regs.x[0]);
-                    // Crash-report ring stays noise-filtered; the verbose
-                    // log gets EVERY call with args and return value.
-                    if !is_noisy_arc && !clean.starts_with("objc_msgSend") {
-                        i2d64_log::record_call(line.clone());
+                    !is_noisy_arc
+                        && !clean.starts_with("objc_msgSend")
+                        && !i2d64_log::trace_is_noise(name.trim())
+                });
+                let keep = name.is_some() && (ring_wants || dbg_on);
+                let args = if keep {
+                    self.describe_call_args(regs)
+                } else {
+                    String::new()
+                };
+                func(self, regs);
+                if let Some(name) = name {
+                    if keep {
+                        let mut line = String::with_capacity(name.len() + args.len() + 48);
+                        line.push_str(&name);
+                        line.push_str(" (pc ");
+                        push_hex(&mut line, regs.pc);
+                        line.push_str(")");
+                        line.push_str(&args);
+                        line.push_str(" -> ");
+                        push_hex(&mut line, regs.x[0]);
+                        // Crash-report ring stays noise-filtered; the
+                        // verbose log gets EVERY call with args and
+                        // return value.
+                        if ring_wants {
+                            i2d64_log::record_call(line.clone());
+                        }
+                        i2d64_log::log_dbg!("hle: {line}");
                     }
-                    i2d64_log::log_dbg!("hle: {line}");
                 }
             }
             None => {
@@ -697,15 +744,18 @@ impl Environment {
     /// is what makes the verbose log enough to reconstruct every call a
     /// game made and what it saw back.
     fn describe_call_args(&self, regs: &Regs) -> String {
-        let mut out = String::new();
+        const KEYS: [&str; 4] = [" x0=", " x1=", " x2=", " x3="];
+        let mut out = String::with_capacity(64);
         for (i, val) in regs.x[..4].iter().enumerate() {
-            out.push_str(&format!(" x{i}="));
+            out.push_str(KEYS[i]);
             let untagged = val & 0x00ff_ffff_ffff_ffff;
             if let Some(region) = self.memory.region_containing(untagged).filter(|region| {
                 region.prot & crate::memory::PROT_READ != 0 && region.contains(untagged, 1)
             }) {
-                // Peek a bounded C string at the pointer.
-                let mut bytes = Vec::new();
+                // Peek a bounded C string at the pointer (stack buffer:
+                // this runs for every traced call).
+                let mut bytes = [0u8; 120];
+                let mut len = 0usize;
                 let mut ok = true;
                 for off in 0..(region.end() - untagged).min(120) {
                     let b = unsafe { *((untagged + off) as *const u8) };
@@ -716,16 +766,17 @@ impl Environment {
                         ok = false;
                         break;
                     }
-                    bytes.push(b);
+                    bytes[len] = b;
+                    len += 1;
                 }
-                if ok && !bytes.is_empty() {
+                if ok && len > 0 {
                     out.push('"');
-                    out.push_str(&String::from_utf8_lossy(&bytes));
+                    out.push_str(&String::from_utf8_lossy(&bytes[..len]));
                     out.push('"');
                     continue;
                 }
             }
-            out.push_str(&format!("{val:#x}"));
+            push_hex(&mut out, *val);
         }
         out
     }
@@ -1680,5 +1731,61 @@ mod tests {
         println!("{}", scenario(Mode::NotifyOne, 7, 0, 2));
         println!("{}", scenario(Mode::NotifyAll, 7, 0, 2));
         println!("{}", scenario(Mode::NotifyAllFair, 7, 0, 2));
+    }
+}
+
+#[cfg(test)]
+mod trace_format_tests {
+    use super::*;
+
+    /// The trace line builder must stay byte-identical to the old
+    /// `format!("{:#x}")` output — crash-report readers parse it.
+    #[test]
+    fn push_hex_matches_format_exactly() {
+        for v in [
+            0u64,
+            1,
+            0xf,
+            0x10,
+            0xff,
+            0x100,
+            0x1403,
+            0xdead_beef,
+            0x1_0000_0000,
+            0xb400_007a_b5a4_7b00,
+            u64::MAX,
+        ] {
+            let mut s = String::new();
+            push_hex(&mut s, v);
+            assert_eq!(s, format!("{:#x}", v), "for {v:#x}");
+        }
+    }
+
+    /// Argument rendering keeps its exact shape: pointers to printable
+    /// C strings quote the text, everything else prints as hex.
+    #[test]
+    fn describe_call_args_format_is_stable() {
+        let mut env = Environment::new(Settings {
+            unimplemented_behavior: UnimplementedBehavior::ReturnZero,
+            ..Settings::default()
+        });
+        env.memory
+            .map_fixed(
+                0x2000_0000,
+                0x1000,
+                crate::memory::PROT_READ | crate::memory::PROT_WRITE,
+                "trace_fmt_test",
+            )
+            .unwrap();
+        let text = b"hi\0";
+        unsafe {
+            std::ptr::copy_nonoverlapping(text.as_ptr(), 0x2000_0100 as *mut u8, text.len());
+        }
+        let mut regs = Regs::new();
+        regs.x[0] = 0x2;
+        regs.x[1] = 0x2000_0100;
+        regs.x[2] = 0;
+        regs.x[3] = 0x1403;
+        assert_eq!(env.describe_call_args(&regs), " x0=0x2 x1=\"hi\" x2=0x0 x3=0x1403");
     }
 }

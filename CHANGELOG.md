@@ -1,5 +1,21 @@
 # Changelog
 
+## 2026-12-13 — stop paying for discarded trace text on every call
+Both Minecrafts make 140k–280k emulated calls per second, and the default
+tracing path built a full formatted argument description (with C-string
+peeking, eight `format!` temporaries and a linear memory-map scan) for
+every single call — then threw most of it away: allocator/lifecycle
+boilerplate is noise-filtered from the crash-call ring, ObjC msgSend/ARC
+is skipped, and the debug log only prints in verbose mode. At Minecraft's
+call rates this burned 15–30% of a CPU core on text nobody kept, on the
+render thread and on the world loader.
+The trace text is now assembled only when the ring or the verbose log
+will actually keep it, and the remaining strings build without
+per-call temporaries. Ring content, crash reports and verbose logs are
+byte-identical (pinned by tests); only the waste is gone. Expect higher
+and steadier frame rates in both Minecrafts and faster world loading in
+1.17.
+
 ## 2026-12-12 — real device zlib, typed NSUserDefaults, JSON class-cluster
 - Forwarded zlib now binds the host `libz` (`libz.so`/`libz.so.1`/`libz.1.dylib`)
   when the symbol is not in the process image — on Android nothing linked
