@@ -523,14 +523,7 @@ pub fn s_dispatch_async_f(env: &mut Environment, regs: &mut Regs) {
     let queue = regs.arg_int(0);
     let ctx = regs.arg_int(1);
     let func = regs.arg_int(2);
-    // #47+ model: global-queue work spawns a real detached thread. #46-era
-    // binaries (`legacy_sync`) queue it to the main-queue drain instead —
-    // the serialized job model every old title ran and was tuned against.
-    if queue != 0
-        && queue == crate::state(env).dispatch.global_queue_ptr
-        && env.worker_session().is_some()
-        && !env.legacy_sync
-    {
+    if queue != 0 && queue == crate::state(env).dispatch.global_queue_ptr && env.worker_session().is_some() {
         let mut handle = 0u64;
         let mut worker = *regs;
         worker.x[0] = &mut handle as *mut u64 as u64;

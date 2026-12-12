@@ -409,14 +409,12 @@ pub struct Environment {
     /// Mach-O of the main executable (kept for symbolication helpers).
     pub main_macho: Option<MachO>,
     /// Compatibility mode chosen from the main executable's deployment
-    /// target (`minos < 9`, i.e. #46-era games): these run with the exact
-    /// #46 sync/threading model they were built and tuned against —
-    /// instant-success Mach semaphore/mach_msg stubs, the environment lock
-    /// held across guest calls (serialized guest execution), and GCD
-    /// asyncs queued to the main-queue drain instead of spawning threads.
-    /// Modern binaries (minos >= 9, e.g. MC 1.17) keep the real parallel
-    /// model (#47+) that they need.
-    pub legacy_sync: bool,
+    /// target (`minos < 9`, i.e. #46-era games): these see the classic
+    /// instant-success Mach semaphore/mach_msg stubs (the #46 semantics
+    /// every old title was built and tuned against) instead of real
+    /// blocking sync. Modern binaries (minos >= 9, e.g. MC 1.17) keep the
+    /// real implementations that they need.
+    pub legacy_mach_sync: bool,
     /// When the run started.
     pub started_at: std::time::Instant,
     /// Full crash report text captured on stop/crash for the Crash Handler UI.
@@ -461,7 +459,7 @@ impl Environment {
             app_name: String::new(),
             app_arch: String::new(),
             main_macho: None,
-            legacy_sync: false,
+            legacy_mach_sync: false,
             started_at: std::time::Instant::now(),
             last_crash_report: Mutex::new(None),
         }
