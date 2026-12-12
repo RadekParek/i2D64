@@ -98,6 +98,13 @@ gradle wrapper --gradle-version 8.10.2 --distribution-type bin
 # → android/app/build/outputs/apk/debug/app-debug.apk
 ```
 
+CI additionally bundles the ANGLE driver (`libEGL_angle.so` + `libGLESv2_angle.so`)
+into the APK so the ANGLE graphics backend works on every device. For a local
+build you can do the same: drop those two arm64 libraries into
+`android/app/src/main/jniLibs/arm64-v8a/` before `./gradlew assembleDebug`
+(pinned source: the `angle-arm64-v8a-*` releases of chromium/angle builds).
+Without them the ANGLE backend falls back to the native GLES driver.
+
 The Mach-O parser, IPA scanner and inspector also build and test on any host:
 
 ```bash

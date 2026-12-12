@@ -10,6 +10,8 @@ import android.graphics.Typeface;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.view.DisplayCutout;
+import android.view.WindowInsets;
 import android.view.Gravity;
 import android.view.View;
 import android.view.Window;
@@ -44,6 +46,24 @@ public final class MainActivity extends Activity {
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(Ui.BG_PRIMARY);
+
+        // Keep content clear of the display cutout (notch): a small top
+        // inset so the first row is not clipped or hidden behind it.
+        if (Build.VERSION.SDK_INT >= 28) {
+            root.setOnApplyWindowInsetsListener(
+                    new View.OnApplyWindowInsetsListener() {
+                        @Override
+                        public WindowInsets onApplyWindowInsets(View v, WindowInsets insets) {
+                            DisplayCutout cutout = insets.getDisplayCutout();
+                            if (cutout != null && cutout.getSafeInsetTop() > 0) {
+                                v.setPadding(v.getPaddingLeft(),
+                                        cutout.getSafeInsetTop() + Ui.dp(MainActivity.this, 4),
+                                        v.getPaddingRight(), v.getPaddingBottom());
+                            }
+                            return insets;
+                        }
+                    });
+        }
 
         contentFrame = new FrameLayout(this);
         LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(

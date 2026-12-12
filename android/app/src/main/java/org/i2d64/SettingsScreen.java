@@ -29,14 +29,14 @@ public final class SettingsScreen {
     private static final String[] SCALE_LABELS = {"0.5x", "1x", "2x", "3x"};
     private static final double[] SCALES = {0.5, 1.0, 2.0, 3.0};
 
-    private static final String[] BACKEND_LABELS = {"Vulkan", "OpenGL ES 3.2", "ANGLE"};
+    private static final String[] BACKEND_LABELS = {"Metal \u2192 Vulkan", "OpenGL ES 3.2", "ANGLE"};
     private static final String[] BACKEND_KEYS = {"vulkan", "gles", "angle"};
 
     private static final String[] LOG_LABELS = {"Off", "On", "Verbose"};
     private static final String[] LOG_KEYS = {"off", "on", "verbose"};
 
-    private static final String[] LANG_LABELS = {
-            "Device default", "English", "Slovenčina", "Čeština", "Polski", "Magyar",
+    private static final String[] LANG_NAMES = {
+            "English", "Slovenčina", "Čeština", "Polski", "Magyar",
             "Deutsch", "Español", "Français", "Italiano", "Português", "Nederlands",
             "Русский", "日本語", "한국어", "中文"
     };
@@ -46,16 +46,31 @@ public final class SettingsScreen {
             "ru", "ja", "ko", "zh"
     };
 
-    private static final String[] RAM_LABELS = {
-            "Device default", "2 GB", "4 GB", "6 GB", "8 GB", "12 GB", "16 GB", "32 GB"
+    private static final String[] RAM_CHOICES = {
+            "2 GB", "4 GB", "6 GB", "8 GB", "12 GB", "16 GB", "32 GB"
     };
-    private static final int[] RAM_MB = {0, 2048, 4096, 6144, 8192, 12288, 16384, 32768};
+    private static final int[] RAM_MB = {2048, 4096, 6144, 8192, 12288, 16384, 32768};
 
     private SettingsScreen() {}
 
     private static int scaleChoice(SharedPreferences prefs) {
         int i = prefs.getInt("render_scale", 1);
         return i >= 0 && i < SCALES.length ? i : 1;
+    }
+
+    /** "Device default (X)" for the language spinner. */
+    private static String langDefaultLabel(Context c) {
+        String dev = Locale.getDefault().getLanguage();
+        String name = Locale.getDefault().getDisplayName(Locale.ENGLISH);
+        if (name == null || name.isEmpty()) name = dev;
+        return "Device default (" + name + ")";
+    }
+
+    /** "Device default (X GB)" for the RAM spinner. */
+    private static String ramDefaultLabel(Context c) {
+        int mb = deviceRamMb(c);
+        String gb = (mb % 1024 == 0) ? String.valueOf(mb / 1024) : String.format(Locale.US, "%.1f", mb / 1024.0);
+        return "Device default (" + gb + " GB)";
     }
 
     /** Effective language code: the override, or the device language. */
@@ -85,7 +100,7 @@ public final class SettingsScreen {
 
     public static void loadPersisted(Context c) {
         SharedPreferences prefs = c.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
-        String deviceId = prefs.getString("device_id", "iphone15promax");
+        String deviceId = prefs.getString("device_id", "iphone18promax");
         boolean autoStub = prefs.getBoolean("auto_stub", false);
         boolean vsync = prefs.getBoolean("vsync", true);
         int refreshHz = prefs.getInt("refresh_rate_hz", 120);
@@ -136,7 +151,7 @@ public final class SettingsScreen {
         LinearLayout gfxCard = Ui.card(a);
 
         final RadioGroup backendGroup = choiceGroup(a, BACKEND_LABELS,
-                indexOf(prefs.getString("graphics_backend", "vulkan"), BACKEND_KEYS));
+                indexOf(prefs.getString("graphics_backend", "vulkan"), BACKEND_KEYS), true);
         gfxCard.addView(Ui.title(a, "Graphics backend", 15f));
         gfxCard.addView(backendGroup);
         backendGroup.setOnCheckedChangeListener(new RadioGroup.OnCheckedChangeListener() {
@@ -148,7 +163,7 @@ public final class SettingsScreen {
             }
         });
 
-        final RadioGroup scaleGroup = choiceGroup(a, SCALE_LABELS, scaleChoice(prefs));
+        final RadioGroup scaleGroup = choiceGroup(a, SCALE_LABELS, scaleChoice(prefs), false);
         gfxCard.addView(Ui.title(a, "Resolution scale", 15f));
         gfxCard.addView(scaleGroup);
         scaleGroup.setOnCheckedChangeListener(new RadioGroup.OnCheckedChangeListener() {
@@ -180,7 +195,7 @@ public final class SettingsScreen {
         sysCard.addView(Ui.title(a, "Device profile", 15f));
         final Spinner deviceSpinner = spinner(a, modelLabels);
         sysCard.addView(deviceSpinner);
-        String devSel = prefs.getString("device_id", "iphone15promax");
+        String devSel = prefs.getString("device_id", "iphone18promax");
         int devIdx = modelIds.indexOf(devSel);
         if (devIdx >= 0) deviceSpinner.setSelection(devIdx);
         deviceSpinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
@@ -198,7 +213,10 @@ public final class SettingsScreen {
         });
 
         sysCard.addView(Ui.title(a, "Language", 15f));
-        final Spinner langSpinner = spinner(a, java.util.Arrays.asList(LANG_LABELS));
+        final List<String> langLabels = new ArrayList<>();
+        langLabels.add(langDefaultLabel(a));
+        langLabels.addAll(java.util.Arrays.asList(LANG_NAMES));
+        final Spinner langSpinner = spinner(a, langLabels);
         sysCard.addView(langSpinner);
         int langIdx = indexOf(prefs.getString("language", ""), LANG_KEYS);
         langSpinner.setSelection(langIdx);
@@ -217,21 +235,26 @@ public final class SettingsScreen {
         });
 
         sysCard.addView(Ui.title(a, "RAM limit", 15f));
-        final Spinner ramSpinner = spinner(a, java.util.Arrays.asList(RAM_LABELS));
+        final List<String> ramLabels = new ArrayList<>();
+        ramLabels.add(ramDefaultLabel(a));
+        ramLabels.addAll(java.util.Arrays.asList(RAM_CHOICES));
+        final Spinner ramSpinner = spinner(a, ramLabels);
         sysCard.addView(ramSpinner);
         int ramSel = prefs.getInt("ram_limit_mb", 0);
         int ramIdx = 0;
         for (int i = 0; i < RAM_MB.length; i++) {
-            if (RAM_MB[i] == ramSel) ramIdx = i;
+            if (RAM_MB[i] == ramSel) ramIdx = i + 1;
         }
         ramSpinner.setSelection(ramIdx);
         ramSpinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
             @Override
             public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
-                if (position >= 0 && position < RAM_MB.length) {
-                    prefs.edit().putInt("ram_limit_mb", RAM_MB[position]).apply();
-                    applyNow(a);
+                if (position == 0) {
+                    prefs.edit().putInt("ram_limit_mb", 0).apply();
+                } else if (position - 1 < RAM_MB.length) {
+                    prefs.edit().putInt("ram_limit_mb", RAM_MB[position - 1]).apply();
                 }
+                applyNow(a);
             }
 
             @Override
@@ -244,7 +267,7 @@ public final class SettingsScreen {
         root.addView(Ui.sectionHeader(a, "LOGGING"));
         LinearLayout logCard = Ui.card(a);
         logCard.addView(Ui.title(a, "Logging", 15f));
-        final RadioGroup logGroup = choiceGroup(a, LOG_LABELS, indexOf(prefs.getString("log_mode", "on"), LOG_KEYS));
+        final RadioGroup logGroup = choiceGroup(a, LOG_LABELS, indexOf(prefs.getString("log_mode", "on"), LOG_KEYS), false);
         logCard.addView(logGroup);
         logGroup.setOnCheckedChangeListener(new RadioGroup.OnCheckedChangeListener() {
             @Override
@@ -261,7 +284,7 @@ public final class SettingsScreen {
 
         final Switch showHudSwitch = new Switch(a);
         showHudSwitch.setChecked(prefs.getBoolean("show_hud", true));
-        dispCard.addView(switchRow(a, "Show HUD", showHudSwitch));
+        dispCard.addView(switchRow(a, "Performance stats", showHudSwitch));
         showHudSwitch.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
             @Override
             public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
@@ -348,18 +371,21 @@ public final class SettingsScreen {
         return s;
     }
 
-    private static RadioGroup choiceGroup(Context a, String[] labels, int checked) {
+    private static RadioGroup choiceGroup(Context a, String[] labels, int checked, boolean vertical) {
         RadioGroup group = new RadioGroup(a);
-        group.setOrientation(RadioGroup.HORIZONTAL);
+        group.setOrientation(vertical ? RadioGroup.VERTICAL : RadioGroup.HORIZONTAL);
         for (int i = 0; i < labels.length; i++) {
             android.widget.RadioButton rb = new android.widget.RadioButton(a);
             rb.setId(i + 1);
             rb.setText(labels[i]);
             rb.setTextSize(13f);
+            rb.setSingleLine(true);
             rb.setTextColor(Ui.TEXT_SECONDARY);
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-            lp.rightMargin = Ui.dp(a, 14);
+            LinearLayout.LayoutParams lp = vertical
+                    ? new LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+                    : new LinearLayout.LayoutParams(
+                            0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
             group.addView(rb, lp);
         }
         group.check(checked + 1);

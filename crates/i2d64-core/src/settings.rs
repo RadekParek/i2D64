@@ -34,12 +34,60 @@ pub struct DeviceModel {
 /// entry is the default.
 pub const DEVICE_MODELS: &[DeviceModel] = &[
     DeviceModel {
-        id: "iphone15promax",
-        marketing_name: "iPhone 15 Pro Max",
-        model_identifier: "iPhone16,2",
-        screen_points: (393.0, 852.0),
+        id: "iphone18promax",
+        marketing_name: "iPhone 18 Pro Max",
+        model_identifier: "iPhone19,3",
+        screen_points: (440.0, 956.0),
         scale: 3.0,
-        native_pixels: (1179, 2556),
+        native_pixels: (1320, 2868),
+    },
+    DeviceModel {
+        id: "iphone18pro",
+        marketing_name: "iPhone 18 Pro",
+        model_identifier: "iPhone19,2",
+        screen_points: (402.0, 874.0),
+        scale: 3.0,
+        native_pixels: (1206, 2622),
+    },
+    DeviceModel {
+        id: "iphone18",
+        marketing_name: "iPhone 18",
+        model_identifier: "iPhone19,1",
+        screen_points: (402.0, 874.0),
+        scale: 3.0,
+        native_pixels: (1206, 2622),
+    },
+    DeviceModel {
+        id: "iphone17promax",
+        marketing_name: "iPhone 17 Pro Max",
+        model_identifier: "iPhone18,4",
+        screen_points: (440.0, 956.0),
+        scale: 3.0,
+        native_pixels: (1320, 2868),
+    },
+    DeviceModel {
+        id: "iphone17pro",
+        marketing_name: "iPhone 17 Pro",
+        model_identifier: "iPhone18,3",
+        screen_points: (402.0, 874.0),
+        scale: 3.0,
+        native_pixels: (1206, 2622),
+    },
+    DeviceModel {
+        id: "iphone17air",
+        marketing_name: "iPhone 17 Air",
+        model_identifier: "iPhone18,2",
+        screen_points: (430.0, 932.0),
+        scale: 3.0,
+        native_pixels: (1290, 2796),
+    },
+    DeviceModel {
+        id: "iphone17",
+        marketing_name: "iPhone 17",
+        model_identifier: "iPhone18,1",
+        screen_points: (402.0, 874.0),
+        scale: 3.0,
+        native_pixels: (1206, 2622),
     },
     DeviceModel {
         id: "iphone16promax",
@@ -61,6 +109,22 @@ pub const DEVICE_MODELS: &[DeviceModel] = &[
         id: "iphone16",
         marketing_name: "iPhone 16",
         model_identifier: "iPhone17,3",
+        screen_points: (393.0, 852.0),
+        scale: 3.0,
+        native_pixels: (1179, 2556),
+    },
+    DeviceModel {
+        id: "iphone16e",
+        marketing_name: "iPhone 16e",
+        model_identifier: "iPhone17,5",
+        screen_points: (390.0, 844.0),
+        scale: 3.0,
+        native_pixels: (1170, 2532),
+    },
+    DeviceModel {
+        id: "iphone15promax",
+        marketing_name: "iPhone 15 Pro Max",
+        model_identifier: "iPhone16,2",
         screen_points: (393.0, 852.0),
         scale: 3.0,
         native_pixels: (1179, 2556),
@@ -488,7 +552,7 @@ mod tests {
     #[test]
     fn default_model_is_first() {
         let settings = Settings::default();
-        assert_eq!(settings.device_model().id, "iphone15promax");
+        assert_eq!(settings.device_model().id, "iphone18promax");
         assert!(!settings.network_enabled);
         // Auto-stub is opt-in: by default an unimplemented symbol
         // stops the run with a report instead of faking a result.
@@ -502,6 +566,8 @@ mod tests {
     #[test]
     fn effective_resolution_scales_and_clamps() {
         let mut settings = Settings::default();
+        // Pinned to a fixed model so this is independent of the default.
+        settings.device_model_id = "iphone15promax".to_string();
         settings.render_scale = 0.5;
         assert_eq!(settings.effective_resolution(), (590, 1278));
         settings.render_scale = 99.0;
@@ -524,7 +590,7 @@ mod tests {
         assert!(settings.network_enabled);
         assert_eq!(settings.render_scale, 2.0);
         assert!(settings.auto_stub);
-        assert_eq!(settings.device_model().id, "iphone15promax");
+        assert_eq!(settings.device_model().id, "iphone18promax");
     }
 
     #[test]
