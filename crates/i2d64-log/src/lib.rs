@@ -284,7 +284,11 @@ pub fn note_guest_call() {
 
 /// Allocator / lifecycle boilerplate that floods the trace ring without
 /// ever being the interesting signal (hundreds of entries per frame).
-/// I/O, pthread, syscalls, rand and string *algorithms* stay in.
+/// Lock/unlock pairs and the TLV bootstrap are included: they fire at
+/// hundreds of thousands per second, the guest locks carry no state to
+/// inspect, and every access is identical to the last. Condition waits,
+/// once/init/destroy, I/O, syscalls, rand and string *algorithms* stay
+/// in.
 pub fn trace_is_noise(sym: &str) -> bool {
     if sym == "free" {
         return true;
@@ -299,6 +303,13 @@ pub fn trace_is_noise(sym: &str) -> bool {
         "bzero",
         "__cxa_atexit",
         "__shared_weak_count",
+        "tlv_bootstrap",
+        "mutex4lockEv",
+        "mutex6unlockEv",
+        "mutex8try_lockEv",
+        "pthread_mutex_lock",
+        "pthread_mutex_unlock",
+        "pthread_mutex_trylock",
     ];
     if NOISE.iter().any(|n| sym.contains(n)) {
         return true;
@@ -694,13 +705,26 @@ mod noise_filter_tests {
         assert!(trace_is_noise("_Znwm"));
         assert!(trace_is_noise("memset"));
         assert!(trace_is_noise("__shared_weak_count16__release_sharedEv"));
+        assert!(trace_is_noise("_tlv_bootstrap"));
+        assert!(trace_is_noise("_ZNSt3__15mutex4lockEv"));
+        assert!(trace_is_noise("_ZNSt3__15mutex6unlockEv"));
+        assert!(trace_is_noise("_ZNSt3__115recursive_mutex4lockEv"));
+        assert!(trace_is_noise("_ZNSt3__15mutex8try_lockEv"));
+        assert!(trace_is_noise("pthread_mutex_lock"));
+        assert!(trace_is_noise("pthread_mutex_unlock"));
+        assert!(trace_is_noise("pthread_mutex_trylock"));
         assert!(trace_is_noise("_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEED1Ev"));
         assert!(trace_is_noise("_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEC1ERKS5_"));
         // Algorithms, I/O, locks and GL stay in the ring.
         assert!(!trace_is_noise("memcmp"));
         assert!(!trace_is_noise("memcpy"));
         assert!(!trace_is_noise("sin"));
-        assert!(!trace_is_noise("_ZNSt3__15mutex4lockEv"));
+        assert!(!trace_is_noise("_ZNSt3__118condition_variable4waitERNS_11unique_lockINS_5mutexEEE"));
+        assert!(!trace_is_noise("pthread_mutex_init"));
+        assert!(!trace_is_noise("pthread_mutex_destroy"));
+        assert!(!trace_is_noise("pthread_cond_wait"));
+        assert!(!trace_is_noise("usleep"));
+        assert!(!trace_is_noise("semaphore_wait"));
         assert!(!trace_is_noise("glDrawElements"));
         assert!(!trace_is_noise("_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE9push_backEc"));
     }

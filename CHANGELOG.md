@@ -1,5 +1,20 @@
 # Changelog
 
+## 2026-12-13 — Minecraft 1.17 fps: cheaper hot calls, smarter clock boosts
+- The trace noise filter now also drops lock/unlock pairs (`std::mutex`,
+  `pthread_mutex_*`, `try_lock`) and `_tlv_bootstrap`: together they were
+  ~250k calls per second in MC 1.17, every one building log text and
+  entering the crash-call ring with nothing to inspect (the guest locks
+  carry no state, and every bootstrap call is identical). Condition
+  waits, once/init/destroy, I/O and string algorithms stay in the ring;
+  verbose mode still traces everything.
+- Region lookups (run up to four times per traced call) binary-search the
+  already sorted, non-overlapping region table instead of scanning it.
+- The ADPF performance-hint session (Android 13+) now reports the *real*
+  per-frame work duration from the render thread instead of wall-clock
+  ticks, so the scheduler raises CPU/GPU clocks when the game falls
+  behind the 16 ms frame target and relaxes them again at speed.
+
 ## 2026-12-13 — stop paying for discarded trace text on every call
 Both Minecrafts make 140k–280k emulated calls per second, and the default
 tracing path built a full formatted argument description (with C-string

@@ -610,39 +610,43 @@ impl Environment {
         self.current_dispatch_index = index;
         let perf_t0 = std::time::Instant::now();
         let trace = i2d64_log::trace_hle_calls_enabled();
-        match self
-            .dyld
-            .entry(index)
-            .map(|e| (trace.then(|| e.name.clone()), e.func))
-        {
-            Some((name, func)) => {
-                // The crash-call ring drops allocator / lifecycle
-                // boilerplate (i2d64_log::trace_is_noise) and ObjC ARC /
-                // msgSend spam, and the debug log only prints at debug
-                // level. Building the argument description for those
-                // calls cost more than many handlers themselves at
-                // Minecraft's 100k+ calls per second, so the text is
-                // only assembled when something will actually keep it:
-                // identical ring and verbose output, minus the waste.
-                let dbg_on = i2d64_log::debug_enabled(module_path!());
-                let ring_wants = name.as_ref().is_some_and(|name| {
-                    let clean = name.strip_prefix('_').unwrap_or(name);
-                    let is_noisy_arc = matches!(
-                        clean,
-                        "objc_retain"
-                            | "objc_release"
-                            | "objc_autorelease"
-                            | "objc_retainAutoreleasedReturnValue"
-                            | "objc_autoreleaseReturnValue"
-                            | "objc_retainAutorelease"
-                            | "objc_retainAutoreleaseReturnValue"
-                            | "objc_claimAutoreleasedReturnValue"
-                    );
-                    !is_noisy_arc
-                        && !clean.starts_with("objc_msgSend")
-                        && !i2d64_log::trace_is_noise(name.trim())
-                });
-                let keep = name.is_some() && (ring_wants || dbg_on);
+        match self.dyld.entry(index).map(|e| {
+            // The crash-call ring drops allocator / lifecycle boilerplate
+            // (i2d64_log::trace_is_noise), lock/unlock and TLV-bootstrap
+            // churn, and ObjC ARC / msgSend spam, and the debug log only
+            // prints at debug level. Building the argument description
+            // for those calls cost more than many handlers themselves at
+            // Minecraft's 100k+ calls per second, so the text (and even
+            // the name clone) is only made when something will actually
+            // keep it: identical ring and verbose output, minus the
+            // waste.
+            let dbg_on = trace && i2d64_log::debug_enabled(module_path!());
+            let ring_wants = trace && {
+                let clean = e.name.strip_prefix('_').unwrap_or(&e.name);
+                let is_noisy_arc = matches!(
+                    clean,
+                    "objc_retain"
+                        | "objc_release"
+                        | "objc_autorelease"
+                        | "objc_retainAutoreleasedReturnValue"
+                        | "objc_autoreleaseReturnValue"
+                        | "objc_retainAutorelease"
+                        | "objc_retainAutoreleaseReturnValue"
+                        | "objc_claimAutoreleasedReturnValue"
+                );
+                !is_noisy_arc
+                    && !clean.starts_with("objc_msgSend")
+                    && !i2d64_log::trace_is_noise(e.name.trim())
+            };
+            let keep = ring_wants || dbg_on;
+            (
+                keep,
+                ring_wants,
+                if keep { Some(e.name.clone()) } else { None },
+                e.func,
+            )
+        }) {
+            Some((keep, ring_wants, name, func)) => {
                 let args = if keep {
                     self.describe_call_args(regs)
                 } else {
