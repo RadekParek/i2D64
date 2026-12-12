@@ -792,10 +792,11 @@ fn now_unix() -> (i64, i64) {
 
 fn s_strlen(_env: &mut Environment, regs: &mut Regs) {
     let ptr = regs.arg_int(0);
-    // SAFETY: C string per the libc contract.
-    let len = match unsafe { guest_string(ptr) } {
-        Some(s) => s.len(),
-        None => 0,
+    let len = if i2d64_core::mem::is_valid_guest_ptr(ptr) {
+        // SAFETY: ptr points to a NUL-terminated string in host-mapped guest memory.
+        unsafe { libc::strlen(ptr as *const libc::c_char) }
+    } else {
+        0
     };
     regs.set_ret_int(len as u64);
 }
@@ -945,23 +946,28 @@ fn s_memset(_env: &mut Environment, regs: &mut Regs) {
 
 fn s_memchr(_env: &mut Environment, regs: &mut Regs) {
     let (ptr, val, n) = (regs.arg_int(0), regs.arg_int(1) as u8, regs.arg_int(2) as usize);
-    // SAFETY: memchr contract.
-    let bytes = unsafe { guest_read(ptr, n) };
-    match bytes.iter().position(|&b| b == val) {
-        Some(i) => regs.set_ret_int(ptr + i as u64),
-        None => regs.set_ret_int(0),
-    }
+    let found = if n != 0 && i2d64_core::mem::is_valid_guest_ptr(ptr) {
+        // SAFETY: the caller provides n readable bytes.
+        unsafe { libc::memchr(ptr as *const libc::c_void, val.into(), n) as GuestUSize }
+    } else {
+        0
+    };
+    regs.set_ret_int(found);
 }
 
 fn s_memcmp(_env: &mut Environment, regs: &mut Regs) {
     let (a, b, n) = (regs.arg_int(0), regs.arg_int(1), regs.arg_int(2) as usize);
-    // SAFETY: memcmp contract.
-    let (ba, bb) = unsafe { (guest_read(a, n), guest_read(b, n)) };
-    regs.set_ret_i32(match ba.cmp(&bb) {
-        std::cmp::Ordering::Less => -1,
-        std::cmp::Ordering::Equal => 0,
-        std::cmp::Ordering::Greater => 1,
-    });
+    let valid_a = i2d64_core::mem::is_valid_guest_ptr(a);
+    let valid_b = i2d64_core::mem::is_valid_guest_ptr(b);
+    let result = if n != 0 && a != b && valid_a && valid_b {
+        // SAFETY: each argument points to n readable bytes.
+        unsafe { libc::memcmp(a as *const libc::c_void, b as *const libc::c_void, n) }.signum()
+    } else if n != 0 {
+        i32::from(valid_a) - i32::from(valid_b)
+    } else {
+        0
+    };
+    regs.set_ret_i32(result);
 }
 
 fn read_cstr_arg(regs: &Regs, i: usize) -> Option<String> {
@@ -1767,7 +1773,7 @@ fn parse_double_prefix(text: &str) -> (f64, usize) {
         return (sign * mantissa * (2f64).powi(exp), j);
     }
     // Decimal: longest valid prefix.
-    let mut j = start;
+    let mut j = i;
     let mut seen_digit = false;
     let mut seen_dot = false;
     while j < bytes.len() {
@@ -2578,34 +2584,18 @@ fn static_zone_string() -> GuestUSize {
     *BUF.get_or_init(|| crate::guest_strdup("UTC"))
 }
 
-fn tm_result(env: &mut Environment, regs: &mut Regs, tm: TmParts) {
-    let out = regs.arg_int(0);
-    let zone = {
-        let s = state(env);
-        s.libc.tz_name.clone()
-    };
-    let zone_ptr = if out == 0 {
-        // localtime()/gmtime() (non-_r): write into the static buffer.
-        let buf = static_tm_buffer();
-        // SAFETY: static buffer sized for struct tm.
-        unsafe { guest_write_string(static_zone_string(), &zone) };
-        write_tm(buf, &tm, static_zone_string());
-        regs.set_ret_int(buf);
-        return;
-    } else {
-        let zp = crate::guest_strdup(&zone);
-        // SAFETY: caller-provided tm buffer (56 bytes).
-        write_tm(out, &tm, zp);
-        zp
-    };
-    let _ = zone_ptr;
-    regs.set_ret_int(out);
-}
-
 fn s_localtime_r(env: &mut Environment, regs: &mut Regs) {
-    let t = regs.arg_i64(0);
-    let offset = state(env).libc.tz_offset_secs;
-    tm_result(env, regs, tm_from_unix(t, offset, -1));
+    let time = regs.arg_int(0);
+    let out = regs.arg_int(1);
+    if time == 0 || out == 0 {
+        regs.set_ret_int(0);
+        return;
+    }
+    let seconds = unsafe { crate::guest_read_u64(time) as i64 };
+    let libc = &mut state(env).libc;
+    let tm = tm_from_unix(seconds, libc.tz_offset_secs, -1);
+    write_tm(out, &tm, crate::guest_strdup(&libc.tz_name));
+    regs.set_ret_int(out);
 }
 fn s_localtime(env: &mut Environment, regs: &mut Regs) {
     // localtime(time_t*) — pointer argument, static result.
@@ -2621,14 +2611,14 @@ fn s_localtime(env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(buf);
 }
 fn s_gmtime_r(env: &mut Environment, regs: &mut Regs) {
-    let t = regs.arg_i64(0);
-    let tm = tm_from_unix(t, 0, 0);
+    let time = regs.arg_int(0);
     let out = regs.arg_int(1);
-    if out == 0 {
+    if time == 0 || out == 0 {
         regs.set_ret_int(0);
         return;
     }
-    write_tm(out, &tm, static_zone_string());
+    let seconds = unsafe { crate::guest_read_u64(time) as i64 };
+    write_tm(out, &tm_from_unix(seconds, 0, 0), static_zone_string());
     regs.set_ret_int(out);
 }
 fn s_gmtime(env: &mut Environment, regs: &mut Regs) {
@@ -5352,7 +5342,13 @@ fn metadata_for_host_fd(host_fd: i32) -> Option<std::fs::Metadata> {
 fn open_guest_path(env: &mut Environment, regs: &mut Regs, guest_path: &str, flags: i32, mode: u32) {
     use std::os::unix::fs::OpenOptionsExt;
     use std::os::unix::io::IntoRawFd;
-    let host_path = resolve_guest(env, guest_path);
+    let host_path = if matches!(guest_path, "/dev/urandom" | "/dev/random")
+        && flags & (DO_ACCMODE | DO_APPEND | DO_CREAT | DO_TRUNC) == DO_RDONLY
+    {
+        PathBuf::from(guest_path)
+    } else {
+        resolve_guest(env, guest_path)
+    };
     let umask = state(env).libc.umask;
     let mut opts = std::fs::OpenOptions::new();
     match flags & DO_ACCMODE {
@@ -10619,14 +10615,6 @@ fn s_semaphore_create(env: &mut Environment, regs: &mut Regs) {
         regs.set_ret_int(KERN_INVALID_ARGUMENT);
         return;
     }
-    if env.legacy_mach_sync {
-        // #46 semantics for pre-iOS-9-era games: every creation handed out
-        // the constant port 0x501 and the whole semaphore family was an
-        // instant-success no-op. Games tuned against that never block here.
-        unsafe { crate::guest_write_u32(output, 0x501) };
-        regs.set_ret_int(0);
-        return;
-    }
     let port = next_mach_port_name();
     let value = MachSemaphoreValue { count: count as u64, ..Default::default() };
     state(env).libc.mach_semaphores.insert(port, Arc::new(MachSemaphore {
@@ -10638,10 +10626,6 @@ fn s_semaphore_create(env: &mut Environment, regs: &mut Regs) {
 }
 
 fn s_semaphore_destroy(env: &mut Environment, regs: &mut Regs) {
-    if env.legacy_mach_sync {
-        regs.set_ret_int(0);
-        return;
-    }
     let Some(semaphore) = state(env).libc.mach_semaphores.remove(&regs.arg_u32(1)) else {
         regs.set_ret_int(KERN_INVALID_ARGUMENT);
         return;
@@ -10667,18 +10651,10 @@ fn mach_semaphore_signal(env: &mut Environment, port: u32, all: bool) -> u64 {
 }
 
 fn s_semaphore_signal(env: &mut Environment, regs: &mut Regs) {
-    if env.legacy_mach_sync {
-        regs.set_ret_int(0);
-        return;
-    }
     regs.set_ret_int(mach_semaphore_signal(env, regs.arg_u32(0), false));
 }
 
 fn s_semaphore_signal_all(env: &mut Environment, regs: &mut Regs) {
-    if env.legacy_mach_sync {
-        regs.set_ret_int(0);
-        return;
-    }
     regs.set_ret_int(mach_semaphore_signal(env, regs.arg_u32(0), true));
 }
 
@@ -10716,18 +10692,10 @@ fn mach_semaphore_wait(env: &mut Environment, port: u32, deadline: Option<Instan
 }
 
 fn s_semaphore_wait(env: &mut Environment, regs: &mut Regs) {
-    if env.legacy_mach_sync {
-        regs.set_ret_int(0);
-        return;
-    }
     regs.set_ret_int(mach_semaphore_wait(env, regs.arg_u32(0), None));
 }
 
 fn s_semaphore_timedwait(env: &mut Environment, regs: &mut Regs) {
-    if env.legacy_mach_sync {
-        regs.set_ret_int(0);
-        return;
-    }
     let time = regs.arg_int(1);
     let seconds = time as u32;
     let nanos = (time >> 32) as u32;
@@ -10740,10 +10708,6 @@ fn s_semaphore_timedwait(env: &mut Environment, regs: &mut Regs) {
 }
 
 fn s_semaphore_wait_signal(env: &mut Environment, regs: &mut Regs) {
-    if env.legacy_mach_sync {
-        regs.set_ret_int(0);
-        return;
-    }
     let wait_port = regs.arg_u32(0);
     if !state(env).libc.mach_semaphores.contains_key(&wait_port) {
         regs.set_ret_int(KERN_INVALID_ARGUMENT);
@@ -10767,14 +10731,6 @@ pub(crate) fn next_mach_port_name() -> u32 {
 
 fn s_mach_port_allocate(env: &mut Environment, regs: &mut Regs) {
     let name_out = regs.arg_int(2);
-    if env.legacy_mach_sync {
-        // #46 handed out the constant 0x401 for every allocation.
-        if name_out >= 0x1000 {
-            unsafe { crate::guest_write_u32(name_out, 0x401) };
-        }
-        regs.set_ret_int(0);
-        return;
-    }
     let name = next_mach_port_name();
     if name_out >= 0x1000 {
         unsafe { crate::guest_write_u32(name_out, name) };
@@ -10787,12 +10743,6 @@ fn s_mach_port_allocate(env: &mut Environment, regs: &mut Regs) {
 
 /// Route inline Mach messages between receive ports in the emulated task.
 fn s_mach_msg(env: &mut Environment, regs: &mut Regs) {
-    if env.legacy_mach_sync {
-        // #46 semantics: mach_msg was an instant-success no-op for
-        // #46-era games (their IPC never actually moved data).
-        regs.set_ret_int(0);
-        return;
-    }
     const SEND_MSG: u32 = 1;
     const RCV_MSG: u32 = 2;
     const RCV_TIMEOUT: u32 = 0x100;
@@ -13259,90 +13209,5 @@ mod pid_consistency_tests {
         };
         assert_eq!(t1, t2, "thread port must be stable across calls");
         assert!(!names.contains(&(t1 as u32)), "thread port distinct from allocated ports");
-    }
-}
-
-#[cfg(test)]
-mod legacy_mach_sync_tests {
-    use super::*;
-    use i2d64_core::abi::Regs;
-    use i2d64_core::env::Environment;
-    use i2d64_core::settings::Settings;
-
-    /// `minos < 9` binaries run with #46's instant-success Mach sync stubs:
-    /// create hands out the constant 0x501 port, every wait/signal returns
-    /// success immediately, mach_msg is a no-op, and port allocation returns
-    /// the constant 0x401.
-    #[test]
-    fn legacy_semaphores_match_no46_stub_behavior() {
-        let mut env = Environment::new(Settings::default());
-        env.legacy_mach_sync = true;
-        let mut regs = Regs::new();
-
-        let sem_out = guest_malloc(4).to_bits();
-        regs.x[0] = 1;
-        regs.x[1] = sem_out;
-        regs.x[2] = 0;
-        regs.x[3] = 1;
-        s_semaphore_create(&mut env, &mut regs);
-        assert_eq!(regs.x[0], 0);
-        assert_eq!(unsafe { crate::guest_read_u32(sem_out) }, 0x501);
-
-        for op in 0..5 {
-            regs.x[0] = 0x501;
-            regs.x[1] = 0x501;
-            match op {
-                0 => s_semaphore_wait(&mut env, &mut regs),
-                1 => s_semaphore_signal(&mut env, &mut regs),
-                2 => s_semaphore_signal_all(&mut env, &mut regs),
-                3 => s_semaphore_wait_signal(&mut env, &mut regs),
-                _ => {
-                    regs.x[0] = 1;
-                    regs.x[1] = 0x501;
-                    s_semaphore_destroy(&mut env, &mut regs)
-                }
-            }
-            assert_eq!(regs.x[0], 0, "legacy semaphore op {op} must return success");
-        }
-
-        regs.x[0] = 0x501;
-        regs.x[1] = 0;
-        s_semaphore_timedwait(&mut env, &mut regs);
-        assert_eq!(regs.x[0], 0, "legacy timedwait returns success instantly");
-
-        regs.x[0] = 0;
-        s_mach_msg(&mut env, &mut regs);
-        assert_eq!(regs.x[0], 0, "legacy mach_msg is a no-op success");
-
-        let name_out = guest_malloc(4).to_bits();
-        regs.x[0] = 1;
-        regs.x[1] = 1;
-        regs.x[2] = name_out;
-        s_mach_port_allocate(&mut env, &mut regs);
-        assert_eq!(regs.x[0], 0);
-        assert_eq!(unsafe { crate::guest_read_u32(name_out) }, 0x401);
-    }
-
-    /// Modern binaries (minos >= 9) keep the real blocking semantics.
-    #[test]
-    fn modern_semaphores_keep_real_behavior() {
-        let mut env = Environment::new(Settings::default());
-        assert!(!env.legacy_mach_sync);
-        let mut regs = Regs::new();
-
-        let sem_out = guest_malloc(4).to_bits();
-        regs.x[0] = 1;
-        regs.x[1] = sem_out;
-        regs.x[2] = 0;
-        regs.x[3] = 1;
-        s_semaphore_create(&mut env, &mut regs);
-        assert_eq!(regs.x[0], 0);
-        let port = unsafe { crate::guest_read_u32(sem_out) };
-        assert_ne!(port, 0x501, "modern create mints unique ports");
-
-        // Count is 1: the first real wait consumes it without blocking.
-        regs.x[0] = port as u64;
-        s_semaphore_wait(&mut env, &mut regs);
-        assert_eq!(regs.x[0], 0);
     }
 }
