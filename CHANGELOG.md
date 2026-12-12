@@ -1,5 +1,26 @@
 # Changelog
 
+## 2026-12-13 — Round 35: corruption fix (per-unit GL binds), ES2 games on the GPU
+
+### Fixed
+- **Corruption on the draw-elision cache (black boxes, wrong images)** — texture binds were
+  cached per GL *target* only, but GL tracks bindings per (texture unit, target). Games binding
+  one texture on several units lost their second-unit binds and sampled the wrong texture.
+  Binds now cache per unit; vertex-array switches flush cached attribute/enabled state and the
+  element-array binding (VAO state); untracked buffer targets always forward; per-object
+  glTexParameteri filtering is never elided. Regression tests cover each failure mode.
+- **Missing ES2 GL entry points on the native GPU bridge** — glFrontFace (culling ate the wrong
+  faces), glCopyTexImage2D / glCopyTexSubImage2D (texture-from-framebuffer rendered black),
+  glBlendEquation/Separate, glBlendColor, glLineWidth, glFinish, glGetFloatv / glGetBooleanv /
+  glGetBufferParameteriv / glGetAttachedShaders (guests read garbage out-params),
+  glIsEnabled / glIsTexture / glValidateProgram.
+
+### Performance
+- **ES2 games now render on the GPU** — Minecraft 0.10.4's ES2 context previously fell back to
+  the software rasterizer; ES2 and ES3 now share the native GLES bridge (ANGLE Vulkan). Expect
+  several times higher frame rates in 0.10.4. The Software Rendering setting (CPU backend)
+  remains the escape hatch.
+
 ## 2026-12-13 — Round 34: string fast paths, texture decode cache, GL state elimination
 - libc++ string hot paths no longer heap-allocate per call: copy
   constructors copy the 24-byte SSO struct verbatim (zero allocations for
