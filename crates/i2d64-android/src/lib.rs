@@ -332,13 +332,6 @@ struct GlBlitter {
     gl_bind_texture: Option<unsafe extern "C" fn(u32, u32)>,
     gl_tex_image_2d:
         Option<unsafe extern "C" fn(u32, i32, i32, i32, i32, i32, u32, u32, *const c_void)>,
-    gl_tex_sub_image_2d:
-        Option<unsafe extern "C" fn(u32, i32, i32, i32, i32, u32, u32, *const c_void)>,
-    /// Texture storage currently allocated (0 = none): when the guest frame
-    /// size is unchanged we upload with glTexSubImage2D, which reuses the
-    /// GPU-side allocation instead of reallocating it every frame.
-    tex_w: i32,
-    tex_h: i32,
     gl_uniform_1i: Option<unsafe extern "C" fn(i32, i32)>,
     gl_enable_vertex_attrib: Option<unsafe extern "C" fn(u32)>,
     gl_vertex_attrib_ptr:
@@ -364,9 +357,6 @@ fn gl_blitter() -> &'static Mutex<GlBlitter> {
             gl_active_texture: None,
             gl_bind_texture: None,
             gl_tex_image_2d: None,
-            gl_tex_sub_image_2d: None,
-            tex_w: 0,
-            tex_h: 0,
             gl_uniform_1i: None,
             gl_enable_vertex_attrib: None,
             gl_vertex_attrib_ptr: None,
@@ -454,19 +444,6 @@ pub extern "system" fn Java_org_i2d64_NativeBridge_nativeGlSurfaceCreated(
             "glTexImage2D",
             unsafe extern "C" fn(u32, i32, i32, i32, i32, i32, u32, u32, *const c_void)
         ));
-        // glTexSubImage2D is core GLES2; loaded separately (non-fatal) so the
-        // blitter still works if a driver ever hides it.
-        let tex_sub = libc::dlsym(handle, b"glTexSubImage2D\0".as_ptr() as *const _);
-        b.gl_tex_sub_image_2d = if tex_sub.is_null() {
-            None
-        } else {
-            Some(std::mem::transmute::<
-                *mut c_void,
-                unsafe extern "C" fn(u32, i32, i32, i32, i32, u32, u32, *const c_void),
-            >(tex_sub))
-        };
-        b.tex_w = 0;
-        b.tex_h = 0;
         b.gl_uniform_1i = Some(sym!("glUniform1i", unsafe extern "C" fn(i32, i32)));
         b.gl_enable_vertex_attrib = Some(sym!(
             "glEnableVertexAttribArray",
@@ -521,19 +498,14 @@ pub extern "system" fn Java_org_i2d64_NativeBridge_nativeGlRenderFrame(
     view_h: jint,
 ) {
     i2d64_hle::metal_vk::sync_host_orientation(view_w.max(1) as u32, view_h.max(1) as u32);
-    let mut b = gl_blitter().lock().unwrap_or_else(|e| e.into_inner());
+    let b = gl_blitter().lock().unwrap_or_else(|e| e.into_inner());
     if !b.loaded {
         return;
     }
-    // Read the guest framebuffer in place under its lock instead of cloning
-    // it first: the clone was a full multi-MB heap allocation + memcpy on
-    // every single frame just to free the lock a few microseconds earlier.
-    let fb = match display_buffer().try_lock() {
-        Ok(fb) => fb,
+    let (fb_w, fb_h, rgba_clone) = match display_buffer().try_lock() {
+        Ok(fb) => (fb.width as i32, fb.height as i32, fb.rgba.clone()),
         Err(_) => return,
     };
-    let fb_w = fb.width as i32;
-    let fb_h = fb.height as i32;
     unsafe {
         if let Some(vp) = b.gl_viewport {
             vp(0, 0, view_w.max(1), view_h.max(1));
@@ -555,18 +527,17 @@ pub extern "system" fn Java_org_i2d64_NativeBridge_nativeGlRenderFrame(
         }
         if let Some(ti) = b.gl_tex_image_2d {
             // GL_TEXTURE_2D=0x0DE1, GL_RGBA=0x1908, GL_UNSIGNED_BYTE=0x1401
-            let pixels = fb.rgba.as_ptr() as *const c_void;
-            if b.tex_w != fb_w || b.tex_h != fb_h {
-                ti(0x0DE1, 0, 0x1908, fb_w, fb_h, 0, 0x1908, 0x1401, pixels);
-                b.tex_w = fb_w;
-                b.tex_h = fb_h;
-            } else if let Some(sub) = b.gl_tex_sub_image_2d {
-                // Same size as last frame: reuse the GPU-side texture storage
-                // instead of reallocating it every frame.
-                sub(0x0DE1, 0, 0, fb_w, fb_h, 0x1908, 0x1401, pixels);
-            } else {
-                ti(0x0DE1, 0, 0x1908, fb_w, fb_h, 0, 0x1908, 0x1401, pixels);
-            }
+            ti(
+                0x0DE1,
+                0,
+                0x1908,
+                fb_w,
+                fb_h,
+                0,
+                0x1908,
+                0x1401,
+                rgba_clone.as_ptr() as *const c_void,
+            );
         }
         if let Some(u1i) = b.gl_uniform_1i {
             u1i(b.tex_loc, 0);
@@ -1592,17 +1563,12 @@ pub extern "system" fn Java_org_i2d64_NativeBridge_nativeSendTouch(
             y,
             pointer_id: pointer_id.max(0) as u32,
         });
-        // Bound the queue: a stalled guest plus a touch-event storm must not
-        // grow this without limit. 512 events is many seconds of input at any
-        // realistic rate; the oldest moves are the least interesting.
-        while fb.touches.len() > 512 {
-            fb.touches.pop_front();
-        }
     }
 }
 
 // ---------------------------------------------------------------------------
-// HUD telemetry: cheap process/device sampling, only run on HUD ticks.
+// HUD telemetry: cheap read-only process/device sampling, only run on HUD
+// ticks. Never writes anything; unreadable sources just report 0 / "-".
 
 /// Process CPU usage as percent of total device capacity across all cores,
 /// from /proc/self/stat jiffy deltas. 0.0 until the second sample.
