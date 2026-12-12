@@ -281,6 +281,55 @@ impl GuestSession {
     }
 }
 
+// ---------------------------------------------------------------------------
+// In-session performance counters (pure telemetry, zero behavior change).
+//
+// Every run-loop stage and every dispatched HLE symbol accumulates wall
+// time here; `Environment::report_perf_if_due` flushes a windowed summary
+// into the session log as `[frameprofile]` / `[hletime]` lines. This is
+// what localizes a frame stall to a run-loop stage and then to the exact
+// HLE symbol inside it. All counters are plain fields: every writer holds
+// `&mut Environment` (the dispatch lock serializes dispatch).
+// ---------------------------------------------------------------------------
+
+/// Run-loop stage slots for [`PerfStats::stage_ns`].
+pub const STAGE_TOUCHES: usize = 0;
+pub const STAGE_QUEUE: usize = 1;
+pub const STAGE_LINKS: usize = 2;
+pub const STAGE_AUDIO: usize = 3;
+pub const STAGE_KEYBOARD: usize = 4;
+pub const STAGE_COMPOSITE: usize = 5;
+pub const STAGE_PACE_SLEEP: usize = 6;
+pub const STAGE_PACE_REACQ: usize = 7;
+const STAGE_COUNT: usize = 8;
+
+const STAGE_NAMES: [&str; STAGE_COUNT] = [
+    "touch",
+    "queue",
+    "links",
+    "audio",
+    "key",
+    "comp",
+    "pace_sleep",
+    "pace_reacq",
+];
+
+#[derive(Default)]
+pub struct PerfStats {
+    /// Wall nanoseconds per run-loop stage since the last report.
+    pub stage_ns: [u64; STAGE_COUNT],
+    /// Wall nanoseconds / call count per HLE symbol, indexed by dyld index.
+    pub hle_ns: Vec<u64>,
+    pub hle_calls: Vec<u64>,
+    /// Patched-import dispatches (no dyld entry of their own).
+    pub patch_ns: u64,
+    pub patch_calls: u64,
+    /// Run-loop iterations since the last report.
+    pub frames: u64,
+    /// Start of the current report window.
+    pub window_start: Option<std::time::Instant>,
+}
+
 pub struct Environment {
     pub settings: Settings,
     pub memory: MemoryManager,
@@ -352,6 +401,7 @@ pub struct Environment {
     pub in_dispatch_hook: bool,
     /// The dispatch lock (see module docs).
     pub lock: Arc<ReentrantMutex>,
+    pub perf: PerfStats,
     worker_session: Option<Weak<GuestSession>>,
     /// App metadata for crash reports.
     pub app_name: String,
@@ -397,6 +447,7 @@ impl Environment {
             dispatch_hook: None,
             in_dispatch_hook: false,
             lock: Arc::new(ReentrantMutex::new()),
+            perf: PerfStats::default(),
             worker_session: None,
             app_name: String::new(),
             app_arch: String::new(),
@@ -522,11 +573,15 @@ impl Environment {
         }
         if index & PATCH_INDEX_TAG != 0 {
             let site_id = index & !PATCH_INDEX_TAG;
+            let perf_t0 = std::time::Instant::now();
             self.dispatch_patch(site_id, regs);
+            self.perf.patch_ns += perf_t0.elapsed().as_nanos() as u64;
+            self.perf.patch_calls += 1;
             return;
         }
         let previous = self.current_dispatch_index;
         self.current_dispatch_index = index;
+        let perf_t0 = std::time::Instant::now();
         let trace = i2d64_log::trace_hle_calls_enabled();
         match self.dyld.entry(index).map(|e| (trace.then(|| e.name.clone()), e.func)) {
             Some((name, func)) => {
@@ -561,7 +616,70 @@ impl Environment {
                 self.unimplemented(&format!("<host function #{index}>"), regs);
             }
         }
+        let perf_ns = perf_t0.elapsed().as_nanos() as u64;
+        let slot = index as usize;
+        if self.perf.hle_ns.len() <= slot {
+            self.perf.hle_ns.resize(slot + 1, 0);
+            self.perf.hle_calls.resize(slot + 1, 0);
+        }
+        self.perf.hle_ns[slot] += perf_ns;
+        self.perf.hle_calls[slot] += 1;
         self.current_dispatch_index = previous;
+    }
+
+    /// Emit a windowed `[frameprofile]` / `[hletime]` performance report
+    /// into the session log once at least two seconds have accumulated.
+    /// Pure telemetry - counters only, reset every window. The frame
+    /// profile localizes stalls to a run-loop stage; `hletime` names the
+    /// HLE symbols that ate the window (their elapsed time includes any
+    /// blocking waits inside the handler).
+    pub fn report_perf_if_due(&mut self) {
+        let now = std::time::Instant::now();
+        let start = *self.perf.window_start.get_or_insert(now);
+        let elapsed = now.duration_since(start);
+        if elapsed < std::time::Duration::from_secs(2) || self.perf.frames == 0 {
+            return;
+        }
+        let secs = elapsed.as_secs_f64();
+        let frames = self.perf.frames;
+        let mut stage = String::new();
+        for (i, name) in STAGE_NAMES.iter().enumerate() {
+            let ms = self.perf.stage_ns[i] as f64 / 1e6 / frames as f64;
+            stage.push_str(&format!(" {name}={ms:.1}"));
+        }
+        let mut hle_calls = 0u64;
+        let mut top: Vec<(u64, u64, u32)> = Vec::new();
+        for (slot, ns) in self.perf.hle_ns.iter().copied().enumerate() {
+            let calls = self.perf.hle_calls[slot];
+            if calls == 0 {
+                continue;
+            }
+            hle_calls += calls;
+            top.push((ns, calls, slot as u32));
+        }
+        top.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        top.truncate(8);
+        let mut top_str = String::new();
+        for (ns, calls, idx) in top {
+            let name = self
+                .dyld
+                .entry(idx)
+                .map(|e| e.name.clone())
+                .unwrap_or_else(|| format!("sym#{idx}"));
+            let short = name.strip_prefix('_').unwrap_or(&name);
+            top_str.push_str(&format!(" {short}={:.1}ms/{}", ns as f64 / 1e6, calls));
+        }
+        i2d64_log::log_info!(
+            "[frameprofile] fps={:.1} frames={frames} | ms/frame:{stage} | hle={:.0}/s patched={:.0}/s",
+            frames as f64 / secs,
+            hle_calls as f64 / secs,
+            self.perf.patch_calls as f64 / secs
+        );
+        i2d64_log::log_info!("[hletime] top in window:{top_str}");
+        self.perf = PerfStats {
+            window_start: Some(now),
+            ..Default::default()
+        };
     }
 
     /// Render x0-x3 for verbose call tracing: guest C strings shown as
@@ -1290,5 +1408,278 @@ mod tests {
         let _g2 = env.lock_env();
         drop(_g2);
         drop(_g1);
+    }
+
+    #[test]
+    fn perf_report_smoke() {
+        // The windowed perf report must survive empty tables and reset
+        // its counters after flushing.
+        let mut env = Environment::new(Settings {
+            unimplemented_behavior: UnimplementedBehavior::ReturnZero,
+            ..Settings::default()
+        });
+        let index = env.dyld.register("answer", answer);
+        let mut regs = Regs::new();
+        env.dispatch(index, &mut regs);
+        assert_eq!(regs.x[0], 42);
+        assert!(env.perf.hle_calls[index as usize] >= 1);
+        env.perf.frames = 3;
+        env.perf.window_start =
+            Some(std::time::Instant::now() - std::time::Duration::from_secs(3));
+        env.report_perf_if_due();
+        assert_eq!(env.perf.frames, 0);
+        assert!(env.perf.window_start.is_some());
+    }
+
+    /// Manual perf probe for the dispatch-lock handoff pattern around guest
+    /// callbacks (PR #47: release/reacquire per call + notify_one) versus the
+    /// old keep-locked pattern (PR #46), plus two candidate fixes. Not run in
+    /// CI; start it with:
+    ///   cargo test --release -p i2d64-core lock_churn -- --nocapture --ignored
+    #[test]
+    #[ignore]
+    fn lock_churn_benchmark() {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        use std::sync::{Arc, Condvar, Mutex};
+        use std::time::{Duration, Instant};
+
+        #[derive(Clone, Copy, PartialEq, Debug)]
+        enum Mode {
+            /// #46: lock held across the "guest call", notify_all wakeups.
+            KeepLocked,
+            /// #47 as shipped: release/reacquire per call, notify_one.
+            NotifyOne,
+            /// Release/reacquire per call, notify_all wakeups.
+            NotifyAll,
+            /// Release/reacquire per call, notify_all + reservation for the
+            /// returning owner (anti-barging).
+            NotifyAllFair,
+        }
+
+        struct BenchState {
+            owner: Option<std::thread::ThreadId>,
+            count: u32,
+            waiters: usize,
+            reserved: bool,
+        }
+
+        struct BenchMutex {
+            state: Mutex<BenchState>,
+            condvar: Condvar,
+            mode: Mode,
+        }
+
+        struct BenchGuard<'a> {
+            mutex: &'a BenchMutex,
+        }
+
+        impl BenchMutex {
+            fn new(mode: Mode) -> Self {
+                Self {
+                    state: Mutex::new(BenchState {
+                        owner: None,
+                        count: 0,
+                        waiters: 0,
+                        reserved: false,
+                    }),
+                    condvar: Condvar::new(),
+                    mode,
+                }
+            }
+
+            fn lock(&self) -> BenchGuard<'_> {
+                self.acquire(1);
+                BenchGuard { mutex: self }
+            }
+
+            fn acquire(&self, count: u32) {
+                let me = std::thread::current().id();
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut waited = false;
+                loop {
+                    if state.owner.is_none() {
+                        if self.mode != Mode::NotifyAllFair
+                            || !state.reserved
+                            || waited
+                        {
+                            break;
+                        }
+                    } else if state.owner == Some(me) {
+                        break;
+                    }
+                    state.waiters += 1;
+                    state = self.condvar.wait(state).unwrap_or_else(|e| e.into_inner());
+                    state.waiters -= 1;
+                    waited = true;
+                }
+                state.reserved = false;
+                state.owner = Some(me);
+                state.count += count;
+            }
+
+            fn release_all(&self) -> u32 {
+                let me = std::thread::current().id();
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if state.owner == Some(me) {
+                    let count = state.count;
+                    state.owner = None;
+                    state.count = 0;
+                    let wake = state.waiters != 0;
+                    if wake && self.mode == Mode::NotifyAllFair {
+                        state.reserved = true;
+                    }
+                    drop(state);
+                    if wake {
+                        self.wake();
+                    }
+                    count
+                } else {
+                    0
+                }
+            }
+
+            fn reacquire(&self, count: u32) {
+                if count != 0 {
+                    self.acquire(count);
+                }
+            }
+
+            fn unlock(&self) {
+                let me = std::thread::current().id();
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if state.owner == Some(me) {
+                    state.count = state.count.saturating_sub(1);
+                    if state.count == 0 {
+                        state.owner = None;
+                        let wake = state.waiters != 0;
+                        if wake && self.mode == Mode::NotifyAllFair {
+                            state.reserved = true;
+                        }
+                        drop(state);
+                        if wake {
+                            self.wake();
+                        }
+                    }
+                }
+            }
+
+            fn wake(&self) {
+                if self.mode == Mode::NotifyOne {
+                    self.condvar.notify_one();
+                } else {
+                    self.condvar.notify_all();
+                }
+            }
+        }
+
+        impl Drop for BenchGuard<'_> {
+            fn drop(&mut self) {
+                self.mutex.unlock();
+            }
+        }
+
+        fn tiny_payload(rounds: u32) {
+            // Roughly a short host method: a few hundred ns of work.
+            let mut x = 0u64;
+            for i in 0..rounds {
+                x = x.wrapping_add(i as u64);
+            }
+            std::hint::black_box(x);
+        }
+
+        fn scenario(mode: Mode, workers: usize, rounds: u32, secs: u64) -> String {
+            let mtx = Arc::new(BenchMutex::new(mode));
+            let stop = Arc::new(AtomicBool::new(false));
+            let calls = Arc::new(AtomicU64::new(0));
+            let per_call_release = mode != Mode::KeepLocked;
+
+            let mut handles = Vec::new();
+            for _ in 0..workers {
+                let mtx = mtx.clone();
+                let stop = stop.clone();
+                let calls = calls.clone();
+                handles.push(std::thread::spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        let guard = mtx.lock();
+                        tiny_payload(rounds);
+                        if per_call_release {
+                            let depth = mtx.release_all();
+                            tiny_payload(rounds);
+                            mtx.reacquire(depth);
+                        }
+                        drop(guard);
+                        calls.fetch_add(1, Ordering::Relaxed);
+                    }
+                }));
+            }
+
+            let run_mtx = mtx.clone();
+            let run_stop = stop.clone();
+            let run_calls = calls.clone();
+            let runloop = std::thread::spawn(move || {
+                let mut frames = 0u64;
+                let mut lat_sum = Duration::ZERO;
+                let mut lat_max = Duration::ZERO;
+                let mut lat_samples = 0u64;
+                while !run_stop.load(Ordering::Relaxed) {
+                    // Frame work: a handful of callbacks with the call pattern.
+                    for _ in 0..10 {
+                        let guard = run_mtx.lock();
+                        tiny_payload(rounds);
+                        if per_call_release {
+                            let depth = run_mtx.release_all();
+                            tiny_payload(rounds);
+                            run_mtx.reacquire(depth);
+                        }
+                        drop(guard);
+                        run_calls.fetch_add(1, Ordering::Relaxed);
+                    }
+                    // wait_for_frame: release, sleep, reacquire - the reacquire
+                    // latency is what starves the frame loop under churn.
+                    let depth = run_mtx.release_all();
+                    std::thread::sleep(Duration::from_millis(16));
+                    let t0 = Instant::now();
+                    run_mtx.reacquire(depth);
+                    let lat = t0.elapsed();
+                    lat_sum += lat;
+                    if lat > lat_max {
+                        lat_max = lat;
+                    }
+                    lat_samples += 1;
+                    frames += 1;
+                }
+                (frames, lat_sum, lat_max, lat_samples)
+            });
+
+            std::thread::sleep(Duration::from_secs(secs));
+            stop.store(true, Ordering::Relaxed);
+            for h in handles {
+                let _ = h.join();
+            }
+            let (frames, lat_sum, lat_max, lat_samples) = runloop.join().unwrap();
+            let calls = calls.load(Ordering::Relaxed);
+            let fps = frames as f64 / secs as f64;
+            let mean_us = if lat_samples > 0 {
+                lat_sum.as_micros() as f64 / lat_samples as f64
+            } else {
+                0.0
+            };
+            format!(
+                "{mode:?}: fps={fps:.1} reacquire_mean={mean_us:.1}us reacquire_max={:.3}ms calls/s={}",
+                lat_max.as_micros() as f64 / 1000.0,
+                calls / secs
+            )
+        }
+
+        println!("--- lock churn benchmark (workers=3, payload=32 rounds, 2s each) ---");
+        println!("{}", scenario(Mode::KeepLocked, 3, 32, 2));
+        println!("{}", scenario(Mode::NotifyOne, 3, 32, 2));
+        println!("{}", scenario(Mode::NotifyAll, 3, 32, 2));
+        println!("{}", scenario(Mode::NotifyAllFair, 3, 32, 2));
+        println!("--- heavy churn (workers=7, payload=0 rounds, 2s each) ---");
+        println!("{}", scenario(Mode::KeepLocked, 7, 0, 2));
+        println!("{}", scenario(Mode::NotifyOne, 7, 0, 2));
+        println!("{}", scenario(Mode::NotifyAll, 7, 0, 2));
+        println!("{}", scenario(Mode::NotifyAllFair, 7, 0, 2));
     }
 }
