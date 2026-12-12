@@ -82,7 +82,7 @@ public final class EmulatorActivity extends Activity {
     private String appTitle = "Game";
     private final Handler handler = new Handler(Looper.getMainLooper());
     private android.os.PowerManager.WakeLock wakeLock;
-    private Object perfHintSession;
+    private volatile Object perfHintSession;
 
     /** Keep the CPU at game clocks while a game is in front: screen-on is
      *  already set on the window; this adds the matching partial wake lock. */
@@ -110,36 +110,30 @@ public final class EmulatorActivity extends Activity {
     }
 
     /** Android 13+ ADPF performance-hint session. Kept in its own class so
-     *  older devices never verify the missing framework types. */
+     *  older devices never verify the missing framework types. The actual
+     *  frame work duration is reported once per rendered frame (from the
+     *  GL thread) so the scheduler raises CPU/GPU clocks when the game
+     *  falls behind the 16 ms target, and relaxes them again at speed. */
     private static final class PerfHints {
-        static Object start(android.content.Context ctx, Handler handler, int... tids) {
+        static Object start(android.content.Context ctx, int... tids) {
             if (Build.VERSION.SDK_INT < 33) return null;
             try {
                 android.os.PerformanceHintManager phm =
                         (android.os.PerformanceHintManager) ctx.getSystemService("performance_hint");
                 if (phm == null) return null;
-                final android.os.PerformanceHintManager.Session s =
-                        phm.createHintSession(tids, 16_000_000L);
-                if (s == null) return null;
-                final Runnable reporter = new Runnable() {
-                    private long last = System.nanoTime();
-
-                    @Override
-                    public void run() {
-                        try {
-                            long now = System.nanoTime();
-                            s.reportActualWorkDuration(Math.max(1_000_000L, now - last));
-                            last = now;
-                            handler.postDelayed(this, 16);
-                        } catch (Throwable ignored) {
-                            // Session closed or unavailable: stop reporting.
-                        }
-                    }
-                };
-                handler.postDelayed(reporter, 16);
-                return s;
+                return phm.createHintSession(tids, 16_000_000L);
             } catch (Throwable t) {
                 return null;
+            }
+        }
+
+        static void report(Object session, long workNanos) {
+            if (session == null || Build.VERSION.SDK_INT < 33) return;
+            try {
+                ((android.os.PerformanceHintManager.Session) session)
+                        .reportActualWorkDuration(Math.min(250_000_000L, Math.max(1_000_000L, workNanos)));
+            } catch (Throwable ignored) {
+                // Session closed or unavailable: reporting is best-effort.
             }
         }
 
@@ -502,7 +496,7 @@ public final class EmulatorActivity extends Activity {
                 } catch (Throwable ignored) {}
                 if (perfHintSession == null) {
                     perfHintSession = PerfHints.start(
-                            EmulatorActivity.this, handler, mainTid, Process.myTid());
+                            EmulatorActivity.this, mainTid, Process.myTid());
                 }
                 NativeBridge.glSurfaceCreated();
             }
@@ -514,7 +508,12 @@ public final class EmulatorActivity extends Activity {
 
             @Override
             public void onDrawFrame(GL10 gl) {
+                long t0 = System.nanoTime();
                 NativeBridge.glDrawFrame();
+                // ADPF: report the real per-frame work so the scheduler
+                // boosts CPU/GPU clocks when fps is low and backs off
+                // when the frame fits its budget.
+                PerfHints.report(perfHintSession, System.nanoTime() - t0);
             }
         });
         glView.setRenderMode(GLSurfaceView.RENDERMODE_CONTINUOUSLY);

@@ -454,18 +454,34 @@ impl MemoryManager {
 
     pub fn region_containing(&self, addr: GuestUSize) -> Option<&Region> {
         let untagged = addr & 0x0000_ffff_ffff_ffff;
-        self.regions
-            .iter()
-            .find(|r| r.contains(addr, 1) || r.contains(untagged, 1))
+        // `record` keeps `regions` sorted by base and non-overlapping, so
+        // the only possible match for a query is the last region starting
+        // at or below it. Both spellings (tagged and untagged) are tried
+        // and the earlier of the two wins, exactly like the old linear
+        // scan - just without the scan (it ran up to 4x per traced call).
+        let hit = |a: GuestUSize| -> Option<&Region> {
+            let i = self.regions.partition_point(|r| r.base <= a);
+            self.regions
+                .get(i.wrapping_sub(1))
+                .filter(|r| r.contains(a, 1))
+        };
+        match (hit(addr), hit(untagged)) {
+            (Some(a), Some(b)) => Some(if a.base <= b.base { a } else { b }),
+            (Some(r), None) | (None, Some(r)) => Some(r),
+            (None, None) => None,
+        }
     }
 
     pub fn is_mapped(&self, addr: GuestUSize, len: GuestUSize) -> bool {
         let untagged = addr & 0x0000_ffff_ffff_ffff;
-        if self
-            .regions
-            .iter()
-            .any(|r| r.contains(addr, len) || r.contains(untagged, len))
-        {
+        // Same sorted/non-overlapping invariant as `region_containing`.
+        let hit = |a: GuestUSize| -> bool {
+            let i = self.regions.partition_point(|r| r.base <= a);
+            self.regions
+                .get(i.wrapping_sub(1))
+                .is_some_and(|r| r.contains(a, len))
+        };
+        if hit(addr) || hit(untagged) {
             return true;
         }
         // HLE allocations (`guest_malloc`) live in host memory that is not
@@ -757,5 +773,53 @@ mod tests {
         assert!(mm.region_containing(base).is_some());
         mm.protect(base, 0x1000, PROT_READ).unwrap();
         mm.unmap(base, 0x8000).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod region_lookup_tests {
+    use super::*;
+
+    /// The binary-search lookup must agree with the old linear scan
+    /// (sorted, non-overlapping regions; tagged and untagged queries;
+    /// exact edges and gaps).
+    #[test]
+    fn region_lookup_matches_linear_scan_semantics() {
+        let mut m = MemoryManager::new();
+        for (addr, size) in [
+            (0x2000_0000u64, 0x1000u64),
+            (0x2000_2000, 0x1000),
+            (0x2000_5000, 0x2000),
+        ] {
+            m.map_fixed(addr, size, PROT_READ | PROT_WRITE, "t")
+                .unwrap();
+        }
+        for (addr, size) in [
+            (0x2000_0000u64, 0x1000u64),
+            (0x2000_2000, 0x1000),
+            (0x2000_5000, 0x2000),
+        ] {
+            assert!(m.region_containing(addr).is_some(), "base {addr:#x}");
+            assert!(m.region_containing(addr + size - 1).is_some(), "end {addr:#x}");
+            assert!(m.is_mapped(addr, 1));
+        }
+        // Gaps and out-of-range stay unmapped.
+        assert!(m.region_containing(0x2000_1000).is_none());
+        assert!(m.region_containing(0x2000_4000).is_none());
+        assert!(m.region_containing(0x3000_0000).is_none());
+        assert!(m.region_containing(0x1000).is_none());
+        // Heap-style tagged pointers resolve through the untagged form.
+        let tagged = 0x2000_2000u64 | (0xb4u64 << 56);
+        assert_eq!(
+            m.region_containing(tagged).map(|r| r.base),
+            Some(0x2000_2000)
+        );
+        // A mapping over an existing one replaces its record (sorted,
+        // non-overlapping invariant preserved).
+        m.map_fixed(0x2000_2000, 0x3000, PROT_READ, "t2").unwrap();
+        let r = m.region_containing(0x2000_2fff).unwrap();
+        assert_eq!(r.base, 0x2000_2000);
+        assert_eq!(r.size, 0x3000);
+        assert!(m.region_containing(0x2000_5000).is_some());
     }
 }
