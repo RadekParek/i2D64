@@ -1574,6 +1574,132 @@ fn hm_nsuserdefaults_get(env: &mut Environment, regs: &mut Regs, _recv: GuestUSi
     regs.set_ret_int(val);
 }
 
+/// `-[NSUserDefaults stringForKey:]`: real iOS returns the value only when
+/// it is string-shaped and nil otherwise. Returning a stored NSNumber here
+/// makes callers grab `UTF8String` of a non-string (empty text) and feed it
+/// to parsers — keep the type discipline Apple documents.
+fn hm_nsuserdefaults_get_string(
+    env: &mut Environment,
+    regs: &mut Regs,
+    _recv: GuestUSize,
+    _sel: &str,
+) {
+    let key_ns = regs.x[2];
+    let key = crate::state(env)
+        .objc
+        .read_nsstring(key_ns)
+        .unwrap_or_default();
+    let val = crate::state(env)
+        .foundation
+        .defaults_kv
+        .get(&key)
+        .copied()
+        .unwrap_or(0);
+    let ok = val != 0 && crate::state(env).objc.read_nsstring(val).is_some();
+    regs.set_ret_int(if ok { val } else { 0 });
+}
+
+/// `integerForKey:` / `boolForKey:` / `doubleForKey:` / `floatForKey:`
+/// read the stored value's numeric payload and return 0 for missing keys
+/// or non-numeric values (Apple's documented defaults).
+fn hm_nsuserdefaults_get_number(
+    env: &mut Environment,
+    regs: &mut Regs,
+    _recv: GuestUSize,
+    sel: &str,
+) {
+    let key_ns = regs.x[2];
+    let key = crate::state(env)
+        .objc
+        .read_nsstring(key_ns)
+        .unwrap_or_default();
+    let val = crate::state(env)
+        .foundation
+        .defaults_kv
+        .get(&key)
+        .copied()
+        .unwrap_or(0);
+    let (int, double, is_bool) = crate::state(env)
+        .objc
+        .objects
+        .get(&val)
+        .map(|o| {
+            (
+                o.props.get("int").copied(),
+                o.props.get("double").copied(),
+                o.props.contains_key("bool"),
+            )
+        })
+        .unwrap_or((None, None, false));
+    match sel {
+        "boolValue" | "boolForKey:" => {
+            let v = if is_bool {
+                int.unwrap_or(0) != 0
+            } else {
+                int.unwrap_or(0) != 0 || double.map(|b| f64::from_bits(b) != 0.0).unwrap_or(false)
+            };
+            regs.set_ret_int(v as u64);
+        }
+        "floatForKey:" => {
+            regs.set_ret_f32(double.map(|b| f64::from_bits(b) as f32).unwrap_or(0.0));
+        }
+        "doubleForKey:" => {
+            regs.set_ret_f64(double.map(f64::from_bits).unwrap_or(0.0));
+        }
+        _ => {
+            regs.set_ret_int(int.unwrap_or(0));
+        }
+    }
+}
+
+/// `setInteger:/setBool:/setFloat:/setDouble:forKey:` store a real
+/// `NSNumber` (interned), matching what a later `objectForKey:` expects.
+fn hm_nsuserdefaults_set_number(
+    env: &mut Environment,
+    regs: &mut Regs,
+    _recv: GuestUSize,
+    sel: &str,
+) {
+    let key_ns = regs.x[3];
+    let obj = match sel {
+        "setBool:forKey:" => crate::state(env).objc.intern_nsbool(regs.x[2] != 0),
+        "setFloat:forKey:" => {
+            let f = f32::from_bits(regs.v[0][0] as u32) as f64;
+            crate::state(env)
+                .objc
+                .intern_nsnumber(f as i64 as u64, f.to_bits())
+        }
+        "setDouble:forKey:" => {
+            let d = f64::from_bits(regs.v[0][0]);
+            crate::state(env)
+                .objc
+                .intern_nsnumber(d as i64 as u64, d.to_bits())
+        }
+        _ => {
+            let v = regs.x[2];
+            crate::state(env)
+                .objc
+                .intern_nsnumber(v, (v as i64 as f64).to_bits())
+        }
+    };
+    let key = crate::state(env)
+        .objc
+        .read_nsstring(key_ns)
+        .unwrap_or_default();
+    crate::state(env).foundation.defaults_kv.insert(key, obj);
+    regs.set_ret_int(0);
+}
+
+fn hm_nsuserdefaults_remove(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
+    let key_ns = regs.x[2];
+    let key = crate::state(env)
+        .objc
+        .read_nsstring(key_ns)
+        .unwrap_or_default();
+    crate::state(env).foundation.defaults_kv.remove(&key);
+    regs.set_ret_int(0);
+}
+
 fn hm_nsuserdefaults_set(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
     let val = regs.x[2];
     let key_ns = regs.x[3];
@@ -2065,9 +2191,17 @@ pub fn s_CFUUIDCreateString(env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(ns);
 }
 
-pub fn s_CFBooleanGetValue(_env: &mut Environment, regs: &mut Regs) {
+pub fn s_CFBooleanGetValue(env: &mut Environment, regs: &mut Regs) {
     let ptr = regs.arg_int(0);
-    let val = if ptr >= 0x10000 {
+    let val = if let Some(o) = crate::state(env).objc.objects.get(&ptr) {
+        o.props
+            .get("bool")
+            .copied()
+            .or_else(|| o.props.get("int").copied())
+            .unwrap_or(0)
+            != 0
+    } else if ptr >= 0x10000 {
+        // Legacy raw-cell shape: u32 value at the head of a plain blob.
         unsafe { crate::guest_read_u32(ptr) != 0 }
     } else {
         ptr != 0
@@ -3169,14 +3303,23 @@ fn json_write(
     if depth > 64 {
         return false;
     }
-    let class_name = crate::state(env)
+    let (class_name, is_number) = crate::state(env)
         .objc
         .objects
         .get(&obj)
-        .map(|o| o.class_name.clone())
+        .map(|o| {
+            (
+                o.class_name.clone(),
+                o.props.contains_key("bool")
+                    || o.props.contains_key("double")
+                    || o.props.contains_key("int"),
+            )
+        })
         .unwrap_or_default();
-    match class_name.as_str() {
-        "NSNumber" => {
+    // Numbers are decided by their value payload (props), not by exact
+    // class-cluster names (`__NSCFNumber`, `CFBoolean`, …).
+    if is_number {
+        {
             let o = match crate::state(env).objc.objects.get(&obj) {
                 Some(o) => o,
                 None => return false,
@@ -3205,13 +3348,16 @@ fn json_write(
                 out.extend_from_slice((v as i64).to_string().as_bytes());
                 return true;
             }
-            false
+            return false;
         }
-        "NSNull" => {
+    }
+    match class_name.as_str() {
+        "NSNull" | "CFNull" | "__NSCFNull" => {
             out.extend_from_slice(b"null");
             true
         }
-        "NSArray" | "NSMutableArray" => {
+        "NSArray" | "NSMutableArray" | "CFArray" | "__NSArrayI" | "NSArrayM"
+        | "__NSArrayM" | "__NSArray0" => {
             let items = crate::state(env)
                 .objc
                 .objects
@@ -3238,7 +3384,8 @@ fn json_write(
             out.push(b']');
             true
         }
-        "NSDictionary" | "NSMutableDictionary" => {
+        "NSDictionary" | "NSMutableDictionary" | "CFDictionary" | "__NSDictionaryI"
+        | "NSDictionaryM" | "__NSDictionaryM" | "__NSDictionary0" => {
             let entries: Vec<(String, GuestUSize, GuestUSize)> = crate::state(env)
                 .objc
                 .objects
@@ -3543,14 +3690,21 @@ fn json_is_valid(env: &mut Environment, obj: GuestUSize, depth: usize) -> bool {
     if depth > 64 {
         return false;
     }
-    let class_name = crate::state(env)
+    let (class_name, is_number) = crate::state(env)
         .objc
         .objects
         .get(&obj)
-        .map(|o| o.class_name.clone())
+        .map(|o| {
+            (
+                o.class_name.clone(),
+                o.props.contains_key("bool")
+                    || o.props.contains_key("double")
+                    || o.props.contains_key("int"),
+            )
+        })
         .unwrap_or_default();
-    match class_name.as_str() {
-        "NSNumber" => crate::state(env)
+    if is_number {
+        return crate::state(env)
             .objc
             .objects
             .get(&obj)
@@ -3560,9 +3714,12 @@ fn json_is_valid(env: &mut Environment, obj: GuestUSize, depth: usize) -> bool {
                     .map(|b| f64::from_bits(*b).is_finite())
                     .unwrap_or_else(|| o.props.contains_key("int"))
             })
-            .unwrap_or(false),
-        "NSNull" => true,
-        "NSArray" | "NSMutableArray" => {
+            .unwrap_or(false);
+    }
+    match class_name.as_str() {
+        "NSNull" | "CFNull" | "__NSCFNull" => true,
+        "NSArray" | "NSMutableArray" | "CFArray" | "__NSArrayI" | "NSArrayM"
+        | "__NSArrayM" | "__NSArray0" => {
             let items = crate::state(env)
                 .objc
                 .objects
@@ -3571,7 +3728,8 @@ fn json_is_valid(env: &mut Environment, obj: GuestUSize, depth: usize) -> bool {
                 .unwrap_or_default();
             items.iter().all(|i| json_is_valid(env, *i, depth + 1))
         }
-        "NSDictionary" | "NSMutableDictionary" => {
+        "NSDictionary" | "NSMutableDictionary" | "CFDictionary" | "__NSDictionaryI"
+        | "NSDictionaryM" | "__NSDictionaryM" | "__NSDictionary0" => {
             let entries: Vec<(GuestUSize, GuestUSize)> = crate::state(env)
                 .objc
                 .objects
@@ -3933,8 +4091,10 @@ pub fn init(env: &mut Environment) {
 
     // CoreFoundation constants: each `extern const CFTypeRef` / `NSString * const`
     // symbol in ARM64 Mach-O is a global pointer slot dereferenced via `ldr x0, [x8]`.
-    let k_true = guest_malloc(16).to_bits();
-    let k_false = guest_malloc(16).to_bits();
+    // Real CFBoolean objects (tagged like iOS CFBoolean/NSNumber): they
+    // must behave as objects in containers and serialize as JSON true/false.
+    let k_true = crate::state(env).objc.intern_nsbool(true);
+    let k_false = crate::state(env).objc.intern_nsbool(false);
     let k_default_mode = crate::state(env)
         .objc
         .alloc_nsstring("kCFRunLoopDefaultMode");
@@ -3943,8 +4103,6 @@ pub fn init(env: &mut Environment) {
     let k_null_cell = guest_malloc(8).to_bits();
     let k_mode_cell = guest_malloc(8).to_bits();
     unsafe {
-        guest_write_u32(k_true, 1);
-        guest_write_u32(k_false, 0);
         guest_write_u64(k_true_cell, k_true);
         guest_write_u64(k_false_cell, k_false);
         guest_write_u64(k_null_cell, 0);
@@ -4633,20 +4791,36 @@ pub fn init(env: &mut Environment) {
         "standardUserDefaults",
         MethodImp::Host(hm_nsuserdefaults_standard),
     );
-    for sel in [
-        "objectForKey:",
-        "stringForKey:",
-        "integerForKey:",
-        "boolForKey:",
-    ] {
+    for sel in ["objectForKey:", "objectForKeyedSubscript:"] {
         objc.add_instance_method(
             "NSUserDefaults",
             sel,
             MethodImp::Host(hm_nsuserdefaults_get),
         );
     }
+    objc.add_instance_method(
+        "NSUserDefaults",
+        "stringForKey:",
+        MethodImp::Host(hm_nsuserdefaults_get_string),
+    );
     for sel in [
+        "integerForKey:",
+        "boolForKey:",
+        "floatForKey:",
+        "doubleForKey:",
+    ] {
+        objc.add_instance_method(
+            "NSUserDefaults",
+            sel,
+            MethodImp::Host(hm_nsuserdefaults_get_number),
+        );
+    }
+    objc.add_instance_method(
+        "NSUserDefaults",
         "setObject:forKey:",
+        MethodImp::Host(hm_nsuserdefaults_set),
+    );
+    for sel in [
         "setInteger:forKey:",
         "setBool:forKey:",
         "setFloat:forKey:",
@@ -4655,9 +4829,14 @@ pub fn init(env: &mut Environment) {
         objc.add_instance_method(
             "NSUserDefaults",
             sel,
-            MethodImp::Host(hm_nsuserdefaults_set),
+            MethodImp::Host(hm_nsuserdefaults_set_number),
         );
     }
+    objc.add_instance_method(
+        "NSUserDefaults",
+        "removeObjectForKey:",
+        MethodImp::Host(hm_nsuserdefaults_remove),
+    );
     objc.add_instance_method(
         "NSUserDefaults",
         "synchronize",
@@ -5107,5 +5286,104 @@ mod nsdict_semantics_tests {
             .map(|o| o.array_val.clone())
             .unwrap_or_default();
         assert_eq!(keys, vec![key]);
+    }
+}
+
+#[cfg(test)]
+mod nsuserdefaults_tests {
+    use super::*;
+    use i2d64_core::settings::Settings;
+
+    /// Typed accessors follow Apple's types: numbers store and read back as
+    /// `NSNumber` values, and `stringForKey:` returns nil for non-strings
+    /// instead of leaking an object whose `UTF8String` is empty text.
+    #[test]
+    fn typed_accessors_and_string_type_discipline() {
+        let mut env = Environment::new(Settings::default());
+        let ud = crate::state(&mut env).foundation.user_defaults;
+        let key = crate::state(&mut env).objc.alloc_nsstring("volume");
+        let mut regs = Regs::new();
+        regs.x[2] = 7;
+        regs.x[3] = key;
+        hm_nsuserdefaults_set_number(&mut env, &mut regs, ud, "setInteger:forKey:");
+        let mut regs = Regs::new();
+        regs.x[2] = key;
+        hm_nsuserdefaults_get_number(&mut env, &mut regs, ud, "integerForKey:");
+        assert_eq!(regs.x[0], 7);
+        let mut regs = Regs::new();
+        regs.x[2] = key;
+        hm_nsuserdefaults_get_string(&mut env, &mut regs, ud, "stringForKey:");
+        assert_eq!(regs.x[0], 0, "stringForKey: must not return a number");
+        let sval = crate::state(&mut env).objc.alloc_nsstring("hello");
+        let key2 = crate::state(&mut env).objc.alloc_nsstring("name");
+        let mut regs = Regs::new();
+        regs.x[2] = sval;
+        regs.x[3] = key2;
+        hm_nsuserdefaults_set(&mut env, &mut regs, ud, "setObject:forKey:");
+        let mut regs = Regs::new();
+        regs.x[2] = key2;
+        hm_nsuserdefaults_get_string(&mut env, &mut regs, ud, "stringForKey:");
+        assert_eq!(regs.x[0], sval);
+    }
+
+    /// CFBoolean values are real objects now, and the legacy raw-cell
+    /// shape keeps reading correctly.
+    #[test]
+    fn cfbooleans_are_real_objects() {
+        let mut env = Environment::new(Settings::default());
+        let t = crate::state(&mut env).objc.intern_nsbool(true);
+        let f = crate::state(&mut env).objc.intern_nsbool(false);
+        let mut regs = Regs::new();
+        regs.x[0] = t;
+        s_CFBooleanGetValue(&mut env, &mut regs);
+        assert_eq!(regs.x[0], 1);
+        let mut regs = Regs::new();
+        regs.x[0] = f;
+        s_CFBooleanGetValue(&mut env, &mut regs);
+        assert_eq!(regs.x[0], 0);
+        let blob = guest_malloc(16).to_bits();
+        unsafe { crate::guest_write_u32(blob, 1) };
+        let mut regs = Regs::new();
+        regs.x[0] = blob;
+        s_CFBooleanGetValue(&mut env, &mut regs);
+        assert_eq!(regs.x[0], 1);
+        let mut out = Vec::new();
+        assert!(json_write(&mut env, t, &mut out, false, 0));
+        assert_eq!(out, b"true");
+    }
+
+    /// Class-cluster names (`__NSCFNumber`, `__NSArrayM`, `__NSDictionaryM`)
+    /// must serialize and key dictionaries by value like their canonical
+    /// names do — the exact-name matching used to refuse them (a nil
+    /// `dataWithJSONObject:` result) and key them by pointer.
+    #[test]
+    fn class_cluster_shapes_serialize_and_key_by_value() {
+        let mut env = Environment::new(Settings::default());
+        let num = crate::state(&mut env).objc.alloc_object("__NSCFNumber");
+        if let Some(o) = crate::state(&mut env).objc.objects.get_mut(&num) {
+            o.props.insert("int".to_string(), 5);
+            o.props.insert("double".to_string(), (5i64 as f64).to_bits());
+        }
+        let num2 = crate::state(&mut env).objc.alloc_object("__NSCFNumber");
+        if let Some(o) = crate::state(&mut env).objc.objects.get_mut(&num2) {
+            o.props.insert("int".to_string(), 5);
+            o.props.insert("double".to_string(), (5i64 as f64).to_bits());
+        }
+        assert_ne!(num, num2);
+        assert_eq!(
+            crate::state(&mut env).objc.dict_key(num),
+            crate::state(&mut env).objc.dict_key(num2),
+            "cluster numbers must key dictionaries by value"
+        );
+        let mut out = Vec::new();
+        assert!(json_write(&mut env, num, &mut out, false, 0));
+        assert_eq!(out, b"5");
+        let arr = crate::state(&mut env).objc.alloc_object("__NSArrayM");
+        if let Some(o) = crate::state(&mut env).objc.objects.get_mut(&arr) {
+            o.array_val = vec![num];
+        }
+        let mut out = Vec::new();
+        assert!(json_write(&mut env, arr, &mut out, false, 0));
+        assert_eq!(out, b"[5]");
     }
 }

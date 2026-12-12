@@ -11466,7 +11466,41 @@ fn s_inet_ntop(_env: &mut Environment, regs: &mut Regs) {
 
 unsafe fn host_zlib_sym(name: &[u8]) -> usize {
     let ptr = unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr() as *const libc::c_char) };
-    ptr as usize
+    if !ptr.is_null() {
+        return ptr as usize;
+    }
+    // Nothing in the process has zlib loaded (the Android app does not link
+    // it by default) — without this fallback every zlib call silently faked
+    // a return value: `inflate` pretended `Z_STREAM_END` while writing zero
+    // output, `deflate` pretended `Z_STREAM_END` (not Z_OK, tripping game
+    // asserts), and `crc32` verified nothing. Load the system zlib (a public
+    // NDK library present on every device) explicitly instead.
+    static ZLIB_LIB: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let mut lib = ZLIB_LIB.load(std::sync::atomic::Ordering::Relaxed);
+    if lib == 0 {
+        for lib_name in [
+            &b"libz.so\0"[..],
+            &b"libz.so.1\0"[..],
+            &b"libz.1.dylib\0"[..],
+        ] {
+            let h = unsafe {
+                libc::dlopen(lib_name.as_ptr() as *const libc::c_char, libc::RTLD_NOW)
+            };
+            if !h.is_null() {
+                lib = h as usize;
+                break;
+            }
+        }
+        // Sentinel 1: remember the miss so we do not retry every call.
+        ZLIB_LIB.store(if lib == 0 { 1 } else { lib }, std::sync::atomic::Ordering::Relaxed);
+    }
+    if lib > 1 {
+        let p = unsafe {
+            libc::dlsym(lib as *mut libc::c_void, name.as_ptr() as *const libc::c_char)
+        };
+        return p as usize;
+    }
+    0
 }
 
 /// Clear `zalloc` (`+64`) and `zfree` (`+72`) on a guest `z_stream` if they point into guest code
@@ -13662,5 +13696,62 @@ mod pid_consistency_tests {
             !names.contains(&(t1 as u32)),
             "thread port distinct from allocated ports"
         );
+    }
+}
+
+#[cfg(test)]
+mod zlib_forwarding_tests {
+    use super::*;
+    use i2d64_core::settings::Settings;
+
+    /// Round-trip through the forwarded host zlib. This is the Minecraft
+    /// 0.10.4 regression guard: when these symbols resolved to silent fakes
+    /// on device (nothing linked libz), LevelDB decompression produced zero
+    /// output and `deflate` returned Z_STREAM_END where the game required
+    /// Z_OK — the per-frame re-read storm and the `compressImpl` assertion.
+    #[test]
+    fn zlib_compress_uncompress_round_trip_is_real() {
+        let mut env = Environment::new(Settings::default());
+        let src_text = b"the quick brown fox jumps over the lazy dog ".repeat(64);
+        let src = guest_malloc(src_text.len() as u64).to_bits();
+        unsafe { crate::guest_write(src, &src_text) };
+        let bound = {
+            let mut regs = Regs::new();
+            regs.x[0] = src_text.len() as u64;
+            s_zlib_compressBound(&mut env, &mut regs);
+            regs.x[0] as usize
+        };
+        assert!(bound >= src_text.len());
+        let dest = guest_malloc(bound as u64).to_bits();
+        let dest_len_ptr = guest_malloc(8).to_bits();
+        unsafe { crate::guest_write_u64(dest_len_ptr, bound as u64) };
+        let rc = {
+            let mut regs = Regs::new();
+            regs.x[0] = dest;
+            regs.x[1] = dest_len_ptr;
+            regs.x[2] = src;
+            regs.x[3] = src_text.len() as u64;
+            regs.x[4] = 6; // Z_DEFAULT_COMPRESSION
+            s_zlib_compress2(&mut env, &mut regs);
+            regs.x[0] as i64
+        };
+        assert_eq!(rc, 0, "compress2 must return Z_OK");
+        let comp_len = unsafe { crate::guest_read_u64(dest_len_ptr) } as usize;
+        assert!(comp_len > 0 && comp_len <= bound, "compressed {comp_len}");
+        let out = guest_malloc(src_text.len() as u64).to_bits();
+        let out_len_ptr = guest_malloc(8).to_bits();
+        unsafe { crate::guest_write_u64(out_len_ptr, src_text.len() as u64) };
+        let rc = {
+            let mut regs = Regs::new();
+            regs.x[0] = out;
+            regs.x[1] = out_len_ptr;
+            regs.x[2] = dest;
+            regs.x[3] = comp_len as u64;
+            s_zlib_uncompress(&mut env, &mut regs);
+            regs.x[0] as i64
+        };
+        assert_eq!(rc, 0, "uncompress must return Z_OK");
+        let got: Vec<u8> = unsafe { crate::guest_read(out, src_text.len()) };
+        assert_eq!(got, src_text, "round-tripped bytes must match");
     }
 }
