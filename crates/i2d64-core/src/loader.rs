@@ -520,7 +520,7 @@ fn load_image(
         // < iOS 9) were built and tuned against the classic instant-success
         // Mach semaphore/mach_msg stubs; real blocking sync there re-runs
         // their per-frame work pipelines. Modern binaries keep real sync.
-        env.legacy_sync = macho.minos.map_or(false, |(maj, _, _)| maj < 9);
+        env.legacy_mach_sync = macho.minos.map_or(false, |(maj, _, _)| maj < 9);
     }
 
     // --- fixups -----------------------------------------------------------
