@@ -1317,6 +1317,30 @@ fn scan_ipa_cached(path: &Path, cache: &mut ScanCache) -> Result<AppInfo, AppErr
 /// using seekable [FileZipArchive] so the loader and guest filesystem APIs
 /// (`open`, `fopen`, `NSBundle`) can access the executable, bundled
 /// `Frameworks/`, and game assets directly on disk.
+/// Whether an extraction stamp still matches the archive. Legacy stamps
+/// (`ok`) predate identity keys and are trusted; keyed stamps must match
+/// the archive's size + mtime so a replaced IPA re-extracts instead of
+/// running against stale assets.
+pub(crate) fn stamp_matches(stamp: &str, key: &str) -> bool {
+    let stamp = stamp.trim();
+    stamp == "ok" || (!key.is_empty() && stamp == key)
+}
+
+/// Identity of an archive on disk: length + modification time.
+pub(crate) fn archive_identity(ipa_path: &Path) -> String {
+    std::fs::metadata(ipa_path)
+        .map(|m| {
+            let ms = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            format!("{}:{}", m.len(), ms)
+        })
+        .unwrap_or_default()
+}
+
 pub fn ensure_ipa_extracted(ipa_path: &Path, dest_root: &Path) -> Result<PathBuf, AppError> {
     if ipa_path.is_dir() {
         let payload = ipa_path.join("Payload");
@@ -1338,8 +1362,12 @@ pub fn ensure_ipa_extracted(ipa_path: &Path, dest_root: &Path) -> Result<PathBuf
         .unwrap_or_else(|| "game".to_string());
     let container_dir = dest_root.join(format!("{stem}_container"));
     let stamp_file = container_dir.join(".extracted_ok");
+    let ipa_key = archive_identity(ipa_path);
+    let stamp_valid = std::fs::read_to_string(&stamp_file)
+        .map(|s| stamp_matches(&s, &ipa_key))
+        .unwrap_or(false);
 
-    if stamp_file.is_file() {
+    if stamp_valid {
         if let Ok(rd) = std::fs::read_dir(&container_dir) {
             for entry in rd.flatten() {
                 let p = entry.path();
@@ -1373,7 +1401,7 @@ pub fn ensure_ipa_extracted(ipa_path: &Path, dest_root: &Path) -> Result<PathBuf
         let _ = std::fs::create_dir_all(container_dir.join(sub));
     }
 
-    if stamp_file.is_file() && target_app_dir.is_dir() {
+    if stamp_valid && target_app_dir.is_dir() {
         return Ok(target_app_dir);
     }
 
@@ -1413,13 +1441,23 @@ pub fn ensure_ipa_extracted(ipa_path: &Path, dest_root: &Path) -> Result<PathBuf
         }
         let _ = archive.extract_entry_to_file(&entry, &out_path, MAX_ENTRY_BYTES);
     }
-    let _ = std::fs::write(&stamp_file, b"ok");
+    let _ = std::fs::write(&stamp_file, ipa_key.as_bytes());
     Ok(target_app_dir)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stamp_identity_matches_and_invalidates() {
+        assert!(stamp_matches("ok", "123:456"), "legacy stamps stay valid");
+        assert!(stamp_matches("123:456", "123:456"), "matching key valid");
+        assert!(stamp_matches(" 123:456\n", "123:456"), "trailing newline ok");
+        assert!(!stamp_matches("123:456", "123:457"), "changed mtime invalid");
+        assert!(!stamp_matches("ok2", "123:456"), "unknown stamp invalid");
+        assert!(!stamp_matches("123:456", ""), "empty key never matches");
+    }
 
     fn synthetic_macho(archs: &[(u32, u32)], cryptid: u32) -> Vec<u8> {
         // Fat header + thin arm64 Mach-O built by hand.

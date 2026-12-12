@@ -1,5 +1,33 @@
 # Changelog
 
+## 2026-12-13 — Round 34: string fast paths, texture decode cache, GL state elimination
+- libc++ string hot paths no longer heap-allocate per call: copy
+  constructors copy the 24-byte SSO struct verbatim (zero allocations for
+  short strings), operator= and compare work on zero-copy byte views, and
+  C-string ctor/assign/compare read raw bytes (no lossy UTF-8 round-trip —
+  binary keys >= 0x80 now survive intact, same fix class as strcmp in
+  round 32). These ran 13-55k times per second during loading at
+  3-6.5us each purely on allocation churn.
+- Texture decoding cache: UIImage/CGImage PNG+JPEG decodes are memoized by
+  content hash (256 MB budget), and imageNamed-style lookups cache their
+  file resolution instead of stat-ing up to seven candidate paths per
+  call. Repeated menu/world-reload texture loads skip the decode entirely.
+- New GL state-elimination layer (the safe core of draw call batching):
+  redundant `glBind*`, `glEnable/Disable`, blend/depth/cull/mask,
+  `glTexParameteri`, `glVertexAttribPointer`, `glUseProgram` and uniform
+  calls with identical arguments are skipped before they reach the driver.
+  Real draw merging is deliberately not done (it can reorder blending and
+  change pixels); redundant state calls are observably identical. State
+  queries, object deletes, program relinks and program switches flush the
+  remembered values, so the games see exactly the GL state they set.
+- Software rasterizer (the path behind Minecraft 0.10.4's fps fix): draw
+  calls no longer clone the entire bound texture RGBA buffer every call,
+  and per-pixel texture-validity checks are hoisted per triangle
+  (bit-identical output).
+- Persistent extraction cache now stores the archive's identity
+  (size+mtime) in its stamp: a replaced/updated IPA re-extracts instead of
+  silently running against stale assets; legacy stamps stay valid.
+
 ## 2026-12-13 — Shader precompile screen + persistent shader cache
 - New persistent shader cache in `sandbox/shadercache/`: when a program
   links, the driver's own program binary is saved keyed by shader
