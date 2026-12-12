@@ -3491,11 +3491,17 @@ pub fn s_UIApplicationMain(env: &mut Environment, regs: &mut Regs) {
 
 /// Interactive 60 FPS display/event loop driven until the user closes
 /// the Emulation screen (`SESSION_RUNNING == false`).
-fn wait_for_frame(env: &Environment, duration: Duration) {
+fn wait_for_frame(env: &mut Environment, duration: Duration) {
     let lock = env.lock.clone();
     let depth = lock.release_all();
+    let perf_t0 = Instant::now();
     std::thread::sleep(duration);
+    env.perf.stage_ns[i2d64_core::env::STAGE_PACE_SLEEP] +=
+        perf_t0.elapsed().as_nanos() as u64;
+    let perf_t1 = Instant::now();
     lock.reacquire(depth);
+    env.perf.stage_ns[i2d64_core::env::STAGE_PACE_REACQ] +=
+        perf_t1.elapsed().as_nanos() as u64;
 }
 
 pub fn run_interactive_loop(env: &mut Environment) {
@@ -3508,6 +3514,7 @@ pub fn run_interactive_loop(env: &mut Environment) {
             continue;
         }
         let frame_start = Instant::now();
+        let perf_t = Instant::now();
 
         // 1. Process touch events from Android screen.
         let touches: Vec<TouchInput> = display_buffer()
@@ -3517,10 +3524,17 @@ pub fn run_interactive_loop(env: &mut Environment) {
         for t in touches {
             deliver_touch(env, t);
         }
+        env.perf.stage_ns[i2d64_core::env::STAGE_TOUCHES] +=
+            perf_t.elapsed().as_nanos() as u64;
 
         // 2. Drain main-queue GCD blocks & NSTimers.
+        let perf_t = Instant::now();
         drain_main_queue(env);
         tick_timers(env);
+        env.perf.stage_ns[i2d64_core::env::STAGE_QUEUE] +=
+            perf_t.elapsed().as_nanos() as u64;
+
+        let perf_t = Instant::now();
 
         // 3. Fire registered CADisplayLink callbacks.
         let links: Vec<DisplayLinkEntry> = crate::state(env)
@@ -3561,16 +3575,30 @@ pub fn run_interactive_loop(env: &mut Environment) {
             }
         }
 
+        env.perf.stage_ns[i2d64_core::env::STAGE_LINKS] +=
+            perf_t.elapsed().as_nanos() as u64;
+
         // 3c. Drive registered AudioUnit / AUGraph render callbacks so audio engines
         //     don't stall waiting for output buffer consumption.
+        let perf_t = Instant::now();
         tick_audio_callbacks(env);
+        env.perf.stage_ns[i2d64_core::env::STAGE_AUDIO] +=
+            perf_t.elapsed().as_nanos() as u64;
 
         // 3d. Deliver soft-keyboard input to the guest first responder.
+        let perf_t = Instant::now();
         dispatch_keyboard_input(env);
+        env.perf.stage_ns[i2d64_core::env::STAGE_KEYBOARD] +=
+            perf_t.elapsed().as_nanos() as u64;
 
         // 4. Composite UIWindow / UIView hierarchy + telemetry HUD into DisplayBuffer.
+        let perf_t = Instant::now();
         composite_frame(env);
         SESSION_FRAME_PROGRESS.fetch_add(1, Ordering::Relaxed);
+        env.perf.stage_ns[i2d64_core::env::STAGE_COMPOSITE] +=
+            perf_t.elapsed().as_nanos() as u64;
+        env.perf.frames += 1;
+        env.report_perf_if_due();
 
         frames_in_sec += 1;
         let elapsed_sec = last_fps_tick.elapsed().as_secs_f32();
