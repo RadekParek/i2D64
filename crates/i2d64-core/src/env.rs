@@ -126,6 +126,19 @@ impl ReentrantMutex {
         }
     }
 
+    /// Whether another thread is currently queued waiting for the lock.
+    /// Used by `call_guest_function` to release the dispatch lock across a
+    /// guest call only when a waiter actually exists (the cross-thread
+    /// deadlock class); with no waiter the call keeps the lock held and
+    /// stays on the cheap reentrant path.
+    pub fn has_waiters(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .waiters
+            != 0
+    }
+
     fn unlock(&self) {
         let me = std::thread::current().id();
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1290,5 +1303,51 @@ mod tests {
         let _g2 = env.lock_env();
         drop(_g2);
         drop(_g1);
+    }
+
+    #[test]
+    fn reentrant_lock_reports_waiters() {
+        // call_guest_function's lock gate keys off `has_waiters`: no waiter
+        // means the cheap reentrant path (lock stays held across the guest
+        // call), a queued waiter means release/reacquire. Make sure the
+        // signal is visible while a thread is queued and clears after.
+        let env = Environment::new(Settings::default());
+        assert!(!env.lock.has_waiters());
+        let gate = env.lock.clone();
+        let holder = env.lock_env();
+        let waiter = std::thread::spawn(move || {
+            let _guard = gate.lock();
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !env.lock.has_waiters() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "waiter never queued on the dispatch lock"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        drop(holder);
+        waiter.join().expect("waiter panicked");
+        assert!(!env.lock.has_waiters());
+    }
+
+    #[test]
+    fn gated_release_only_with_waiters() {
+        // Mirrors the call_guest_function gate: with no waiter there is no
+        // release (depth 0 -> reacquire is a no-op and the lock stays held);
+        // with a waiter the full count round-trips through release/reacquire.
+        let env = Environment::new(Settings::default());
+        let _g1 = env.lock_env();
+        let _g2 = env.lock_env();
+        let depth = if env.lock.has_waiters() {
+            env.lock.release_all()
+        } else {
+            0
+        };
+        assert_eq!(depth, 0);
+        // Unconditional release still round-trips the nesting count.
+        let depth = env.lock.release_all();
+        assert_eq!(depth, 2);
+        env.lock.reacquire(depth);
     }
 }

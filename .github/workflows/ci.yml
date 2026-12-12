@@ -9,6 +9,10 @@
 # download (i2d64-debug.apk) — no zip-wrapped artifacts. Pull
 # requests only verify the build. That APK is the only build
 # product of this workflow.
+#
+# Every run (push, pull request, manual) also uploads its APK as a
+# workflow artifact kept for 90 days, so any older build stays
+# downloadable from its Actions run page (Actions -> run -> Artifacts).
 name: Build APK
 
 on:
@@ -86,6 +90,17 @@ jobs:
         run: |
           cp android/app/build/outputs/apk/release/app-release.apk i2d64-debug.apk
           ls -lh i2d64-debug.apk
+
+      # Keep every run's APK downloadable for 90 days so any older build
+      # can be tested (Actions -> this run -> Artifacts). The dev-latest
+      # release below still carries the newest APK for direct download.
+      - name: Upload APK build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: i2d64-apk-run-${{ github.run_number }}-${{ github.sha }}
+          path: i2d64-debug.apk
+          retention-days: 90
+          if-no-files-found: error
 
       - name: Publish dev release (APK download)
         if: github.event_name != 'pull_request'
