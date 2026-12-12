@@ -792,11 +792,10 @@ fn now_unix() -> (i64, i64) {
 
 fn s_strlen(_env: &mut Environment, regs: &mut Regs) {
     let ptr = regs.arg_int(0);
-    let len = if i2d64_core::mem::is_valid_guest_ptr(ptr) {
-        // SAFETY: ptr points to a NUL-terminated string in host-mapped guest memory.
-        unsafe { libc::strlen(ptr as *const libc::c_char) }
-    } else {
-        0
+    // SAFETY: C string per the libc contract.
+    let len = match unsafe { guest_string(ptr) } {
+        Some(s) => s.len(),
+        None => 0,
     };
     regs.set_ret_int(len as u64);
 }
@@ -946,28 +945,23 @@ fn s_memset(_env: &mut Environment, regs: &mut Regs) {
 
 fn s_memchr(_env: &mut Environment, regs: &mut Regs) {
     let (ptr, val, n) = (regs.arg_int(0), regs.arg_int(1) as u8, regs.arg_int(2) as usize);
-    let found = if n != 0 && i2d64_core::mem::is_valid_guest_ptr(ptr) {
-        // SAFETY: the caller provides n readable bytes.
-        unsafe { libc::memchr(ptr as *const libc::c_void, val.into(), n) as GuestUSize }
-    } else {
-        0
-    };
-    regs.set_ret_int(found);
+    // SAFETY: memchr contract.
+    let bytes = unsafe { guest_read(ptr, n) };
+    match bytes.iter().position(|&b| b == val) {
+        Some(i) => regs.set_ret_int(ptr + i as u64),
+        None => regs.set_ret_int(0),
+    }
 }
 
 fn s_memcmp(_env: &mut Environment, regs: &mut Regs) {
     let (a, b, n) = (regs.arg_int(0), regs.arg_int(1), regs.arg_int(2) as usize);
-    let valid_a = i2d64_core::mem::is_valid_guest_ptr(a);
-    let valid_b = i2d64_core::mem::is_valid_guest_ptr(b);
-    let result = if n != 0 && a != b && valid_a && valid_b {
-        // SAFETY: each argument points to n readable bytes.
-        unsafe { libc::memcmp(a as *const libc::c_void, b as *const libc::c_void, n) }.signum()
-    } else if n != 0 {
-        i32::from(valid_a) - i32::from(valid_b)
-    } else {
-        0
-    };
-    regs.set_ret_i32(result);
+    // SAFETY: memcmp contract.
+    let (ba, bb) = unsafe { (guest_read(a, n), guest_read(b, n)) };
+    regs.set_ret_i32(match ba.cmp(&bb) {
+        std::cmp::Ordering::Less => -1,
+        std::cmp::Ordering::Equal => 0,
+        std::cmp::Ordering::Greater => 1,
+    });
 }
 
 fn read_cstr_arg(regs: &Regs, i: usize) -> Option<String> {
@@ -1773,7 +1767,7 @@ fn parse_double_prefix(text: &str) -> (f64, usize) {
         return (sign * mantissa * (2f64).powi(exp), j);
     }
     // Decimal: longest valid prefix.
-    let mut j = i;
+    let mut j = start;
     let mut seen_digit = false;
     let mut seen_dot = false;
     while j < bytes.len() {
@@ -2584,18 +2578,34 @@ fn static_zone_string() -> GuestUSize {
     *BUF.get_or_init(|| crate::guest_strdup("UTC"))
 }
 
-fn s_localtime_r(env: &mut Environment, regs: &mut Regs) {
-    let time = regs.arg_int(0);
-    let out = regs.arg_int(1);
-    if time == 0 || out == 0 {
-        regs.set_ret_int(0);
+fn tm_result(env: &mut Environment, regs: &mut Regs, tm: TmParts) {
+    let out = regs.arg_int(0);
+    let zone = {
+        let s = state(env);
+        s.libc.tz_name.clone()
+    };
+    let zone_ptr = if out == 0 {
+        // localtime()/gmtime() (non-_r): write into the static buffer.
+        let buf = static_tm_buffer();
+        // SAFETY: static buffer sized for struct tm.
+        unsafe { guest_write_string(static_zone_string(), &zone) };
+        write_tm(buf, &tm, static_zone_string());
+        regs.set_ret_int(buf);
         return;
-    }
-    let seconds = unsafe { crate::guest_read_u64(time) as i64 };
-    let libc = &mut state(env).libc;
-    let tm = tm_from_unix(seconds, libc.tz_offset_secs, -1);
-    write_tm(out, &tm, crate::guest_strdup(&libc.tz_name));
+    } else {
+        let zp = crate::guest_strdup(&zone);
+        // SAFETY: caller-provided tm buffer (56 bytes).
+        write_tm(out, &tm, zp);
+        zp
+    };
+    let _ = zone_ptr;
     regs.set_ret_int(out);
+}
+
+fn s_localtime_r(env: &mut Environment, regs: &mut Regs) {
+    let t = regs.arg_i64(0);
+    let offset = state(env).libc.tz_offset_secs;
+    tm_result(env, regs, tm_from_unix(t, offset, -1));
 }
 fn s_localtime(env: &mut Environment, regs: &mut Regs) {
     // localtime(time_t*) — pointer argument, static result.
@@ -2611,14 +2621,14 @@ fn s_localtime(env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(buf);
 }
 fn s_gmtime_r(env: &mut Environment, regs: &mut Regs) {
-    let time = regs.arg_int(0);
+    let t = regs.arg_i64(0);
+    let tm = tm_from_unix(t, 0, 0);
     let out = regs.arg_int(1);
-    if time == 0 || out == 0 {
+    if out == 0 {
         regs.set_ret_int(0);
         return;
     }
-    let seconds = unsafe { crate::guest_read_u64(time) as i64 };
-    write_tm(out, &tm_from_unix(seconds, 0, 0), static_zone_string());
+    write_tm(out, &tm, static_zone_string());
     regs.set_ret_int(out);
 }
 fn s_gmtime(env: &mut Environment, regs: &mut Regs) {
@@ -5342,13 +5352,7 @@ fn metadata_for_host_fd(host_fd: i32) -> Option<std::fs::Metadata> {
 fn open_guest_path(env: &mut Environment, regs: &mut Regs, guest_path: &str, flags: i32, mode: u32) {
     use std::os::unix::fs::OpenOptionsExt;
     use std::os::unix::io::IntoRawFd;
-    let host_path = if matches!(guest_path, "/dev/urandom" | "/dev/random")
-        && flags & (DO_ACCMODE | DO_APPEND | DO_CREAT | DO_TRUNC) == DO_RDONLY
-    {
-        PathBuf::from(guest_path)
-    } else {
-        resolve_guest(env, guest_path)
-    };
+    let host_path = resolve_guest(env, guest_path);
     let umask = state(env).libc.umask;
     let mut opts = std::fs::OpenOptions::new();
     match flags & DO_ACCMODE {
