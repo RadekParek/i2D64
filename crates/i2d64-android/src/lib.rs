@@ -16,8 +16,8 @@ use i2d64_core::loader::{load_main, run_main, LoadOptions};
 use i2d64_core::macho::{MachO, MH_BUNDLE, MH_DYLIB, MH_EXECUTE};
 use i2d64_core::settings::{Settings, DEVICE_MODELS};
 use i2d64_hle::metal_vk::{
-    display_buffer, run_interactive_loop, TouchInput, VulkanBridgeInfo, SESSION_PAUSED,
-    SESSION_FRAME_PROGRESS, SESSION_GUEST_PRESENTED, SESSION_RUNNING,
+    display_buffer, run_interactive_loop, TouchInput, VulkanBridgeInfo, SESSION_FRAME_PROGRESS,
+    SESSION_GUEST_PRESENTED, SESSION_PAUSED, SESSION_RUNNING,
 };
 use jni::objects::{JClass, JString};
 use jni::sys::{jboolean, jfloat, jint, jstring};
@@ -44,6 +44,11 @@ fn settings_lock() -> &'static Mutex<Settings> {
 
 fn icon_cache() -> &'static Mutex<HashMap<String, String>> {
     ICON_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn scan_cache() -> &'static Mutex<i2d64_ipa::ScanCache> {
+    static CACHE: OnceLock<Mutex<i2d64_ipa::ScanCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(i2d64_ipa::ScanCache::default()))
 }
 
 fn current_settings() -> Settings {
@@ -83,7 +88,9 @@ fn session_log_path(sandbox_root: &std::path::Path) -> std::path::PathBuf {
 static SESSION_SANDBOX_ROOT: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
 
 fn remember_session_root(root: &std::path::Path) {
-    *SESSION_SANDBOX_ROOT.lock().unwrap_or_else(|e| e.into_inner()) = Some(root.to_path_buf());
+    *SESSION_SANDBOX_ROOT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(root.to_path_buf());
 }
 
 fn last_session_log_path() -> Option<std::path::PathBuf> {
@@ -127,7 +134,13 @@ fn to_jstring(env: &mut JNIEnv, text: &str) -> jstring {
 
 fn sanitize(s: &str) -> String {
     s.chars()
-        .map(|c| if c == '\t' || c == '\n' || c == '\r' { ' ' } else { c })
+        .map(|c| {
+            if c == '\t' || c == '\n' || c == '\r' {
+                ' '
+            } else {
+                c
+            }
+        })
         .collect()
 }
 
@@ -235,7 +248,11 @@ fn load_executable_bytes(path: &Path, info: &i2d64_ipa::AppInfo) -> Result<Vec<u
                 return std::fs::read(&nested).map_err(|e| e.to_string());
             }
         }
-        Err(format!("executable '{}' not found in {}", info.executable_name, path.display()))
+        Err(format!(
+            "executable '{}' not found in {}",
+            info.executable_name,
+            path.display()
+        ))
     } else if ext == "ipa" || ext == "tipa" || ext == "zip" {
         let mut archive = i2d64_ipa::zip::FileZipArchive::open(path).map_err(|e| e.to_string())?;
         let entry = if info.bundle_rel_path.is_empty() {
@@ -334,8 +351,7 @@ struct GlBlitter {
         Option<unsafe extern "C" fn(u32, i32, i32, i32, i32, i32, u32, u32, *const c_void)>,
     gl_uniform_1i: Option<unsafe extern "C" fn(i32, i32)>,
     gl_enable_vertex_attrib: Option<unsafe extern "C" fn(u32)>,
-    gl_vertex_attrib_ptr:
-        Option<unsafe extern "C" fn(u32, i32, u32, u8, i32, *const c_void)>,
+    gl_vertex_attrib_ptr: Option<unsafe extern "C" fn(u32, i32, u32, u8, i32, *const c_void)>,
     gl_draw_arrays: Option<unsafe extern "C" fn(u32, i32, i32)>,
 }
 
@@ -403,8 +419,7 @@ pub extern "system" fn Java_org_i2d64_NativeBridge_nativeGlSurfaceCreated(
             }};
         }
         type FnCreateShader = unsafe extern "C" fn(u32) -> u32;
-        type FnShaderSource =
-            unsafe extern "C" fn(u32, i32, *const *const u8, *const i32);
+        type FnShaderSource = unsafe extern "C" fn(u32, i32, *const *const u8, *const i32);
         type FnCompileShader = unsafe extern "C" fn(u32);
         type FnCreateProgram = unsafe extern "C" fn() -> u32;
         type FnAttachShader = unsafe extern "C" fn(u32, u32);
@@ -423,15 +438,9 @@ pub extern "system" fn Java_org_i2d64_NativeBridge_nativeGlSurfaceCreated(
         let get_uniform = sym!("glGetUniformLocation", FnGetLocation);
         let gen_textures = sym!("glGenTextures", FnGenTextures);
         let tex_param = sym!("glTexParameteri", FnTexParameteri);
-        let bind_tex = sym!(
-            "glBindTexture",
-            unsafe extern "C" fn(u32, u32)
-        );
+        let bind_tex = sym!("glBindTexture", unsafe extern "C" fn(u32, u32));
 
-        b.gl_viewport = Some(sym!(
-            "glViewport",
-            unsafe extern "C" fn(i32, i32, i32, i32)
-        ));
+        b.gl_viewport = Some(sym!("glViewport", unsafe extern "C" fn(i32, i32, i32, i32)));
         b.gl_clear_color = Some(sym!(
             "glClearColor",
             unsafe extern "C" fn(f32, f32, f32, f32)
@@ -445,18 +454,13 @@ pub extern "system" fn Java_org_i2d64_NativeBridge_nativeGlSurfaceCreated(
             unsafe extern "C" fn(u32, i32, i32, i32, i32, i32, u32, u32, *const c_void)
         ));
         b.gl_uniform_1i = Some(sym!("glUniform1i", unsafe extern "C" fn(i32, i32)));
-        b.gl_enable_vertex_attrib = Some(sym!(
-            "glEnableVertexAttribArray",
-            unsafe extern "C" fn(u32)
-        ));
+        b.gl_enable_vertex_attrib =
+            Some(sym!("glEnableVertexAttribArray", unsafe extern "C" fn(u32)));
         b.gl_vertex_attrib_ptr = Some(sym!(
             "glVertexAttribPointer",
             unsafe extern "C" fn(u32, i32, u32, u8, i32, *const c_void)
         ));
-        b.gl_draw_arrays = Some(sym!(
-            "glDrawArrays",
-            unsafe extern "C" fn(u32, i32, i32)
-        ));
+        b.gl_draw_arrays = Some(sym!("glDrawArrays", unsafe extern "C" fn(u32, i32, i32)));
 
         let vs = create_shader(0x8B31); // GL_VERTEX_SHADER
         let vs_ptr = VERT_SHADER_GLSL.as_ptr();
@@ -619,9 +623,7 @@ pub extern "system" fn Java_org_i2d64_NativeBridge_nativeCoreInfo(
     ));
     out.push_str(&format!(
         "screen_points={}x{}@{}\n",
-        model.screen_points.0 as u32,
-        model.screen_points.1 as u32,
-        model.scale as u32
+        model.screen_points.0 as u32, model.screen_points.1 as u32, model.scale as u32
     ));
     out.push_str(&format!(
         "native_pixels={}x{}\n",
@@ -668,7 +670,12 @@ pub extern "system" fn Java_org_i2d64_NativeBridge_nativeScanLibrary(
     ensure_logger();
     let root = from_jstring(&mut env, &root);
     let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let (apps, errors) = i2d64_ipa::scan_directory(Path::new(&root));
+        // A persistent cache keeps rescans fast: importing one new IPA
+        // no longer reparses every file already in the library.
+        let (apps, errors) = i2d64_ipa::scan_directory_with_cache(
+            Path::new(&root),
+            &mut scan_cache().lock().unwrap_or_else(|e| e.into_inner()),
+        );
         i2d64_log::log_info!(
             "library scan of {}: {} app(s), {} error(s)",
             root,
@@ -805,7 +812,10 @@ fn detect_game_engine(path: &Path, info: &i2d64_ipa::AppInfo, macho: Option<&Mac
     if bid.contains("limasky") || title.contains("doodle jump") {
         return "Custom Objective-C / OpenGL ES".to_string();
     }
-    if bid.contains("halfbrick") || title.contains("jetpack joyride") || title.contains("fruit ninja") {
+    if bid.contains("halfbrick")
+        || title.contains("jetpack joyride")
+        || title.contains("fruit ninja")
+    {
         return "Halfbrick Mortar Engine".to_string();
     }
     if bid.contains("supercell")
@@ -818,8 +828,40 @@ fn detect_game_engine(path: &Path, info: &i2d64_ipa::AppInfo, macho: Option<&Mac
     if bid.contains("popcap") || title.contains("plants vs") {
         return "PopCap SexyApp / Lawn Engine".to_string();
     }
-    if bid.contains("kiloo") || title.contains("subway surfers") || bid.contains("ustwo") || bid.contains("fireproof") {
+    if bid.contains("kiloo")
+        || title.contains("subway surfers")
+        || bid.contains("ustwo")
+        || bid.contains("fireproof")
+    {
         return "Unity Engine (IL2CPP)".to_string();
+    }
+    if bid.contains("bigbluebubble")
+        || title.contains("my singing monsters")
+        || title.contains("burn the rope")
+    {
+        return "Big Blue Bubble Engine".to_string();
+    }
+    if bid.starts_with("com.king.")
+        || bid.starts_with("com.midasplayer")
+        || title.contains("candy crush")
+        || title.contains("bubble witch")
+    {
+        return "King Proprietary Engine".to_string();
+    }
+    if bid.contains("vectorunit") || title.contains("beach buggy") {
+        return "Vector Unit Voxel Engine".to_string();
+    }
+    if bid.starts_with("com.ea.") || bid.contains("electronicarts") {
+        return "EA Proprietary Engine".to_string();
+    }
+    if title.contains("cut the rope") || bid.contains("zeptolab") {
+        return "ZeptoLab Marmalade Engine".to_string();
+    }
+    if bid.contains("madfinger") || title.contains("dead trigger") || title.contains("shadowgun") {
+        return "Madfinger Unity Engine".to_string();
+    }
+    if bid.contains("dotemu") || bid.contains("playdigious") {
+        return "DotEmu Port Engine".to_string();
     }
     if bid.contains("robtop") || bid.contains("cocos") {
         return "Cocos2d-x".to_string();
@@ -830,7 +872,10 @@ fn detect_game_engine(path: &Path, info: &i2d64_ipa::AppInfo, macho: Option<&Mac
     if bid.contains("gameloft") {
         return "Gameloft Glitch Engine".to_string();
     }
-    if bid.contains("rockstargames") || title.contains("grand theft auto") || title.contains("bully") {
+    if bid.contains("rockstargames")
+        || title.contains("grand theft auto")
+        || title.contains("bully")
+    {
         return "RenderWare / War Drum Engine".to_string();
     }
     if bid.contains("terrar") || title.contains("terraria") {
@@ -856,7 +901,11 @@ fn detect_game_engine(path: &Path, info: &i2d64_ipa::AppInfo, macho: Option<&Mac
             path.to_path_buf()
         } else {
             let sub = path.join(&info.bundle_rel_path);
-            if sub.is_dir() { sub } else { path.to_path_buf() }
+            if sub.is_dir() {
+                sub
+            } else {
+                path.to_path_buf()
+            }
         };
         if let Ok(rd) = std::fs::read_dir(&root) {
             for e in rd.flatten() {
@@ -866,32 +915,62 @@ fn detect_game_engine(path: &Path, info: &i2d64_ipa::AppInfo, macho: Option<&Mac
         let fw = root.join("Frameworks");
         if let Ok(rd) = std::fs::read_dir(&fw) {
             for e in rd.flatten() {
-                entries.push(format!("frameworks/{}", e.file_name().to_string_lossy().to_ascii_lowercase()));
+                entries.push(format!(
+                    "frameworks/{}",
+                    e.file_name().to_string_lossy().to_ascii_lowercase()
+                ));
             }
         }
     } else if let Ok(archive) = i2d64_ipa::zip::FileZipArchive::open(path) {
-        entries.extend(archive.entry_names().take(4000).map(|s| s.to_ascii_lowercase()));
+        entries.extend(
+            archive
+                .entry_names()
+                .take(4000)
+                .map(|s| s.to_ascii_lowercase()),
+        );
     }
 
-    if entries.iter().any(|n| n.contains("unityframework") || n.contains("global-metadata.dat") || n.ends_with("data/boot.config")) {
+    if entries.iter().any(|n| {
+        n.contains("unityframework")
+            || n.contains("global-metadata.dat")
+            || n.ends_with("data/boot.config")
+    }) {
         return "Unity Engine".to_string();
     }
-    if entries.iter().any(|n| n.ends_with("application.ccj") || n.ends_with("application.cci")) {
+    if entries
+        .iter()
+        .any(|n| n.ends_with("application.ccj") || n.ends_with("application.cci"))
+    {
         return "Clickteam Fusion 2.5".to_string();
     }
-    if entries.iter().any(|n| n.ends_with(".pak") && n.contains("ue4") || n.contains("unreal")) {
+    if entries
+        .iter()
+        .any(|n| n.ends_with(".pak") && n.contains("ue4") || n.contains("unreal"))
+    {
         return "Unreal Engine".to_string();
     }
-    if entries.iter().any(|n| n.ends_with(".pck") || n.contains("godot")) {
+    if entries
+        .iter()
+        .any(|n| n.ends_with(".pck") || n.contains("godot"))
+    {
         return "Godot Engine".to_string();
     }
-    if entries.iter().any(|n| n.contains("flutter.framework") || n.contains("app.framework")) {
+    if entries
+        .iter()
+        .any(|n| n.contains("flutter.framework") || n.contains("app.framework"))
+    {
         return "Flutter".to_string();
     }
-    if entries.iter().any(|n| n.ends_with("game.ios") || n.ends_with("game.unx")) {
+    if entries
+        .iter()
+        .any(|n| n.ends_with("game.ios") || n.ends_with("game.unx"))
+    {
         return "GameMaker Studio".to_string();
     }
-    if entries.iter().any(|n| n.contains("fmod") || n.contains("cocos")) {
+    if entries
+        .iter()
+        .any(|n| n.contains("fmod") || n.contains("cocos"))
+    {
         return "Cocos2d / C++".to_string();
     }
 
@@ -972,7 +1051,13 @@ fn inspect_report(path: &Path) -> Result<String, String> {
         }
         None => {
             let v = plist_min_ios
-                .map(|s| if s.starts_with("iOS") { s } else { format!("iOS {s}") })
+                .map(|s| {
+                    if s.starts_with("iOS") {
+                        s
+                    } else {
+                        format!("iOS {s}")
+                    }
+                })
                 .unwrap_or_else(|| "iOS 8.0+".to_string());
             kv(&mut out, "min_ios", &v);
         }
@@ -1221,15 +1306,23 @@ pub extern "system" fn Java_org_i2d64_NativeBridge_nativeStartGame(
     SESSION_RUNNING.store(true, Ordering::SeqCst);
 
     let worker = SessionWorker;
-    let result = std::thread::Builder::new().name("ios-guest".to_string()).spawn(move || {
-        let _worker = worker;
-        run_game_session(
-            PathBuf::from(path_str), PathBuf::from(extract_str), PathBuf::from(sandbox_str), settings,
-        );
-    });
+    let result = std::thread::Builder::new()
+        .name("ios-guest".to_string())
+        .spawn(move || {
+            let _worker = worker;
+            run_game_session(
+                PathBuf::from(path_str),
+                PathBuf::from(extract_str),
+                PathBuf::from(sandbox_str),
+                settings,
+            );
+        });
     match result {
         Ok(_) => to_jstring(&mut env, "OK"),
-        Err(err) => to_jstring(&mut env, &format!("Could not start the guest thread: {err}")),
+        Err(err) => to_jstring(
+            &mut env,
+            &format!("Could not start the guest thread: {err}"),
+        ),
     }
 }
 
@@ -1251,12 +1344,18 @@ fn copy_sandbox_directory(source: &Path, destination: &Path) -> std::io::Result<
 }
 
 fn prepare_game_sandbox(root: &Path, legacy: &Path, bundle_id: &str) -> std::io::Result<PathBuf> {
-    let valid_id = !bundle_id.is_empty() && bundle_id.len() <= 128 && !bundle_id.starts_with('.')
-        && bundle_id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'));
+    let valid_id = !bundle_id.is_empty()
+        && bundle_id.len() <= 128
+        && !bundle_id.starts_with('.')
+        && bundle_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'));
     let name = if valid_id {
         Path::new(bundle_id).as_os_str()
     } else {
-        legacy.file_name().unwrap_or_else(|| std::ffi::OsStr::new("guest"))
+        legacy
+            .file_name()
+            .unwrap_or_else(|| std::ffi::OsStr::new("guest"))
     };
     let home = root.join(name);
     if !home.exists() {
@@ -1272,13 +1371,24 @@ fn prepare_game_sandbox(root: &Path, legacy: &Path, bundle_id: &str) -> std::io:
         }
         std::fs::rename(staging, &home)?;
     }
-    for directory in ["Documents", "Library/Preferences", "Library/Caches", "Library/Application Support", "tmp"] {
+    for directory in [
+        "Documents",
+        "Library/Preferences",
+        "Library/Caches",
+        "Library/Application Support",
+        "tmp",
+    ] {
         std::fs::create_dir_all(home.join(directory))?;
     }
     Ok(home)
 }
 
-fn run_game_session(source_path: PathBuf, extract_root: PathBuf, sandbox_root: PathBuf, settings: Settings) {
+fn run_game_session(
+    source_path: PathBuf,
+    extract_root: PathBuf,
+    sandbox_root: PathBuf,
+    settings: Settings,
+) {
     remember_session_root(&sandbox_root);
     let log_path = session_log_path(&sandbox_root);
     if let Some(parent) = log_path.parent() {
@@ -1353,12 +1463,19 @@ fn run_game_session(source_path: PathBuf, extract_root: PathBuf, sandbox_root: P
     let sandbox_home = match prepare_game_sandbox(&sandbox_root, legacy_home, &info.bundle_id) {
         Ok(home) => home,
         Err(err) => {
-            report_crash(&info.title, &format!("Could not prepare the game sandbox: {err}"), None);
+            report_crash(
+                &info.title,
+                &format!("Could not prepare the game sandbox: {err}"),
+                None,
+            );
             return;
         }
     };
     i2d64_log::log_info!("game sandbox: {}", sandbox_home.display());
-    let sys_ver_dir = sandbox_home.join("System").join("Library").join("CoreServices");
+    let sys_ver_dir = sandbox_home
+        .join("System")
+        .join("Library")
+        .join("CoreServices");
     let _ = std::fs::create_dir_all(&sys_ver_dir);
     let sys_ver_plist = sys_ver_dir.join("SystemVersion.plist");
     if !sys_ver_plist.exists() {
@@ -1441,7 +1558,11 @@ fn run_game_session(source_path: PathBuf, extract_root: PathBuf, sandbox_root: P
                             if code == 0 {
                                 run_interactive_loop(env);
                             } else {
-                                report_crash(&info.title, &format!("Guest exited with code {code}"), None);
+                                report_crash(
+                                    &info.title,
+                                    &format!("Guest exited with code {code}"),
+                                    None,
+                                );
                             }
                         }
                     }
@@ -1518,12 +1639,7 @@ fn report_crash(app_title: &str, reason: &str, full_report: Option<String>) {
         out
     });
 
-    let payload = format!(
-        "{}\t{}\t{}",
-        sanitize(app_title),
-        sanitize(reason),
-        details
-    );
+    let payload = format!("{}\t{}\t{}", sanitize(app_title), sanitize(reason), details);
     *last_crash_lock().lock().unwrap_or_else(|e| e.into_inner()) = Some(payload);
     SESSION_RUNNING.store(false, Ordering::SeqCst);
     SESSION_PAUSED.store(false, Ordering::SeqCst);
@@ -1633,7 +1749,10 @@ fn gpu_usage_percent() -> Option<f32> {
     }
     // Adreno alt: gpubusy = "busy_usec total_usec" pairs.
     if let Ok(s) = std::fs::read_to_string("/sys/class/kgsl/kgsl-3d0/gpubusy") {
-        let n: Vec<u64> = s.split_whitespace().filter_map(|t| t.parse().ok()).collect();
+        let n: Vec<u64> = s
+            .split_whitespace()
+            .filter_map(|t| t.parse().ok())
+            .collect();
         if n.len() >= 2 {
             let total: u64 = n.chunks(2).map(|c| c[1]).sum();
             let busy: u64 = n.chunks(2).map(|c| c[0]).sum();
@@ -1717,7 +1836,10 @@ pub extern "system" fn Java_org_i2d64_NativeBridge_nativeGetSessionProgress(
     let completed = SESSION_FRAME_PROGRESS.load(Ordering::Relaxed);
     let presented = SESSION_GUEST_PRESENTED.load(Ordering::Acquire) as u8;
     let activity = i2d64_log::call_count();
-    to_jstring(&mut env, &format!("{stage} {completed} {presented} {activity}"))
+    to_jstring(
+        &mut env,
+        &format!("{stage} {completed} {presented} {activity}"),
+    )
 }
 
 #[no_mangle]
@@ -1830,44 +1952,68 @@ pub extern "system" fn Java_org_i2d64_NativeBridge_nativeApplySettings(
     _class: JClass,
     device_id: JString,
     auto_stub: jboolean,
-    trace_hle: jboolean,
-    log_level: JString,
+    logging: JString,
     render_scale: jni::sys::jdouble,
     network_access: jboolean,
+    language: JString,
+    ram_limit_mb: jint,
+    graphics_backend: JString,
 ) -> jstring {
     let device_id = from_jstring(&mut env, &device_id);
-    let log_level = from_jstring(&mut env, &log_level);
+    let logging = from_jstring(&mut env, &logging);
+    let language = from_jstring(&mut env, &language);
+    let graphics_backend = from_jstring(&mut env, &graphics_backend);
     let effective = {
         let mut guard = settings_lock().lock().unwrap_or_else(|e| e.into_inner());
         if DEVICE_MODELS.iter().any(|m| m.id == device_id) {
             guard.device_model_id = device_id;
         }
         guard.auto_stub = auto_stub != 0;
-        guard.trace_hle_calls = trace_hle != 0;
         guard.network_enabled = network_access != 0;
         guard.render_scale = match render_scale {
             0.5 | 2.0 | 3.0 => render_scale,
             _ => 1.0,
         };
-        if !log_level.is_empty() {
-            let lvl = log_level.to_ascii_lowercase();
-            guard.verbose_log = lvl == "debug" || lvl == "trace" || lvl == "verbose";
-            guard.log_level = if guard.verbose_log && lvl == "verbose" {
-                "debug".to_string()
-            } else {
-                lvl
-            };
+        // Logging: off / on (HLE call trace) / verbose (everything).
+        match logging.as_str() {
+            "off" => {
+                guard.log_level = "error".to_string();
+                guard.trace_hle_calls = false;
+                guard.verbose_log = false;
+            }
+            "verbose" => {
+                guard.log_level = "debug".to_string();
+                guard.trace_hle_calls = true;
+                guard.verbose_log = true;
+            }
+            _ => {
+                guard.log_level = "info".to_string();
+                guard.trace_hle_calls = true;
+                guard.verbose_log = false;
+            }
         }
+        if !language.is_empty() {
+            guard.language = language;
+        }
+        if ram_limit_mb >= 512 {
+            guard.ram_limit_mb = ram_limit_mb as u32;
+        }
+        guard.graphics_backend = match graphics_backend.as_str() {
+            "gles" | "angle" => graphics_backend,
+            _ => "vulkan".to_string(),
+        };
         guard.clone()
     };
     apply_logger(&effective, None);
     let model = effective.device_model();
     i2d64_log::log_info!(
-        "settings applied: device={} auto_stub={} trace_hle={} log_level={} network_enabled={}",
+        "settings applied: device={} auto_stub={} logging={} language={} ram_limit_mb={} graphics_backend={} network_enabled={}",
         model.marketing_name,
         effective.auto_stub,
-        effective.trace_hle_calls,
-        effective.log_level,
+        logging,
+        effective.language,
+        effective.ram_limit_mb,
+        effective.graphics_backend,
         effective.network_enabled
     );
     to_jstring(

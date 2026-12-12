@@ -90,17 +90,18 @@ pub fn encode_version((major, minor, patch): (u32, u32, u32)) -> u32 {
 }
 
 fn decode_version(version: u32) -> (u32, u32, u32) {
-    ((version >> 16) & 0xffff, (version >> 8) & 0xff, version & 0xff)
+    (
+        (version >> 16) & 0xffff,
+        (version >> 8) & 0xff,
+        version & 0xff,
+    )
 }
 
 /// Whether a `dyld_platform_t` is an iOS variant that the emulated device
 /// answers for. macOS, tvOS, watchOS and visionOS entries report "not
 /// available", exactly like an iPhone would.
 pub fn serves_ios(platform: u32) -> bool {
-    matches!(
-        platform,
-        DYLD_PLATFORM_IOS | DYLD_PLATFORM_IOS_SIMULATOR
-    )
+    matches!(platform, DYLD_PLATFORM_IOS | DYLD_PLATFORM_IOS_SIMULATOR)
 }
 
 /// True when the emulated OS is at least `required` (packed).
@@ -206,8 +207,14 @@ mod tests {
         assert_eq!(decode_version(encode_version((16, 4, 1))), (16, 4, 1));
         assert!(ios_is_at_least_with((17, 0, 0), encode_version((13, 0, 0))));
         assert!(ios_is_at_least_with((17, 0, 0), encode_version((17, 0, 0))));
-        assert!(!ios_is_at_least_with((17, 0, 0), encode_version((18, 2, 0))));
-        assert!(!ios_is_at_least_with((16, 3, 9), encode_version((16, 4, 0))));
+        assert!(!ios_is_at_least_with(
+            (17, 0, 0),
+            encode_version((18, 2, 0))
+        ));
+        assert!(!ios_is_at_least_with(
+            (16, 3, 9),
+            encode_version((16, 4, 0))
+        ));
     }
 
     fn ios_is_at_least_with(current: (u32, u32, u32), required: u32) -> bool {

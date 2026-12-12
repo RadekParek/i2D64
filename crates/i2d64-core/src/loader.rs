@@ -29,9 +29,7 @@ use crate::macho::{
 };
 use crate::mem::{align_up, GuestUSize};
 use crate::memory::{MemError, PROT_EXEC, PROT_READ, PROT_WRITE};
-use crate::patcher::{
-    encode_patch_branch, scan_sites, PatchKind, TrampolinePool, PATCH_INDEX_TAG,
-};
+use crate::patcher::{encode_patch_branch, scan_sites, PatchKind, TrampolinePool, PATCH_INDEX_TAG};
 use i2d64_log::{log_dbg, log_info, log_warn};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -79,7 +77,10 @@ pub enum LoadError {
     Mem(String),
     Fixup(String),
     /// A required dylib was neither in the bundle nor in HLE.
-    MissingDylib { name: String, required_by: String },
+    MissingDylib {
+        name: String,
+        required_by: String,
+    },
     /// FairPlay-encrypted executable (cryptid != 0).
     Encrypted,
     /// Swift app: clear unsupported message.
@@ -158,8 +159,8 @@ impl Default for LoadOptions {
 /// Pick the arm64 slice out of fat/thin `data`. Returns
 /// `(offset, size)` of the slice within `data`.
 pub fn select_arm64_slice(data: &[u8]) -> Result<(usize, usize), LoadError> {
-    let slices = crate::macho::parse_fat_slices(data)
-        .map_err(|e| LoadError::MachO(e.to_string()))?;
+    let slices =
+        crate::macho::parse_fat_slices(data).map_err(|e| LoadError::MachO(e.to_string()))?;
     match slices.iter().find(|s| s.is_arm64()) {
         Some(slice) => Ok((slice.offset as usize, slice.size as usize)),
         None => {
@@ -349,9 +350,7 @@ fn load_image(
     opts: &LoadOptions,
     is_main: bool,
 ) -> Result<usize, LoadError> {
-    let canonical = path
-        .canonicalize()
-        .unwrap_or_else(|_| path.to_path_buf());
+    let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     if env.loaded_paths.contains(&canonical) {
         if let Some((idx, _)) = env
             .images
@@ -374,7 +373,10 @@ fn load_image(
         return Err(LoadError::Encrypted);
     }
     if macho.looks_like_swift(data) && !env.settings.auto_stub {
-        log_warn!("Swift sections detected in {:?}; continuing with HLE runtime stubs", path);
+        log_warn!(
+            "Swift sections detected in {:?}; continuing with HLE runtime stubs",
+            path
+        );
     }
 
     let image_name = path
@@ -414,14 +416,18 @@ fn load_image(
     let preferred_base = macho.preferred_base();
     let span = macho.mapped_span();
     if span == 0 {
-        return Err(LoadError::MachO("image has no mappable segments".to_string()));
+        return Err(LoadError::MachO(
+            "image has no mappable segments".to_string(),
+        ));
     }
     let reserve_hint = if preferred_base < 0x1_0000_0000 {
         0x1_2000_0000u64.wrapping_add((env.images.len() as u64) * 0x0800_0000)
     } else {
         preferred_base
     };
-    let runtime_base = env.memory.reserve(span, 0x4000, reserve_hint, &image_name)?;
+    let runtime_base = env
+        .memory
+        .reserve(span, 0x4000, reserve_hint, &image_name)?;
     let slide = (runtime_base as i64).wrapping_sub(preferred_base as i64);
     log_info!(
         "loading {image_name} at {runtime_base:#x} (preferred {preferred_base:#x}, slide {slide:#x})"
@@ -456,10 +462,7 @@ fn load_image(
             let src_start = segment.fileoff as usize;
             let src_end = src_start + segment.filesize as usize;
             let src = data.get(src_start..src_end).ok_or_else(|| {
-                LoadError::MachO(format!(
-                    "segment {} file range out of bounds",
-                    segment.name
-                ))
+                LoadError::MachO(format!("segment {} file range out of bounds", segment.name))
             })?;
             // SAFETY: runtime_addr was just mapped with room for the
             // whole segment (vmsize >= filesize by Mach-O contract;
@@ -575,12 +578,10 @@ fn load_image(
         // pointer tables (`__got`, `__nl_symbol_ptr`, `__la_symbol_ptr`):
         // if any slot was not bound by chained_fixups/dyld_info (or still
         // points at 0 or inside `__stub_helper`), bind it eagerly now.
-        let stub_helper_range = macho
-            .section("__TEXT", "__stub_helper")
-            .map(|s| {
-                let start = s.addr.wrapping_add(slide as u64);
-                start..start.wrapping_add(s.size)
-            });
+        let stub_helper_range = macho.section("__TEXT", "__stub_helper").map(|s| {
+            let start = s.addr.wrapping_add(slide as u64);
+            start..start.wrapping_add(s.size)
+        });
         for section in macho.all_sections() {
             let st = section.sect_type();
             if st != S_NON_LAZY_SYMBOL_POINTERS && st != S_LAZY_SYMBOL_POINTERS {
@@ -698,8 +699,22 @@ fn resolve_dependency(
     if let Some(rest) = name.strip_prefix("@rpath/") {
         for rpath in &macho.rpaths {
             let expanded = rpath
-                .replace("@executable_path", bundle.as_ref().map(|b| b.to_string_lossy()).unwrap_or_default().as_ref())
-                .replace("@loader_path", image_dir.as_ref().map(|b| b.to_string_lossy()).unwrap_or_default().as_ref());
+                .replace(
+                    "@executable_path",
+                    bundle
+                        .as_ref()
+                        .map(|b| b.to_string_lossy())
+                        .unwrap_or_default()
+                        .as_ref(),
+                )
+                .replace(
+                    "@loader_path",
+                    image_dir
+                        .as_ref()
+                        .map(|b| b.to_string_lossy())
+                        .unwrap_or_default()
+                        .as_ref(),
+                );
             candidates.push(PathBuf::from(format!("{expanded}/{rest}")));
         }
         if let Some(b) = &bundle {
@@ -785,15 +800,18 @@ fn collect_exports(
     out: &mut HashMap<String, GuestUSize>,
 ) {
     // Export trie (LC_DYLD_EXPORTS_TRIE or dyld_info export range).
-    let trie_range = macho.exports_trie.map(|l| (l.dataoff, l.datasize)).or_else(|| {
-        macho.dyld_info.and_then(|info| {
-            if info.export_size > 0 {
-                Some((info.export_off, info.export_size))
-            } else {
-                None
-            }
-        })
-    });
+    let trie_range = macho
+        .exports_trie
+        .map(|l| (l.dataoff, l.datasize))
+        .or_else(|| {
+            macho.dyld_info.and_then(|info| {
+                if info.export_size > 0 {
+                    Some((info.export_off, info.export_size))
+                } else {
+                    None
+                }
+            })
+        });
     if let Some((off, size)) = trie_range {
         if let Some(trie) = data.get(off as usize..(off + size) as usize) {
             collect_trie_exports(trie, runtime_base, out);
@@ -819,11 +837,13 @@ fn collect_exports(
             let Some(name_bytes) = data.get(symtab.stroff as usize + strx..) else {
                 continue;
             };
-            let end = name_bytes.iter().position(|&b| b == 0).unwrap_or(name_bytes.len());
+            let end = name_bytes
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap_or(name_bytes.len());
             let name = String::from_utf8_lossy(&name_bytes[..end]).into_owned();
             if !name.is_empty() {
-                out.entry(name)
-                    .or_insert(value.wrapping_add(slide as u64));
+                out.entry(name).or_insert(value.wrapping_add(slide as u64));
             }
         }
     }
@@ -891,7 +911,14 @@ fn collect_trie_exports(
             };
             let saved = prefix.len();
             prefix.extend_from_slice(label);
-            walk(trie, child_offset as usize, prefix, runtime_base, out, depth + 1);
+            walk(
+                trie,
+                child_offset as usize,
+                prefix,
+                runtime_base,
+                out,
+                depth + 1,
+            );
             prefix.truncate(saved);
         }
     }
@@ -936,8 +963,13 @@ fn setup_tls(
     let template_offset = env.threads.add_tls_area(area_size, init_copies);
 
     // Darwin uses three pointers per TLV descriptor: thunk, key and offset.
-    for section in macho.all_sections().filter(|s| s.sect_type() == S_THREAD_LOCAL_VARIABLES) {
-        let runtime = section.addr.wrapping_add(env.images[image_index].slide as u64);
+    for section in macho
+        .all_sections()
+        .filter(|s| s.sect_type() == S_THREAD_LOCAL_VARIABLES)
+    {
+        let runtime = section
+            .addr
+            .wrapping_add(env.images[image_index].slide as u64);
         let count = (section.size / 24) as usize;
         for i in 0..count {
             let desc = runtime + (i as GuestUSize) * 24;
@@ -956,11 +988,7 @@ fn setup_tls(
     (template_offset, area_size)
 }
 
-fn collect_init_functions(
-    env: &Environment,
-    macho: &MachO,
-    image_index: usize,
-) -> Vec<GuestUSize> {
+fn collect_init_functions(env: &Environment, macho: &MachO, image_index: usize) -> Vec<GuestUSize> {
     let mut fns = Vec::new();
     let slide = env.images[image_index].slide;
     for section in macho.all_sections() {
@@ -997,11 +1025,7 @@ fn collect_init_functions(
     fns
 }
 
-fn patch_image(
-    env: &mut Environment,
-    macho: &MachO,
-    image_index: usize,
-) -> Result<(), LoadError> {
+fn patch_image(env: &mut Environment, macho: &MachO, image_index: usize) -> Result<(), LoadError> {
     let slide = env.images[image_index].slide;
     // Scan executable segments from mapped memory.
     let mut all_sites: Vec<(GuestUSize, PatchKind)> = Vec::new();
@@ -1011,9 +1035,8 @@ fn patch_image(
         }
         let runtime = segment.vmaddr.wrapping_add(slide as u64);
         // SAFETY: the segment is mapped (vmsize bytes) by the loader.
-        let code = unsafe {
-            std::slice::from_raw_parts(runtime as *const u8, segment.vmsize as usize)
-        };
+        let code =
+            unsafe { std::slice::from_raw_parts(runtime as *const u8, segment.vmsize as usize) };
         for site in scan_sites(code, runtime) {
             all_sites.push((site.addr, site.kind));
         }
@@ -1030,7 +1053,9 @@ fn patch_image(
         (all_sites.len() as GuestUSize) * crate::patcher::PATCH_STUB_SIZE as GuestUSize + 0x1000,
         0x1000,
     );
-    let low_hint = image_base.saturating_sub(pool_bytes + 0x10_0000).max(0x1000_0000);
+    let low_hint = image_base
+        .saturating_sub(pool_bytes + 0x10_0000)
+        .max(0x1000_0000);
     let pool_base = env
         .memory
         .reserve(pool_bytes, 0x1000, low_hint, "patch trampolines")
@@ -1062,7 +1087,8 @@ fn patch_image(
 
     for (addr, kind) in all_sites {
         let site_id = env.patch_sites.len() as u32;
-        env.patch_sites.push(crate::patcher::PatchSite { addr, kind });
+        env.patch_sites
+            .push(crate::patcher::PatchSite { addr, kind });
         let index = PATCH_INDEX_TAG | site_id;
         let stub = match pool.alloc_patch_stub(index, addr) {
             Some(s) if encode_patch_branch(addr, s).is_some() => Some(s),
@@ -1319,15 +1345,18 @@ pub fn call_guest_simple(
 /// Look up an exported symbol by name in the export trie of an image
 /// file's bytes (used by the inspector and tests).
 pub fn lookup_export(macho: &MachO, data: &[u8], name: &str) -> Option<GuestUSize> {
-    let trie_range = macho.exports_trie.map(|l| (l.dataoff, l.datasize)).or_else(|| {
-        macho.dyld_info.and_then(|info| {
-            if info.export_size > 0 {
-                Some((info.export_off, info.export_size))
-            } else {
-                None
-            }
-        })
-    })?;
+    let trie_range = macho
+        .exports_trie
+        .map(|l| (l.dataoff, l.datasize))
+        .or_else(|| {
+            macho.dyld_info.and_then(|info| {
+                if info.export_size > 0 {
+                    Some((info.export_off, info.export_size))
+                } else {
+                    None
+                }
+            })
+        })?;
     let trie = data.get(trie_range.0 as usize..(trie_range.0 + trie_range.1) as usize)?;
     export_trie_lookup(trie, name)
 }

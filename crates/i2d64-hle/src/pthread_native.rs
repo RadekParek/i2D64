@@ -200,7 +200,9 @@ fn mutex_init(env: &mut Environment, regs: &mut Regs) {
 }
 
 fn mutexattr_init(env: &mut Environment, regs: &mut Regs) {
-    native(env).mutex_types.insert(regs.x[0], libc::PTHREAD_MUTEX_NORMAL);
+    native(env)
+        .mutex_types
+        .insert(regs.x[0], libc::PTHREAD_MUTEX_NORMAL);
     result(regs, 0);
 }
 

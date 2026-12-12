@@ -229,51 +229,9 @@ public final class AppDetailsScreen {
         return map;
     }
 
+    /** Only used for stale entries whose metadata predates engine detection. */
     private static String detectFallbackEngine(AppEntry entry) {
-        String bid = (entry.bundleId != null ? entry.bundleId : "").toLowerCase(Locale.US);
-        String title = (entry.title != null ? entry.title : "").toLowerCase(Locale.US);
-        String exec = (entry.executable != null ? entry.executable : "").toLowerCase(Locale.US);
-
-        if (bid.startsWith("com.rovio.") || title.contains("angry birds")
-                || title.contains("bad piggies") || exec.equals("absw3") || exec.contains("angrybirds")) {
-            return "Rovio Kaftan / Fusion (Box2D + Lua)";
-        }
-        if (bid.contains("scottgames") || bid.contains("clickteam")
-                || title.contains("five nights") || title.contains("fnaf") || exec.startsWith("fnaf")) {
-            return "Clickteam Fusion 2.5 (iOS Runtime)";
-        }
-        if (bid.contains("robtop") || title.contains("geometry dash")
-                || title.contains("geometryjump") || exec.contains("geometryjump")) {
-            return "Cocos2d-x (C++)";
-        }
-        if (bid.contains("mojang") || bid.contains("minecraft")
-                || title.contains("minecraft") || exec.contains("minecraftpe")) {
-            return "Bedrock Engine (C++)";
-        }
-        if (bid.contains("limasky") || title.contains("doodle jump")) {
-            return "Custom Objective-C / OpenGL ES";
-        }
-        if (bid.contains("halfbrick") || title.contains("jetpack joyride") || title.contains("fruit ninja")) {
-            return "Halfbrick Mortar Engine";
-        }
-        if (bid.contains("supercell") || title.contains("clash of clans")
-                || title.contains("clash royale") || title.contains("brawl stars")) {
-            return "Supercell Titan Engine";
-        }
-        if (bid.contains("popcap") || title.contains("plants vs")) {
-            return "PopCap SexyApp / Lawn Engine";
-        }
-        if (bid.contains("kiloo") || title.contains("subway surfers")
-                || bid.contains("ustwo") || bid.contains("fireproof") || bid.contains("innersloth")) {
-            return "Unity Engine (IL2CPP)";
-        }
-        if (bid.contains("epicgames") || title.contains("infinity blade") || title.contains("fortnite")) {
-            return "Unreal Engine";
-        }
-        if (entry.isSwift) {
-            return "Native iOS (Swift / Metal)";
-        }
-        return "Native iOS (Objective-C / C++)";
+        return entry.isSwift ? "Native iOS (Swift / Metal)" : "Native iOS (Objective-C / C++)";
     }
 
     private static void deleteRecursive(File f) {

@@ -114,10 +114,18 @@ public final class NativeBridge {
         }
     }
 
-    public static String applySettings(String deviceId, boolean autoStub, boolean traceHle, String logLevel, double renderScale, boolean networkAccess) {
+    /**
+     * Applies the full settings surface: device profile, auto-stub,
+     * logging (off / on / verbose), render scale, network access,
+     * forced app language, RAM limit in MiB and graphics backend.
+     */
+    public static String applySettings(String deviceId, boolean autoStub, String logging,
+                                      double renderScale, boolean networkAccess,
+                                      String language, int ramLimitMb, String graphicsBackend) {
         if (!LOADED) return "";
         try {
-            return nativeApplySettings(deviceId, autoStub, traceHle, logLevel, renderScale, networkAccess);
+            return nativeApplySettings(deviceId, autoStub, logging, renderScale, networkAccess,
+                    language, ramLimitMb, graphicsBackend);
         } catch (Throwable t) {
             return "";
         }
@@ -269,7 +277,8 @@ public final class NativeBridge {
     public static native String nativeCurrentSettings();
 
     public static native String nativeApplySettings(
-            String deviceId, boolean autoStub, boolean traceHle, String logLevel, double renderScale, boolean networkAccess);
+            String deviceId, boolean autoStub, String logging, double renderScale, boolean networkAccess,
+            String language, int ramLimitMb, String graphicsBackend);
 
     public static native void nativeSetDisplayRefreshRate(boolean vsync, int refreshRateHz);
     private static native void nativeSetUncappedFps(boolean uncapped);

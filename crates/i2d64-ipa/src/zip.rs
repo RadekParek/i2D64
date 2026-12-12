@@ -18,7 +18,10 @@ pub enum ZipError {
     NotAZip,
     Truncated,
     UnsupportedMethod(u16),
-    BadCrc { expected: u32, actual: u32 },
+    BadCrc {
+        expected: u32,
+        actual: u32,
+    },
     EntryNotFound(String),
     /// Decompressed entry would exceed the caller's cap.
     TooLarge,
@@ -34,7 +37,10 @@ impl fmt::Display for ZipError {
                 write!(f, "unsupported ZIP compression method {m}")
             }
             ZipError::BadCrc { expected, actual } => {
-                write!(f, "ZIP CRC mismatch (expected {expected:#x}, got {actual:#x})")
+                write!(
+                    f,
+                    "ZIP CRC mismatch (expected {expected:#x}, got {actual:#x})"
+                )
             }
             ZipError::EntryNotFound(name) => write!(f, "ZIP entry not found: {name}"),
             ZipError::TooLarge => write!(f, "ZIP entry too large"),
@@ -181,7 +187,10 @@ fn apply_zip64_extra(
 }
 
 /// Parse a central directory buffer into a `Vec<ZipEntryInfo>`.
-fn parse_central_directory(cd_data: &[u8], expected_total: usize) -> Result<Vec<ZipEntryInfo>, ZipError> {
+fn parse_central_directory(
+    cd_data: &[u8],
+    expected_total: usize,
+) -> Result<Vec<ZipEntryInfo>, ZipError> {
     let mut entries = Vec::with_capacity(expected_total.min(65536));
     let mut pos = 0usize;
     while pos + 46 <= cd_data.len() {
@@ -200,16 +209,21 @@ fn parse_central_directory(cd_data: &[u8], expected_total: usize) -> Result<Vec<
             .checked_add(46)
             .and_then(|v| v.checked_add(name_len))
             .ok_or(ZipError::Truncated)?;
-        let extra_end = name_end
-            .checked_add(extra_len)
-            .ok_or(ZipError::Truncated)?;
+        let extra_end = name_end.checked_add(extra_len).ok_or(ZipError::Truncated)?;
         let next_pos = extra_end
             .checked_add(comment_len)
             .ok_or(ZipError::Truncated)?;
         let name_bytes = cd_data.get(pos + 46..name_end).ok_or(ZipError::Truncated)?;
-        let extra_bytes = cd_data.get(name_end..extra_end).ok_or(ZipError::Truncated)?;
+        let extra_bytes = cd_data
+            .get(name_end..extra_end)
+            .ok_or(ZipError::Truncated)?;
         if uncomp_size == 0xffff_ffff || comp_size == 0xffff_ffff || local_offset == 0xffff_ffff {
-            apply_zip64_extra(extra_bytes, &mut uncomp_size, &mut comp_size, &mut local_offset);
+            apply_zip64_extra(
+                extra_bytes,
+                &mut uncomp_size,
+                &mut comp_size,
+                &mut local_offset,
+            );
         }
         let name = normalize_zip_name(name_bytes);
         entries.push(ZipEntryInfo {
@@ -233,7 +247,10 @@ fn parse_central_directory(cd_data: &[u8], expected_total: usize) -> Result<Vec<
 
 /// Find EOCD (and optional ZIP64 EOCD) within a tail buffer that ends at `file_len`.
 /// Returns `(total_entries, cd_size, cd_offset)`.
-fn locate_central_directory(tail: &[u8], tail_file_offset: u64) -> Result<(usize, u64, u64), ZipError> {
+fn locate_central_directory(
+    tail: &[u8],
+    tail_file_offset: u64,
+) -> Result<(usize, u64, u64), ZipError> {
     if tail.len() < 22 {
         return Err(ZipError::NotAZip);
     }
@@ -306,18 +323,15 @@ impl<'a> ZipArchive<'a> {
 
     pub fn find(&self, name: &str) -> Option<&ZipEntryInfo> {
         let norm = normalize_zip_name(name.as_bytes());
-        self.entries
-            .iter()
-            .find(|e| e.name == norm)
-            .or_else(|| self.entries.iter().find(|e| e.name.eq_ignore_ascii_case(&norm)))
+        self.entries.iter().find(|e| e.name == norm).or_else(|| {
+            self.entries
+                .iter()
+                .find(|e| e.name.eq_ignore_ascii_case(&norm))
+        })
     }
 
     /// Extract one entry, refusing output beyond `max_output`.
-    pub fn read_entry(
-        &self,
-        name: &str,
-        max_output: usize,
-    ) -> Result<Vec<u8>, ZipError> {
+    pub fn read_entry(&self, name: &str, max_output: usize) -> Result<Vec<u8>, ZipError> {
         let entry = self
             .find(name)
             .ok_or_else(|| ZipError::EntryNotFound(name.to_string()))?;
@@ -326,11 +340,7 @@ impl<'a> ZipArchive<'a> {
 
     /// Extract at most the first `max_output` bytes of an entry without
     /// decompressing the remainder (ideal for Mach-O header inspection).
-    pub fn read_entry_prefix(
-        &self,
-        name: &str,
-        max_output: usize,
-    ) -> Result<Vec<u8>, ZipError> {
+    pub fn read_entry_prefix(&self, name: &str, max_output: usize) -> Result<Vec<u8>, ZipError> {
         let entry = self
             .find(name)
             .ok_or_else(|| ZipError::EntryNotFound(name.to_string()))?;
@@ -349,7 +359,10 @@ impl<'a> ZipArchive<'a> {
             .checked_add(entry.compressed_size as usize)
             .ok_or(ZipError::Truncated)?
             .min(self.data.len());
-        let compressed = self.data.get(data_start..data_end).ok_or(ZipError::Truncated)?;
+        let compressed = self
+            .data
+            .get(data_start..data_end)
+            .ok_or(ZipError::Truncated)?;
         match entry.method {
             0 => Ok(compressed[..compressed.len().min(max_output)].to_vec()),
             8 => inflate_prefix(compressed, max_output).map_err(|_| ZipError::Truncated),
@@ -388,7 +401,10 @@ impl<'a> ZipArchive<'a> {
             8 => inflate(compressed, max_output).map_err(|_| ZipError::Truncated)?,
             other => return Err(ZipError::UnsupportedMethod(other)),
         };
-        if entry.uncompressed_size != 0 && entry.uncompressed_size != 0xffff_ffff && out.len() as u64 != entry.uncompressed_size {
+        if entry.uncompressed_size != 0
+            && entry.uncompressed_size != 0xffff_ffff
+            && out.len() as u64 != entry.uncompressed_size
+        {
             return Err(ZipError::Truncated);
         }
         if entry.crc32 != 0 {
@@ -425,7 +441,8 @@ impl FileZipArchive {
         file.seek(SeekFrom::Start(tail_offset))
             .map_err(|_| ZipError::Truncated)?;
         let mut tail = vec![0u8; tail_len];
-        file.read_exact(&mut tail).map_err(|_| ZipError::Truncated)?;
+        file.read_exact(&mut tail)
+            .map_err(|_| ZipError::Truncated)?;
 
         let (total, cd_size, cd_offset) = locate_central_directory(&tail, tail_offset)?;
         if cd_offset >= file_len {
@@ -439,7 +456,8 @@ impl FileZipArchive {
         file.seek(SeekFrom::Start(cd_offset))
             .map_err(|_| ZipError::Truncated)?;
         let mut cd_buf = vec![0u8; max_cd];
-        file.read_exact(&mut cd_buf).map_err(|_| ZipError::Truncated)?;
+        file.read_exact(&mut cd_buf)
+            .map_err(|_| ZipError::Truncated)?;
         let entries = parse_central_directory(&cd_buf, total)?;
         Ok(FileZipArchive {
             file,
@@ -461,7 +479,11 @@ impl FileZipArchive {
         self.entries
             .iter()
             .find(|e| e.name == norm)
-            .or_else(|| self.entries.iter().find(|e| e.name.eq_ignore_ascii_case(&norm)))
+            .or_else(|| {
+                self.entries
+                    .iter()
+                    .find(|e| e.name.eq_ignore_ascii_case(&norm))
+            })
             .cloned()
     }
 
@@ -539,9 +561,11 @@ impl FileZipArchive {
         // Read enough compressed bytes to produce `max_output` decompressed bytes.
         let read_cap = match entry.method {
             0 => (max_output as u64).min(entry.compressed_size).min(avail),
-            _ => ((max_output as u64).saturating_mul(2).saturating_add(131_072))
-                .min(entry.compressed_size)
-                .min(avail),
+            _ => ((max_output as u64)
+                .saturating_mul(2)
+                .saturating_add(131_072))
+            .min(entry.compressed_size)
+            .min(avail),
         } as usize;
         let mut compressed = vec![0u8; read_cap];
         self.file

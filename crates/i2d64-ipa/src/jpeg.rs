@@ -43,9 +43,9 @@ use crate::png::Image;
 
 // Standard luminance/chrominance quantization tables (zigzag order).
 const ZIGZAG: [usize; 64] = [
-    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27,
-    20, 13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58,
-    59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20,
+    13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59,
+    52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
 ];
 
 #[derive(Clone)]
@@ -329,7 +329,8 @@ pub fn decode(data: &[u8]) -> Result<Image, JpegError> {
                 height = ((seg[1] as usize) << 8) | seg[2] as usize;
                 width = ((seg[3] as usize) << 8) | seg[4] as usize;
                 let ncomp = seg[5] as usize;
-                if width == 0 || height == 0 || ncomp == 0 || ncomp > 4 || seg.len() < 6 + ncomp * 3 {
+                if width == 0 || height == 0 || ncomp == 0 || ncomp > 4 || seg.len() < 6 + ncomp * 3
+                {
                     return Err(JpegError::BadDimensions);
                 }
                 components.clear();
@@ -568,12 +569,7 @@ fn decode_scan(
                     let r = yy + 1.402 * cr;
                     let g = yy - 0.34414 * cb - 0.71414 * cr;
                     let b = yy + 1.772 * cb;
-                    [
-                        clamp_u8(r),
-                        clamp_u8(g),
-                        clamp_u8(b),
-                        255,
-                    ]
+                    [clamp_u8(r), clamp_u8(g), clamp_u8(b), 255]
                 }
                 _ => {
                     // Adobe CMYK/YCCK: treat as inverted CMYK.
@@ -661,7 +657,10 @@ mod tests {
         let p00 = image.pixel(0, 0);
         assert!(near(p00[0] as i32, 0) && near(p00[1] as i32, 0), "{p00:?}");
         let p77 = image.pixel(7, 7);
-        assert!(near(p77[0] as i32, 224) && near(p77[1] as i32, 224), "{p77:?}");
+        assert!(
+            near(p77[0] as i32, 224) && near(p77[1] as i32, 224),
+            "{p77:?}"
+        );
         let p33 = image.pixel(3, 3);
         assert!(near(p33[2] as i32, 128), "{p33:?}");
         assert_eq!(p33[3], 255);

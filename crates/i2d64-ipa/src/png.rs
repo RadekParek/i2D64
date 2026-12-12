@@ -159,10 +159,7 @@ pub fn decode(data: &[u8]) -> Result<Image, PngError> {
                 ihdr = Some((w, h, chunk[8], chunk[9], chunk[12]));
             }
             b"PLTE" => {
-                palette = chunk
-                    .chunks_exact(3)
-                    .map(|c| [c[0], c[1], c[2]])
-                    .collect();
+                palette = chunk.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect();
             }
             b"tRNS" => {
                 trns_alpha = chunk.to_vec();
@@ -190,11 +187,7 @@ pub fn decode(data: &[u8]) -> Result<Image, PngError> {
         3 => 1,
         4 => 2,
         6 => 4,
-        other => {
-            return Err(PngError::BadChunk(format!(
-                "bad color type {other}"
-            )))
-        }
+        other => return Err(PngError::BadChunk(format!("bad color type {other}"))),
     };
     if !matches!(bit_depth, 1 | 2 | 4 | 8 | 16) {
         return Err(PngError::Unsupported("unsupported bit depth"));
@@ -248,9 +241,17 @@ pub fn decode(data: &[u8]) -> Result<Image, PngError> {
                 let src = &raw[rpos + 1..rpos + 1 + prow_bytes];
                 rpos += 1 + prow_bytes;
                 for x in 0..prow_bytes {
-                    let a = if x >= filter_bpp { cur_row[x - filter_bpp] } else { 0 };
+                    let a = if x >= filter_bpp {
+                        cur_row[x - filter_bpp]
+                    } else {
+                        0
+                    };
                     let b = prev_row[x];
-                    let c = if x >= filter_bpp { prev_row[x - filter_bpp] } else { 0 };
+                    let c = if x >= filter_bpp {
+                        prev_row[x - filter_bpp]
+                    } else {
+                        0
+                    };
                     let pred = match filter {
                         0 => 0,
                         1 => a,
@@ -309,11 +310,7 @@ pub fn decode(data: &[u8]) -> Result<Image, PngError> {
                     2 => b,
                     3 => ((a as u16 + b as u16) / 2) as u8,
                     4 => paeth(a as i32, b as i32, c as i32),
-                    other => {
-                        return Err(PngError::BadChunk(format!(
-                            "bad filter type {other}"
-                        )))
-                    }
+                    other => return Err(PngError::BadChunk(format!("bad filter type {other}"))),
                 };
                 unpacked_rows[dst_start + x] = src[x].wrapping_add(predictor);
             }
@@ -396,7 +393,13 @@ pub fn decode(data: &[u8]) -> Result<Image, PngError> {
                 0 => {
                     let raw_g = unfiltered[s];
                     let g = match bit_depth {
-                        1 => if raw_g != 0 { 255 } else { 0 },
+                        1 => {
+                            if raw_g != 0 {
+                                255
+                            } else {
+                                0
+                            }
+                        }
                         2 => raw_g * 85,
                         4 => raw_g * 17,
                         _ => raw_g,

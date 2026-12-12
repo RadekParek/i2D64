@@ -902,10 +902,11 @@ public final class LibraryScreen {
                 //noinspection ResultOfMethodCallIgnored
                 parent.mkdirs();
             }
-            in = cr.openInputStream(src);
-            if (in == null) return false;
-            out = new FileOutputStream(dst);
-            byte[] buf = new byte[128 * 1024];
+            InputStream raw = cr.openInputStream(src);
+            if (raw == null) return false;
+            in = new java.io.BufferedInputStream(raw, 1 << 20);
+            out = new java.io.BufferedOutputStream(new FileOutputStream(dst), 1 << 20);
+            byte[] buf = new byte[1 << 20];
             int n;
             while ((n = in.read(buf)) >= 0) {
                 if (n > 0) {

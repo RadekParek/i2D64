@@ -19,7 +19,10 @@ use std::fmt;
 pub enum FixupError {
     /// Opcode stream ran past its end.
     TruncatedStream,
-    BadOpcode { opcode: u8, offset: usize },
+    BadOpcode {
+        opcode: u8,
+        offset: usize,
+    },
     SegmentOutOfRange(usize),
     /// A ULEB128 value overflowed 64 bits.
     Overflow,
@@ -48,7 +51,9 @@ impl fmt::Display for FixupError {
             }
             FixupError::BadChainedHeader(what) => write!(f, "bad chained fixups header ({what})"),
             FixupError::ChainTooLong => write!(f, "chained fixup chain too long"),
-            FixupError::AccessOutOfRange(addr) => write!(f, "memory access out of range at {addr:#x}"),
+            FixupError::AccessOutOfRange(addr) => {
+                write!(f, "memory access out of range at {addr:#x}")
+            }
         }
     }
 }
@@ -75,8 +80,13 @@ pub trait MemoryAccess {
 
 /// Resolves one imported symbol to the address/value to bind.
 pub trait BindResolver {
-    fn resolve(&mut self, lib_ordinal: i64, symbol: &str, addend: i64, bind_type: u8)
-        -> Result<u64, FixupError>;
+    fn resolve(
+        &mut self,
+        lib_ordinal: i64,
+        symbol: &str,
+        addend: i64,
+        bind_type: u8,
+    ) -> Result<u64, FixupError>;
 }
 
 /// Resolves one chained-fixup import.
@@ -211,13 +221,23 @@ pub fn apply_rebase(
                             let old = mem.read_u32(addr)?;
                             mem.write_u32(addr, old.wrapping_add(slide as u32))?;
                         }
-                        _ => return Err(FixupError::BadOpcode { opcode, offset: pos }),
+                        _ => {
+                            return Err(FixupError::BadOpcode {
+                                opcode,
+                                offset: pos,
+                            })
+                        }
                     }
                     seg_offset = seg_offset.wrapping_add(8 + skip);
                 }
                 seg_offset = seg_offset.wrapping_add(extra_add);
             }
-            _ => return Err(FixupError::BadOpcode { opcode, offset: pos - 1 }),
+            _ => {
+                return Err(FixupError::BadOpcode {
+                    opcode,
+                    offset: pos - 1,
+                })
+            }
         }
     }
     Ok(())
@@ -391,7 +411,8 @@ pub fn apply_bind_with_slide(
                                 // mach_header (`segment_bases[0]`), or a preferred vmaddr.
                                 let target = threaded & 0x0007_ffff_ffff_ffff;
                                 let image_base = segment_bases.first().copied().unwrap_or(0);
-                                let value = if target < 0x1_0000_0000 && image_base >= 0x1_0000_0000 {
+                                let value = if target < 0x1_0000_0000 && image_base >= 0x1_0000_0000
+                                {
                                     image_base.wrapping_add(target)
                                 } else {
                                     target.wrapping_add(slide as u64)
@@ -405,7 +426,12 @@ pub fn apply_bind_with_slide(
                             chain_offset = chain_offset.wrapping_add(next);
                         }
                     }
-                    _ => return Err(FixupError::BadOpcode { opcode, offset: pos - 1 }),
+                    _ => {
+                        return Err(FixupError::BadOpcode {
+                            opcode,
+                            offset: pos - 1,
+                        })
+                    }
                 }
             }
             BIND_OPCODE_DO_BIND
@@ -427,9 +453,7 @@ pub fn apply_bind_with_slide(
                 }
                 let (count, skip, extra) = match opcode {
                     BIND_OPCODE_DO_BIND => (1u64, 0u64, 0u64),
-                    BIND_OPCODE_DO_BIND_ADD_ADDR_ULEB => {
-                        (1, read_uleb128(stream, &mut pos)?, 0)
-                    }
+                    BIND_OPCODE_DO_BIND_ADD_ADDR_ULEB => (1, read_uleb128(stream, &mut pos)?, 0),
                     BIND_OPCODE_DO_BIND_ADD_ADDR_IMM_SCALED => (1, (imm as u64) * 8, 0),
                     _ => {
                         let c = read_uleb128(stream, &mut pos)?;
@@ -449,7 +473,12 @@ pub fn apply_bind_with_slide(
                             let rel = (value as i64).wrapping_sub(addr as i64);
                             mem.write_u32(addr, rel as u32)?;
                         }
-                        _ => return Err(FixupError::BadOpcode { opcode, offset: pos }),
+                        _ => {
+                            return Err(FixupError::BadOpcode {
+                                opcode,
+                                offset: pos,
+                            })
+                        }
                     }
                     records.push(record(
                         seg_index,
@@ -464,7 +493,12 @@ pub fn apply_bind_with_slide(
                     let _ = extra;
                 }
             }
-            _ => return Err(FixupError::BadOpcode { opcode, offset: pos - 1 }),
+            _ => {
+                return Err(FixupError::BadOpcode {
+                    opcode,
+                    offset: pos - 1,
+                })
+            }
         }
     }
     Ok(records)
@@ -759,9 +793,7 @@ fn walk_chain(
         DYLD_CHAINED_PTR_ARM64E
         | DYLD_CHAINED_PTR_ARM64E_USERLAND
         | DYLD_CHAINED_PTR_ARM64E_USERLAND24 => 8,
-        DYLD_CHAINED_PTR_64
-        | DYLD_CHAINED_PTR_64_OFFSET
-        | DYLD_CHAINED_PTR_ARM64E_OFFSET => 4,
+        DYLD_CHAINED_PTR_64 | DYLD_CHAINED_PTR_64_OFFSET | DYLD_CHAINED_PTR_ARM64E_OFFSET => 4,
         other => return Err(FixupError::UnsupportedPointerFormat(other)),
     };
     let mut loc = first;
@@ -804,7 +836,10 @@ fn decode_pointer(
             let next = (raw >> 51) & 0x7ff;
             if bind {
                 let (ordinal, addend) = if format == DYLD_CHAINED_PTR_ARM64E_USERLAND24 {
-                    ((raw & 0xff_ffff) as usize, sign_extend((raw >> 32) & 0x7_ffff, 19))
+                    (
+                        (raw & 0xff_ffff) as usize,
+                        sign_extend((raw >> 32) & 0x7_ffff, 19),
+                    )
                 } else if auth {
                     ((raw & 0xffff) as usize, 0i64)
                 } else {
@@ -1090,7 +1125,7 @@ mod tests {
         put32(&mut data, 12, 32 + 8 + 24 + 4); // symbols_offset
         put32(&mut data, 16, 1); // imports_count
         put32(&mut data, 20, 1); // imports_format = DYLD_CHAINED_IMPORT
-        // starts_in_image at 32: seg_count=1, seg_info_offset[0]=8
+                                 // starts_in_image at 32: seg_count=1, seg_info_offset[0]=8
         put32(&mut data, 32, 1);
         put32(&mut data, 36, 8);
         // starts_in_segment at 40: size, page_size 0x1000, format 9,

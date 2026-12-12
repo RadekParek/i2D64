@@ -400,7 +400,10 @@ impl GuestCallBuilder {
         while self.stack.len() % 8 != 0 {
             self.stack.push(0);
         }
-        (std::mem::take(&mut self.regs), std::mem::take(&mut self.stack))
+        (
+            std::mem::take(&mut self.regs),
+            std::mem::take(&mut self.stack),
+        )
     }
 }
 
@@ -463,22 +466,22 @@ pub fn call_guest_function(
         };
         let local_marker: u64 = 0;
         let host_sp = (&local_marker as *const u64) as usize as GuestUSize;
-        let effective_top = if host_sp < resolved_stack_top && host_sp + 0x78_0000 >= resolved_stack_top {
-            crate::mem::align_down(host_sp.saturating_sub(256), 16)
-        } else if host_sp < resolved_stack_top && host_sp + 0x80_0000 >= resolved_stack_top {
-            // Near the bottom of the 8 MB guest stack: wrap safely inside the
-            // mapped region rather than stepping below the stack guard.
-            crate::mem::align_down(resolved_stack_top.saturating_sub(0x4_0000), 16)
-        } else {
-            resolved_stack_top
-        };
+        let effective_top =
+            if host_sp < resolved_stack_top && host_sp + 0x78_0000 >= resolved_stack_top {
+                crate::mem::align_down(host_sp.saturating_sub(256), 16)
+            } else if host_sp < resolved_stack_top && host_sp + 0x80_0000 >= resolved_stack_top {
+                // Near the bottom of the 8 MB guest stack: wrap safely inside the
+                // mapped region rather than stepping below the stack guard.
+                crate::mem::align_down(resolved_stack_top.saturating_sub(0x4_0000), 16)
+            } else {
+                resolved_stack_top
+            };
         let saved_caller_sp = regs.sp;
         let forwarded_len = env
             .memory
             .region_containing(saved_caller_sp)
             .filter(|region| {
-                region.prot & crate::memory::PROT_READ != 0
-                    && region.contains(saved_caller_sp, 1)
+                region.prot & crate::memory::PROT_READ != 0 && region.contains(saved_caller_sp, 1)
             })
             .map_or(0, |region| (region.end() - saved_caller_sp).min(64));
         let sp = if !stack_args.is_empty() {
@@ -489,11 +492,7 @@ pub fn call_guest_function(
             // SAFETY: effective_top..effective_top-args_len is inside the
             // caller's guest stack mapping (the caller allocated it).
             unsafe {
-                std::ptr::copy_nonoverlapping(
-                    stack_args.as_ptr(),
-                    s as *mut u8,
-                    stack_args.len(),
-                );
+                std::ptr::copy_nonoverlapping(stack_args.as_ptr(), s as *mut u8, stack_args.len());
             }
             s
         } else if forwarded_len != 0 {
@@ -566,7 +565,10 @@ pub fn call_guest_function(
 /// # Safety
 /// The caller owns the session and has registered the stack and entry address.
 pub unsafe fn run_guest_worker(
-    env: *mut Environment, entry: u64, argument: u64, stack: u64,
+    env: *mut Environment,
+    entry: u64,
+    argument: u64,
+    stack: u64,
 ) -> Result<u64, String> {
     #[cfg(all(target_arch = "aarch64", unix))]
     {
@@ -579,7 +581,10 @@ pub unsafe fn run_guest_worker(
         set_current_env(std::ptr::null_mut());
         if let Some(crash) = take_pending_signal_crash() {
             unsafe { (*env).force_unlock_current_thread() };
-            return Err(format!("guest worker received signal {} at {:#x}", crash.sig, crash.pc));
+            return Err(format!(
+                "guest worker received signal {} at {:#x}",
+                crash.sig, crash.pc
+            ));
         }
         if let Some(stop) = unsafe { (*env).take_pending_stop() } {
             return stop.exit_code.map(|code| code as u64).ok_or(stop.reason);
@@ -750,11 +755,8 @@ mod signal_guard {
     }
 
     unsafe extern "C" {
-        fn sigaction(
-            signum: i32,
-            act: *const KernelSigAction,
-            oldact: *mut KernelSigAction,
-        ) -> i32;
+        fn sigaction(signum: i32, act: *const KernelSigAction, oldact: *mut KernelSigAction)
+            -> i32;
         fn sigaltstack(ss: *const StackT, old_ss: *mut StackT) -> i32;
         fn mprotect(addr: *mut c_void, len: usize, prot: i32) -> i32;
     }
@@ -918,7 +920,8 @@ mod signal_guard {
         if (sig == SIGSEGV || sig == SIGBUS) && pc >= 0x10000 && pc != fault_addr && (pc & 3) == 0 {
             let prev_pc = super::NULL_FAULT_LAST_PC.swap(pc, std::sync::atomic::Ordering::Relaxed);
             let count = if prev_pc == pc {
-                super::NULL_FAULT_REPEAT_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+                super::NULL_FAULT_REPEAT_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    + 1
             } else {
                 super::NULL_FAULT_REPEAT_COUNT.store(1, std::sync::atomic::Ordering::Relaxed);
                 1
@@ -1220,13 +1223,11 @@ i2d64_guest_abort:
 /// Saved host `x18` (Android's Shadow Call Stack register) so guest code
 /// that clobbers `x18` never corrupts host Rust function prologues.
 #[no_mangle]
-pub static I2D64_HOST_X18: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
+pub static I2D64_HOST_X18: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Saved host `sp` for the innermost active `i2d64_call_guest_asm` frame.
 #[no_mangle]
-pub static I2D64_LAST_HOST_SP: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
+pub static I2D64_LAST_HOST_SP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 // ELF variant (Linux/Android): identical except for the
 // page-relocation syntax used to address I2D64_CURRENT_ENV.

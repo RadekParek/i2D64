@@ -185,7 +185,12 @@ fn append_child(env: &mut Environment, parent: GuestUSize, child: GuestUSize) {
     }
 }
 
-fn new_node(env: &mut Environment, doc: GuestUSize, name: &str, content: Option<String>) -> GuestUSize {
+fn new_node(
+    env: &mut Environment,
+    doc: GuestUSize,
+    name: &str,
+    content: Option<String>,
+) -> GuestUSize {
     let node = alloc_block(env, NODE_SIZE, NODE_MAGIC);
     if node == 0 {
         return 0;
@@ -201,8 +206,7 @@ fn new_node(env: &mut Environment, doc: GuestUSize, name: &str, content: Option<
 
 /// `xmlDocPtr xmlNewDoc(const xmlChar *version)`.
 pub fn s_xml_new_doc(env: &mut Environment, regs: &mut Regs) {
-    let version = crate::guest_cstring(env, regs.arg_int(0))
-        .unwrap_or_else(|| "1.0".to_string());
+    let version = crate::guest_cstring(env, regs.arg_int(0)).unwrap_or_else(|| "1.0".to_string());
     let doc = alloc_block(env, DOC_SIZE, DOC_MAGIC);
     if doc != 0 {
         write_word(env, doc, DOC_VERSION, crate::guest_strdup(&version));
@@ -317,8 +321,8 @@ pub fn s_xml_new_prop(env: &mut Environment, regs: &mut Regs) {
 
 /// Serialise the document, hand the bytes to the caller.
 fn dump_document(env: &mut Environment, doc: GuestUSize) -> (GuestUSize, u64) {
-    let version = crate::guest_cstring(env, read_word(doc, DOC_VERSION))
-        .unwrap_or_else(|| "1.0".to_string());
+    let version =
+        crate::guest_cstring(env, read_word(doc, DOC_VERSION)).unwrap_or_else(|| "1.0".to_string());
     let mut text = format!("<?xml version=\"{version}\"?>\n");
     let root = read_word(doc, DOC_ROOT);
     if root != 0 {
@@ -339,7 +343,13 @@ fn dump_document(env: &mut Environment, doc: GuestUSize) -> (GuestUSize, u64) {
     (buffer, (bytes.len() - 1) as u64)
 }
 
-fn store_dump(env: &mut Environment, mem_out: GuestUSize, size_out: GuestUSize, buffer: GuestUSize, size: u64) {
+fn store_dump(
+    env: &mut Environment,
+    mem_out: GuestUSize,
+    size_out: GuestUSize,
+    buffer: GuestUSize,
+    size: u64,
+) {
     if mem_out != 0 && env.memory.is_writable(mem_out, 8) {
         unsafe { crate::guest_write_u64(mem_out, buffer) };
     }
@@ -450,7 +460,10 @@ pub fn register(table: &mut Vec<(&'static str, HostFn)>) {
     table.push(("xmlDocDumpMemory", s_xml_doc_dump_memory));
     table.push(("xmlDocDumpFormatMemory", s_xml_doc_dump_format_memory));
     table.push(("xmlDocDumpMemoryEnc", s_xml_doc_dump_memory_enc));
-    table.push(("xmlDocDumpFormatMemoryEnc", s_xml_doc_dump_format_memory_enc));
+    table.push((
+        "xmlDocDumpFormatMemoryEnc",
+        s_xml_doc_dump_format_memory_enc,
+    ));
     table.push(("xmlNodeDump", s_xml_node_dump));
     table.push(("xmlNodeGetContent", s_xml_node_get_content));
     table.push(("xmlFreeDoc", s_xml_free_doc));
@@ -513,7 +526,8 @@ mod tests {
         let buffer = unsafe { crate::guest_read_u64(out) };
         let size = unsafe { crate::guest_read_u64(out + 8) } as usize;
         assert_ne!(buffer, 0, "dump returned a buffer");
-        let text = String::from_utf8_lossy(&unsafe { crate::guest_read(buffer, size) }).into_owned();
+        let text =
+            String::from_utf8_lossy(&unsafe { crate::guest_read(buffer, size) }).into_owned();
         assert!(text.starts_with("<?xml version=\"1.0\"?>"), "{text}");
         assert!(text.contains("<root"), "{text}");
         assert!(text.contains("k=\"v\""), "{text}");

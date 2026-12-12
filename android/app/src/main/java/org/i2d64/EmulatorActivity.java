@@ -373,6 +373,20 @@ public final class EmulatorActivity extends Activity {
         finishGame(null);
     }
 
+    private static boolean angleLoaded;
+
+    private static void tryLoadAngle() {
+        if (angleLoaded) return;
+        try {
+            System.loadLibrary("EGL_angle");
+            System.loadLibrary("GLESv2_angle");
+            angleLoaded = true;
+        } catch (Throwable t) {
+            // No ANGLE on this device: the native GLES driver is used.
+            angleLoaded = false;
+        }
+    }
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
@@ -392,8 +406,20 @@ public final class EmulatorActivity extends Activity {
         FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(0xFF090B10);
 
+        // Graphics backend: OpenGL ES 3.2 requests a 3.x context; ANGLE
+        // uses the ANGLE GLES driver when the device provides it and
+        // falls back to the native driver otherwise; Vulkan uses the
+        // native ES context with the Metal-to-Vulkan bridge.
+        String gfxBackend = SettingsScreen.graphicsBackend(this);
         glView = new GLSurfaceView(this);
-        glView.setEGLContextClientVersion(2);
+        if ("gles".equals(gfxBackend)) {
+            glView.setEGLContextClientVersion(3);
+        } else {
+            if ("angle".equals(gfxBackend)) {
+                tryLoadAngle();
+            }
+            glView.setEGLContextClientVersion(2);
+        }
         glView.setRenderer(new GLSurfaceView.Renderer() {
             @Override
             public void onSurfaceCreated(GL10 gl, EGLConfig config) {

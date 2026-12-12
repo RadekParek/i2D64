@@ -84,7 +84,11 @@ impl Region {
     pub fn prot_string(&self) -> String {
         let mut s = String::new();
         s.push(if self.prot & PROT_READ != 0 { 'r' } else { '-' });
-        s.push(if self.prot & PROT_WRITE != 0 { 'w' } else { '-' });
+        s.push(if self.prot & PROT_WRITE != 0 {
+            'w'
+        } else {
+            '-'
+        });
         s.push(if self.prot & PROT_EXEC != 0 { 'x' } else { '-' });
         s
     }
@@ -130,11 +134,7 @@ unsafe extern "C" {
     fn calloc(nmemb: usize, size: usize) -> *mut std::ffi::c_void;
     fn realloc(ptr: *mut std::ffi::c_void, size: usize) -> *mut std::ffi::c_void;
     fn free(ptr: *mut std::ffi::c_void);
-    fn posix_memalign(
-        memptr: *mut *mut std::ffi::c_void,
-        alignment: usize,
-        size: usize,
-    ) -> i32;
+    fn posix_memalign(memptr: *mut *mut std::ffi::c_void, alignment: usize, size: usize) -> i32;
     #[cfg(target_os = "android")]
     fn __errno() -> *mut i32;
     #[cfg(target_os = "macos")]
@@ -196,50 +196,50 @@ pub fn set_host_errno(value: i32) {
 /// (1..=34 match). Based on Darwin `sys/errno.h`.
 pub fn translate_errno(host: i32) -> i32 {
     match host {
-        11 => 35,   // EAGAIN -> EAGAIN (Linux 11, Darwin 35)
-        35 => 11,   // EDEADLK
-        36 => 63,   // ENAMETOOLONG
-        38 => 78,   // ENOSYS
-        39 => 66,   // ENOTEMPTY
-        40 => 62,   // ELOOP
-        42 => 91,   // ENOMSG
-        43 => 90,   // EIDRM
-        61 => 93,   // ENOATTR
-        74 => 94,   // EBADMSG
-        75 => 84,   // EOVERFLOW
-        84 => 92,   // EILSEQ
-        88 => 38,   // ENOTSOCK
-        89 => 39,   // EDESTADDRREQ
-        90 => 40,   // EMSGSIZE
-        91 => 41,   // EPROTOTYPE
-        92 => 42,   // ENOPROTOOPT
-        93 => 43,   // EPROTONOSUPPORT
-        94 => 44,   // ESOCKTNOSUPPORT
-        95 => 45,   // EOPNOTSUPP
-        96 => 46,   // EPFNOSUPPORT
-        97 => 47,   // EAFNOSUPPORT
-        98 => 48,   // EADDRINUSE
-        99 => 49,   // EADDRNOTAVAIL
-        100 => 50,  // ENETDOWN
-        101 => 51,  // ENETUNREACH
-        102 => 52,  // ENETRESET
-        103 => 53,  // ECONNABORTED
-        104 => 54,  // ECONNRESET
-        105 => 55,  // ENOBUFS
-        106 => 56,  // EISCONN
-        107 => 57,  // ENOTCONN
-        108 => 58,  // ESHUTDOWN
-        109 => 59,  // ETOOMANYREFS
-        110 => 60,  // ETIMEDOUT
-        111 => 61,  // ECONNREFUSED
-        112 => 64,  // EHOSTDOWN
-        113 => 65,  // EHOSTUNREACH
-        114 => 37,  // EALREADY
-        115 => 36,  // EINPROGRESS
-        116 => 70,  // ESTALE
-        117 => 71,  // EREMOTE
-        122 => 69,  // EDQUOT
-        125 => 89,  // ECANCELED
+        11 => 35,  // EAGAIN -> EAGAIN (Linux 11, Darwin 35)
+        35 => 11,  // EDEADLK
+        36 => 63,  // ENAMETOOLONG
+        38 => 78,  // ENOSYS
+        39 => 66,  // ENOTEMPTY
+        40 => 62,  // ELOOP
+        42 => 91,  // ENOMSG
+        43 => 90,  // EIDRM
+        61 => 93,  // ENOATTR
+        74 => 94,  // EBADMSG
+        75 => 84,  // EOVERFLOW
+        84 => 92,  // EILSEQ
+        88 => 38,  // ENOTSOCK
+        89 => 39,  // EDESTADDRREQ
+        90 => 40,  // EMSGSIZE
+        91 => 41,  // EPROTOTYPE
+        92 => 42,  // ENOPROTOOPT
+        93 => 43,  // EPROTONOSUPPORT
+        94 => 44,  // ESOCKTNOSUPPORT
+        95 => 45,  // EOPNOTSUPP
+        96 => 46,  // EPFNOSUPPORT
+        97 => 47,  // EAFNOSUPPORT
+        98 => 48,  // EADDRINUSE
+        99 => 49,  // EADDRNOTAVAIL
+        100 => 50, // ENETDOWN
+        101 => 51, // ENETUNREACH
+        102 => 52, // ENETRESET
+        103 => 53, // ECONNABORTED
+        104 => 54, // ECONNRESET
+        105 => 55, // ENOBUFS
+        106 => 56, // EISCONN
+        107 => 57, // ENOTCONN
+        108 => 58, // ESHUTDOWN
+        109 => 59, // ETOOMANYREFS
+        110 => 60, // ETIMEDOUT
+        111 => 61, // ECONNREFUSED
+        112 => 64, // EHOSTDOWN
+        113 => 65, // EHOSTUNREACH
+        114 => 37, // EALREADY
+        115 => 36, // EINPROGRESS
+        116 => 70, // ESTALE
+        117 => 71, // EREMOTE
+        122 => 69, // EDQUOT
+        125 => 89, // ECANCELED
         other => other,
     }
 }
@@ -421,20 +421,13 @@ unsafe fn aarch64_clear_cache_range(start: usize, end: usize) {
         iaddr = iaddr.saturating_add(iline);
     }
     unsafe {
-        core::arch::asm!(
-            "dsb ish",
-            "isb",
-            options(nostack, preserves_flags),
-        );
+        core::arch::asm!("dsb ish", "isb", options(nostack, preserves_flags),);
     }
 }
 
 #[cfg(all(unix, target_arch = "aarch64"))]
 #[no_mangle]
-pub unsafe extern "C" fn __clear_cache(
-    start: *mut std::ffi::c_void,
-    end: *mut std::ffi::c_void,
-) {
+pub unsafe extern "C" fn __clear_cache(start: *mut std::ffi::c_void, end: *mut std::ffi::c_void) {
     unsafe {
         aarch64_clear_cache_range(start as usize, end as usize);
     }
@@ -508,7 +501,8 @@ impl MemoryManager {
     fn record(&mut self, base: GuestUSize, size: GuestUSize, prot: i32, label: &str) {
         // Replace any overlapping record (segments are mapped over the
         // reservation, which we do not record separately).
-        self.regions.retain(|r| r.end() <= base || r.base >= base + size);
+        self.regions
+            .retain(|r| r.end() <= base || r.base >= base + size);
         self.regions.push(Region {
             base,
             size,
@@ -660,13 +654,8 @@ impl MemoryManager {
             let start = crate::mem::align_down(addr, page);
             let end = crate::mem::align_up(addr + size, page);
             // SAFETY: mprotect on a range we mapped.
-            let rc = unsafe {
-                mprotect(
-                    start as *mut std::ffi::c_void,
-                    (end - start) as usize,
-                    prot,
-                )
-            };
+            let rc =
+                unsafe { mprotect(start as *mut std::ffi::c_void, (end - start) as usize, prot) };
             if rc != 0 {
                 return Err(MemError::Syscall(host_errno()));
             }
@@ -757,7 +746,8 @@ mod tests {
         let mut mm = MemoryManager::new();
         let base = mm.reserve(0x8000, 0x4000, 0x1000_0000, "test").unwrap();
         assert_eq!(base % 0x4000, 0);
-        mm.map_fixed(base, 0x4000, PROT_READ | PROT_WRITE, "page").unwrap();
+        mm.map_fixed(base, 0x4000, PROT_READ | PROT_WRITE, "page")
+            .unwrap();
         // SAFETY: we just mapped this page RW.
         unsafe {
             (base as *mut u64).write(42);

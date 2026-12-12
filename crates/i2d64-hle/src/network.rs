@@ -36,7 +36,11 @@ fn blocking_call(env: &Environment, operation: impl FnOnce() -> i64) -> Result<i
     let lock = env.lock.clone();
     let depth = lock.release_all();
     let returned = operation();
-    let result = if returned < 0 { Err(host_errno_darwin()) } else { Ok(returned) };
+    let result = if returned < 0 {
+        Err(host_errno_darwin())
+    } else {
+        Ok(returned)
+    };
     lock.reacquire(depth);
     result
 }
@@ -89,7 +93,9 @@ impl SocketAddress {
             ptr::copy_nonoverlapping(address as *const u8, dst.cast(), size as usize);
             (*dst).sa_family = host_family(i32::from(family)).unwrap() as host::sa_family_t;
             #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
-            { (*dst).sa_len = size as u8; }
+            {
+                (*dst).sa_len = size as u8;
+            }
         }
         Ok(output)
     }
@@ -149,7 +155,6 @@ fn socket(env: &mut Environment, regs: &mut Regs) {
     }
 }
 
-
 fn on_socket(
     env: &mut Environment,
     regs: &mut Regs,
@@ -162,14 +167,18 @@ fn on_socket(
 fn connect(env: &mut Environment, regs: &mut Regs) {
     on_socket(env, regs, |env, regs, fd| {
         let address = SocketAddress::from_guest(regs.x[1], regs.arg_u32(2))?;
-        blocking_call(env, || unsafe { host::connect(fd, address.as_ptr(), address.len) as i64 })
+        blocking_call(env, || unsafe {
+            host::connect(fd, address.as_ptr(), address.len) as i64
+        })
     });
 }
 
 fn bind(env: &mut Environment, regs: &mut Regs) {
     on_socket(env, regs, |env, regs, fd| {
         let address = SocketAddress::from_guest(regs.x[1], regs.arg_u32(2))?;
-        blocking_call(env, || unsafe { host::bind(fd, address.as_ptr(), address.len) as i64 })
+        blocking_call(env, || unsafe {
+            host::bind(fd, address.as_ptr(), address.len) as i64
+        })
     });
 }
 
@@ -181,7 +190,9 @@ fn listen(env: &mut Environment, regs: &mut Regs) {
 
 fn shutdown(env: &mut Environment, regs: &mut Regs) {
     on_socket(env, regs, |env, regs, fd| {
-        blocking_call(env, || unsafe { host::shutdown(fd, regs.arg_i32(1)) as i64 })
+        blocking_call(env, || unsafe {
+            host::shutdown(fd, regs.arg_i32(1)) as i64
+        })
     });
 }
 
@@ -206,7 +217,11 @@ fn socket_name(env: &mut Environment, regs: &mut Regs, peer: bool) {
     on_socket(env, regs, |env, regs, fd| {
         let mut address = SocketAddress::output();
         let result = blocking_call(env, || unsafe {
-            let query = if peer { host::getpeername } else { host::getsockname };
+            let query = if peer {
+                host::getpeername
+            } else {
+                host::getsockname
+            };
             query(fd, address.as_mut_ptr(), &mut address.len) as i64
         })?;
         write_address(&address, regs.x[1], regs.x[2]);
@@ -243,11 +258,17 @@ fn send_to(env: &mut Environment, regs: &mut Regs, has_address: bool) {
         } else {
             None
         };
-        let (address, length) = address.as_ref().map_or((ptr::null(), 0), |a| (a.as_ptr(), a.len));
+        let (address, length) = address
+            .as_ref()
+            .map_or((ptr::null(), 0), |a| (a.as_ptr(), a.len));
         blocking_call(env, || unsafe {
             host::sendto(
-                fd, regs.x[1] as *const _, regs.x[2] as usize,
-                message_flags(regs.arg_i32(3), true), address, length,
+                fd,
+                regs.x[1] as *const _,
+                regs.x[2] as usize,
+                message_flags(regs.arg_i32(3), true),
+                address,
+                length,
             ) as i64
         })
     });
@@ -258,8 +279,12 @@ fn receive_from(env: &mut Environment, regs: &mut Regs, has_address: bool) {
         let mut address = SocketAddress::output();
         let result = blocking_call(env, || unsafe {
             host::recvfrom(
-                fd, regs.x[1] as *mut _, regs.x[2] as usize,
-                message_flags(regs.arg_i32(3), false), address.as_mut_ptr(), &mut address.len,
+                fd,
+                regs.x[1] as *mut _,
+                regs.x[2] as usize,
+                message_flags(regs.arg_i32(3), false),
+                address.as_mut_ptr(),
+                &mut address.len,
             ) as i64
         })?;
         if has_address {
@@ -278,8 +303,13 @@ fn socket_message(env: &mut Environment, regs: &mut Regs, sending: bool) {
         }
         // Darwin's iov count and control length are 32-bit on ARM64.
         let (name, name_len, vectors, count, control_len) = unsafe {
-            (guest_read_u64(header), guest_read_u32(header + 8), guest_read_u64(header + 16),
-             guest_read_u32(header + 24), guest_read_u32(header + 40))
+            (
+                guest_read_u64(header),
+                guest_read_u32(header + 8),
+                guest_read_u64(header + 16),
+                guest_read_u32(header + 24),
+                guest_read_u32(header + 40),
+            )
         };
         if count > MAX_IOVECS || (count != 0 && vectors == 0) {
             return Err(DARWIN_EINVAL);
@@ -315,8 +345,9 @@ fn socket_message(env: &mut Environment, regs: &mut Regs, sending: bool) {
             return blocking_call(env, || unsafe { host::sendmsg(fd, &message, flags) as i64 });
         }
         // Leave ancillary messages in the host so descriptor rights cannot cross into the guest.
-        let received =
-            blocking_call(env, || unsafe { host::recvmsg(fd, &mut message, flags) as i64 })?;
+        let received = blocking_call(env, || unsafe {
+            host::recvmsg(fd, &mut message, flags) as i64
+        })?;
         address.len = message.msg_namelen;
         write_address(&address, name, header + 8);
         if address.len == 0 {
@@ -340,7 +371,6 @@ fn socket_message(env: &mut Environment, regs: &mut Regs, sending: bool) {
         Ok(received)
     });
 }
-
 
 fn socket_option(env: &mut Environment, regs: &mut Regs, reading: bool) {
     on_socket(env, regs, |env, regs, fd| {
@@ -370,11 +400,17 @@ fn socket_option(env: &mut Environment, regs: &mut Regs, reading: bool) {
             let result = blocking_call(env, || unsafe {
                 host::getsockopt(fd, level, name, regs.x[3] as *mut _, regs.x[4] as *mut _) as i64
             })?;
-            if level == host::SOL_SOCKET && name == host::SO_ERROR
+            if level == host::SOL_SOCKET
+                && name == host::SO_ERROR
                 && unsafe { guest_read_u32(regs.x[4]) } >= 4
             {
                 let native = unsafe { guest_read_u32(regs.x[3]) } as i32;
-                unsafe { guest_write_u32(regs.x[3], i2d64_core::memory::translate_errno(native) as u32) };
+                unsafe {
+                    guest_write_u32(
+                        regs.x[3],
+                        i2d64_core::memory::translate_errno(native) as u32,
+                    )
+                };
             }
             Ok(result)
         } else {
@@ -402,8 +438,12 @@ fn address_info(env: &mut Environment, regs: &mut Regs) {
     if let hint @ 1.. = regs.x[2] {
         let flags = unsafe { guest_read_u32(hint) };
         for (darwin, native) in [
-            (0x1, host::AI_PASSIVE), (0x2, host::AI_CANONNAME), (0x4, host::AI_NUMERICHOST),
-            (0x100, host::AI_ALL), (0x400, host::AI_ADDRCONFIG), (0x800, host::AI_V4MAPPED),
+            (0x1, host::AI_PASSIVE),
+            (0x2, host::AI_CANONNAME),
+            (0x4, host::AI_NUMERICHOST),
+            (0x100, host::AI_ALL),
+            (0x400, host::AI_ADDRCONFIG),
+            (0x800, host::AI_V4MAPPED),
             (0x1000, host::AI_NUMERICSERV),
         ] {
             if flags & darwin != 0 {
@@ -423,18 +463,33 @@ fn address_info(env: &mut Environment, regs: &mut Regs) {
     let lock = env.lock.clone();
     let depth = lock.release_all();
     let result = unsafe {
-        host::getaddrinfo(regs.x[0] as *const _, regs.x[1] as *const _, &hints, &mut native)
+        host::getaddrinfo(
+            regs.x[0] as *const _,
+            regs.x[1] as *const _,
+            &hints,
+            &mut native,
+        )
     };
-    let system_error = if result == host::EAI_SYSTEM { Some(host_errno_darwin()) } else { None };
+    let system_error = if result == host::EAI_SYSTEM {
+        Some(host_errno_darwin())
+    } else {
+        None
+    };
     lock.reacquire(depth);
     if let Some(error) = system_error {
         crate::set_errno(env, error);
     }
     if result != 0 {
         let darwin = match result {
-            host::EAI_AGAIN => 2, host::EAI_BADFLAGS => 3, host::EAI_FAIL => 4,
-            host::EAI_FAMILY => 5, host::EAI_MEMORY => 6, host::EAI_SERVICE => 9,
-            host::EAI_SOCKTYPE => 10, host::EAI_SYSTEM => 11, _ => 8,
+            host::EAI_AGAIN => 2,
+            host::EAI_BADFLAGS => 3,
+            host::EAI_FAIL => 4,
+            host::EAI_FAMILY => 5,
+            host::EAI_MEMORY => 6,
+            host::EAI_SERVICE => 9,
+            host::EAI_SOCKTYPE => 10,
+            host::EAI_SYSTEM => 11,
+            _ => 8,
         };
         regs.set_ret_i32(darwin);
         return;
@@ -457,7 +512,9 @@ fn copy_address_info(mut node: *const host::addrinfo) -> Option<u64> {
     let mut tail = 0;
     while let Some(native) = unsafe { node.as_ref() } {
         node = native.ai_next;
-        let Some(address) = darwin_address(native.ai_addr, native.ai_addrlen) else { continue };
+        let Some(address) = darwin_address(native.ai_addr, native.ai_addrlen) else {
+            continue;
+        };
         let canon = if native.ai_canonname.is_null() {
             &[][..]
         } else {
@@ -502,7 +559,6 @@ fn free_address_info(mut node: u64) {
     }
 }
 
-
 pub(super) fn register(table: &mut Vec<(&'static str, HostFn)>) {
     table.extend([
         ("socket", socket as HostFn),
@@ -525,7 +581,6 @@ pub(super) fn register(table: &mut Vec<(&'static str, HostFn)>) {
         ("freeaddrinfo", |_, regs| free_address_info(regs.x[0])),
     ]);
 }
-
 
 #[cfg(test)]
 #[test]
@@ -559,7 +614,9 @@ fn guest_network_requires_opt_in_and_can_connect_to_loopback() {
 
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let port = listener.local_addr().unwrap().port().to_be_bytes();
-    let address = [16u8, 2, port[0], port[1], 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0];
+    let address = [
+        16u8, 2, port[0], port[1], 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0,
+    ];
     let mut regs = Regs::new();
     regs.x[0] = 2;
     regs.x[1] = 1;
@@ -571,7 +628,8 @@ fn guest_network_requires_opt_in_and_can_connect_to_loopback() {
     connect(&mut env, &mut regs);
     assert_eq!(regs.arg_i32(0), 0);
     let (mut peer, _) = listener.accept().unwrap();
-    peer.set_read_timeout(Some(std::time::Duration::from_secs(1))).unwrap();
+    peer.set_read_timeout(Some(std::time::Duration::from_secs(1)))
+        .unwrap();
 
     let message = b"guest";
     regs.x[0] = fd as u64;

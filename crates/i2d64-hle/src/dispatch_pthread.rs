@@ -8,22 +8,26 @@
 //! Objective-C Blocks runtime, C++ ABI (`libc++abi.dylib` / `libc++.1.dylib`),
 //! and Swift runtime boundary stubs.
 
-use crate::{guest_read_u32, guest_read_u64, guest_strdup, guest_string, guest_write_u32, guest_write_u64};
+use crate::{
+    guest_read_u32, guest_read_u64, guest_strdup, guest_string, guest_write_u32, guest_write_u64,
+};
 use i2d64_core::abi::{self, HostFn, Regs};
 use i2d64_core::dyld::lookup_symbol;
 use i2d64_core::env::Environment;
 use i2d64_core::mem::GuestUSize;
-use i2d64_core::memory::{guest_aligned_alloc, guest_free, guest_malloc, DARWIN_EINTR, DARWIN_EINVAL};
+use i2d64_core::memory::{
+    guest_aligned_alloc, guest_free, guest_malloc, DARWIN_EINTR, DARWIN_EINVAL,
+};
 use i2d64_log::{log_dbg, log_once};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicI64, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-#[path = "pthread_native.rs"]
-pub(super) mod native;
 #[path = "libcpp_future.rs"]
 pub(super) mod future;
+#[path = "pthread_native.rs"]
+pub(super) mod native;
 
 pub struct QueuedBlock {
     pub block_or_ctx: GuestUSize,
@@ -54,9 +58,13 @@ fn copy_block(env: &mut Environment, block: GuestUSize) -> GuestUSize {
         return block;
     };
     let descriptor = unsafe { guest_read_u64(block + 24) };
-    if !env.memory.region_containing(descriptor).is_some_and(|region| {
-        region.prot & i2d64_core::memory::PROT_READ != 0 && region.contains(descriptor, 16)
-    }) {
+    if !env
+        .memory
+        .region_containing(descriptor)
+        .is_some_and(|region| {
+            region.prot & i2d64_core::memory::PROT_READ != 0 && region.contains(descriptor, 16)
+        })
+    {
         return 0;
     }
     let size = unsafe { guest_read_u64(descriptor + 8) };
@@ -65,9 +73,17 @@ fn copy_block(env: &mut Environment, block: GuestUSize) -> GuestUSize {
     }
     let flags = unsafe { guest_read_u32(block + 8) };
     let (copy_helper, dispose) = if flags & (1 << 25) != 0
-        && env.memory.region_containing(descriptor).is_some_and(|r| r.contains(descriptor, 32))
+        && env
+            .memory
+            .region_containing(descriptor)
+            .is_some_and(|r| r.contains(descriptor, 32))
     {
-        unsafe { (guest_read_u64(descriptor + 16), guest_read_u64(descriptor + 24)) }
+        unsafe {
+            (
+                guest_read_u64(descriptor + 16),
+                guest_read_u64(descriptor + 24),
+            )
+        }
     } else {
         (0, 0)
     };
@@ -76,9 +92,14 @@ fn copy_block(env: &mut Environment, block: GuestUSize) -> GuestUSize {
         return 0;
     }
     unsafe { std::ptr::copy_nonoverlapping(block as *const u8, ptr as *mut u8, size as usize) };
-    crate::state(env).dispatch.heap_blocks.insert(ptr, HeapBlock {
-        ptr, references: 1, dispose,
-    });
+    crate::state(env).dispatch.heap_blocks.insert(
+        ptr,
+        HeapBlock {
+            ptr,
+            references: 1,
+            dispose,
+        },
+    );
     if copy_helper != 0 {
         let mut args = Regs::new();
         args.x[0] = ptr;
@@ -90,7 +111,9 @@ fn copy_block(env: &mut Environment, block: GuestUSize) -> GuestUSize {
 
 fn release_block(env: &mut Environment, block: GuestUSize) {
     let blocks = &mut crate::state(env).dispatch.heap_blocks;
-    let Some(copy) = blocks.get_mut(&block) else { return };
+    let Some(copy) = blocks.get_mut(&block) else {
+        return;
+    };
     copy.references -= 1;
     if copy.references == 0 {
         let copy = blocks.remove(&block).unwrap();
@@ -103,7 +126,10 @@ fn release_block(env: &mut Environment, block: GuestUSize) {
 }
 
 fn queued_block(env: &mut Environment, block: GuestUSize) -> QueuedBlock {
-    QueuedBlock { block_or_ctx: copy_block(env, block), func: None }
+    QueuedBlock {
+        block_or_ctx: copy_block(env, block),
+        func: None,
+    }
 }
 
 pub struct DispatchPthreadState {
@@ -319,11 +345,7 @@ pub fn s_dispatch_queue_get_label(env: &mut Environment, regs: &mut Regs) {
     } else {
         queue
     };
-    let cached = crate::state(env)
-        .dispatch
-        .queue_labels
-        .get(&queue)
-        .copied();
+    let cached = crate::state(env).dispatch.queue_labels.get(&queue).copied();
     if let Some(label) = cached {
         regs.set_ret_int(label);
         return;
@@ -459,7 +481,9 @@ pub fn s_dispatch_once(env: &mut Environment, regs: &mut Regs) {
         return;
     }
     let predicate = unsafe { AtomicU64::from_ptr(pred as *mut u64) };
-    if claim_initializer(env, regs, pred, || predicate.load(Ordering::Acquire) == u64::MAX) {
+    if claim_initializer(env, regs, pred, || {
+        predicate.load(Ordering::Acquire) == u64::MAX
+    }) {
         invoke_objc_block(env, block);
         predicate.store(u64::MAX, Ordering::Release);
         finish_initializer(env, pred);
@@ -476,7 +500,9 @@ pub fn s_dispatch_once_f(env: &mut Environment, regs: &mut Regs) {
         return;
     }
     let predicate = unsafe { AtomicU64::from_ptr(pred as *mut u64) };
-    if claim_initializer(env, regs, pred, || predicate.load(Ordering::Acquire) == u64::MAX) {
+    if claim_initializer(env, regs, pred, || {
+        predicate.load(Ordering::Acquire) == u64::MAX
+    }) {
         if func >= 0x10000 {
             let mut call_regs = Regs::new();
             call_regs.x[0] = ctx;
@@ -512,10 +538,7 @@ pub fn s_dispatch_sync_f(env: &mut Environment, regs: &mut Regs) {
 
 pub fn s_dispatch_async(env: &mut Environment, regs: &mut Regs) {
     let task = queued_block(env, regs.arg_int(1));
-    crate::state(env)
-        .dispatch
-        .main_queue_tasks
-        .push_back(task);
+    crate::state(env).dispatch.main_queue_tasks.push_back(task);
     regs.set_ret_int(0);
 }
 
@@ -523,7 +546,10 @@ pub fn s_dispatch_async_f(env: &mut Environment, regs: &mut Regs) {
     let queue = regs.arg_int(0);
     let ctx = regs.arg_int(1);
     let func = regs.arg_int(2);
-    if queue != 0 && queue == crate::state(env).dispatch.global_queue_ptr && env.worker_session().is_some() {
+    if queue != 0
+        && queue == crate::state(env).dispatch.global_queue_ptr
+        && env.worker_session().is_some()
+    {
         let mut handle = 0u64;
         let mut worker = *regs;
         worker.x[0] = &mut handle as *mut u64 as u64;
@@ -550,10 +576,7 @@ pub fn s_dispatch_async_f(env: &mut Environment, regs: &mut Regs) {
 
 pub fn s_dispatch_after(env: &mut Environment, regs: &mut Regs) {
     let task = queued_block(env, regs.arg_int(2));
-    crate::state(env)
-        .dispatch
-        .main_queue_tasks
-        .push_back(task);
+    crate::state(env).dispatch.main_queue_tasks.push_back(task);
     regs.set_ret_int(0);
 }
 
@@ -897,13 +920,19 @@ pub fn s_dispatch_group_leave(env: &mut Environment, regs: &mut Regs) {
 pub fn s_dispatch_group_notify(env: &mut Environment, regs: &mut Regs) {
     let g = regs.arg_int(0);
     let task = queued_block(env, regs.arg_int(2));
-    if let Some(group) = crate::state(env).dispatch.groups.get(&g).filter(|group| !group.latch.is_zero()) {
-        group.notifies.lock().unwrap_or_else(|e| e.into_inner()).push(task);
+    if let Some(group) = crate::state(env)
+        .dispatch
+        .groups
+        .get(&g)
+        .filter(|group| !group.latch.is_zero())
+    {
+        group
+            .notifies
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(task);
     } else {
-        crate::state(env)
-            .dispatch
-            .main_queue_tasks
-            .push_back(task);
+        crate::state(env).dispatch.main_queue_tasks.push_back(task);
     }
     regs.set_ret_int(0);
 }
@@ -1027,8 +1056,11 @@ const DEFAULT_PRIORITY: i32 = 31;
 const DARWIN_SCHED_OTHER: i32 = 1;
 
 pub(crate) fn pthread_handle(env: &Environment) -> u64 {
-    env.threads.current().map(|thread| thread.pthread_ptr)
-        .filter(|handle| *handle != 0).unwrap_or(MAIN_PTHREAD)
+    env.threads
+        .current()
+        .map(|thread| thread.pthread_ptr)
+        .filter(|handle| *handle != 0)
+        .unwrap_or(MAIN_PTHREAD)
 }
 
 /// Stable per-thread mach port: lazily minted from the shared mach port
@@ -1067,10 +1099,14 @@ pub fn s_pthread_once(env: &mut Environment, regs: &mut Regs) {
     }
     const DARWIN_ONCE_DONE: u64 = 0x4f4e_4345;
     let signature = unsafe { AtomicU64::from_ptr(once_control as *mut u64) };
-    if claim_initializer(env, regs, once_control, || signature.load(Ordering::Acquire) == DARWIN_ONCE_DONE) {
+    if claim_initializer(env, regs, once_control, || {
+        signature.load(Ordering::Acquire) == DARWIN_ONCE_DONE
+    }) {
         let mut call_regs = Regs::new();
         let stack_top = env.threads.current_stack_top();
-        if let Err(err) = abi::call_guest_function(env, init_routine, &mut call_regs, &[], stack_top) {
+        if let Err(err) =
+            abi::call_guest_function(env, init_routine, &mut call_regs, &[], stack_top)
+        {
             finish_initializer(env, once_control);
             env.stop_with_report(&format!("pthread_once initializer failed: {err}"), regs);
         }
@@ -1122,8 +1158,13 @@ fn thread_atexit_entries(
 /// finishes; the main thread's run at process exit via `__cxa_finalize`.
 pub fn run_thread_destructors(env: &mut Environment, handle: u64) {
     let (tdors, entries) = {
-        let dtors = tls_destructors().lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let mut per_thread = thread_atexit_entries().lock().unwrap_or_else(|e| e.into_inner());
+        let dtors = tls_destructors()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let mut per_thread = thread_atexit_entries()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         (dtors, per_thread.remove(&handle).unwrap_or_default())
     };
     // C++ thread_local destructors run in reverse registration order.
@@ -1156,7 +1197,9 @@ pub fn run_thread_destructors(env: &mut Environment, handle: u64) {
             break;
         }
         for (key, val) in doomed {
-            let Some(&dtor) = tdors.get(&key) else { continue };
+            let Some(&dtor) = tdors.get(&key) else {
+                continue;
+            };
             if dtor >= 0x10000 {
                 tls_log_once(format_args!(
                     "TLS destructor: key={key} dtor={dtor:#x} val={val:#x} thread={handle:#x}"
@@ -1205,7 +1248,10 @@ pub fn s_pthread_key_create(env: &mut Environment, regs: &mut Regs) {
 
 pub fn s_pthread_key_delete(env: &mut Environment, regs: &mut Regs) {
     let key = regs.arg_int(0);
-    crate::state(env).dispatch.tls_values.retain(|&(_, stored_key), _| stored_key != key);
+    crate::state(env)
+        .dispatch
+        .tls_values
+        .retain(|&(_, stored_key), _| stored_key != key);
     tls_destructors()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -1241,7 +1287,9 @@ pub fn s_cxa_finalize(env: &mut Environment, regs: &mut Regs) {
     let dso = regs.arg_int(0);
     let handle = pthread_handle(env);
     let taken: Vec<(u64, u64, u64)> = {
-        let mut table = thread_atexit_entries().lock().unwrap_or_else(|e| e.into_inner());
+        let mut table = thread_atexit_entries()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let Some(list) = table.get_mut(&handle) else {
             regs.set_ret_int(0);
             return;
@@ -1280,9 +1328,11 @@ pub fn s_cxa_finalize(env: &mut Environment, regs: &mut Regs) {
 // corrupted memory (AB SW2 ParseError, MC worker aborts).
 // ---------------------------------------------------------------------------
 
-fn thread_struct_lists() -> &'static std::sync::Mutex<std::collections::HashMap<u64, Vec<(u64, u64)>>> {
-    static TABLE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<u64, Vec<(u64, u64)>>>> =
-        std::sync::OnceLock::new();
+fn thread_struct_lists(
+) -> &'static std::sync::Mutex<std::collections::HashMap<u64, Vec<(u64, u64)>>> {
+    static TABLE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<u64, Vec<(u64, u64)>>>,
+    > = std::sync::OnceLock::new();
     TABLE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
@@ -1353,7 +1403,9 @@ pub fn s_libcpp_thread_struct_push_back(_env: &mut Environment, regs: &mut Regs)
 pub fn s_libcpp_thread_local_data(env: &mut Environment, regs: &mut Regs) {
     let handle = pthread_handle(env);
     let slot = {
-        let mut slots = thread_local_slots().lock().unwrap_or_else(|e| e.into_inner());
+        let mut slots = thread_local_slots()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if let Some(&s) = slots.get(&handle) {
             s
         } else {
@@ -1374,8 +1426,13 @@ pub fn s_pthread_setspecific(env: &mut Environment, regs: &mut Regs) {
     let key = regs.arg_int(0);
     let val = regs.arg_int(1);
     let thread = pthread_handle(env);
-    crate::state(env).dispatch.tls_values.insert((thread, key), val);
-    tls_log_once(format_args!("TLS set: key={key} ptr={val:#x} thread={thread:#x}"));
+    crate::state(env)
+        .dispatch
+        .tls_values
+        .insert((thread, key), val);
+    tls_log_once(format_args!(
+        "TLS set: key={key} ptr={val:#x} thread={thread:#x}"
+    ));
     regs.set_ret_int(0);
 }
 
@@ -1746,7 +1803,11 @@ pub fn s_pthread_mach_thread_np(env: &mut Environment, regs: &mut Regs) {
     // same allocator mach_port_allocate uses). Games that allocate ports
     // and key thread structures by them need one coherent namespace.
     let thread = regs.arg_int(0);
-    let handle = if thread != 0 { thread } else { pthread_handle(env) };
+    let handle = if thread != 0 {
+        thread
+    } else {
+        pthread_handle(env)
+    };
     let port = thread_mach_port(env, handle);
     regs.set_ret_int(port);
 }
@@ -1760,7 +1821,8 @@ pub fn s_thread_selfid(env: &mut Environment, regs: &mut Regs) {
 
 fn s_pthread_setcancelstate(env: &mut Environment, regs: &mut Regs) {
     let state = regs.arg_i32(0);
-    if !matches!(state, 0 | 1) { // PTHREAD_CANCEL_ENABLE / DISABLE
+    if !matches!(state, 0 | 1) {
+        // PTHREAD_CANCEL_ENABLE / DISABLE
         regs.set_ret_i32(i2d64_core::memory::DARWIN_EINVAL);
         return;
     }
@@ -1791,7 +1853,11 @@ fn s_pthread_getschedparam(env: &mut Environment, regs: &mut Regs) {
 
 fn s_pthread_setschedparam(env: &mut Environment, regs: &mut Regs) {
     let (thread, policy, param) = (regs.x[0], regs.arg_i32(1), regs.x[2]);
-    let Some(priority) = crate::state(env).dispatch.thread_priorities.get_mut(&thread) else {
+    let Some(priority) = crate::state(env)
+        .dispatch
+        .thread_priorities
+        .get_mut(&thread)
+    else {
         regs.set_ret_i32(crate::libc::DESRCH);
         return;
     };
@@ -1832,7 +1898,10 @@ pub fn s_pthread_create(env: &mut Environment, regs: &mut Regs) {
         native::create(env, regs, session, tid);
         return;
     }
-    crate::state(env).dispatch.thread_priorities.insert(tid, DEFAULT_PRIORITY);
+    crate::state(env)
+        .dispatch
+        .thread_priorities
+        .insert(tid, DEFAULT_PRIORITY);
     if thread_out != 0 {
         unsafe { guest_write_u64(thread_out, tid) };
     }
@@ -1852,11 +1921,7 @@ pub fn s_dyld_image_count(env: &mut Environment, regs: &mut Regs) {
 
 pub fn s_dyld_get_image_header(env: &mut Environment, regs: &mut Regs) {
     let idx = regs.arg_int(0) as usize;
-    let addr = env
-        .images
-        .get(idx)
-        .map(|img| img.runtime_base)
-        .unwrap_or(0);
+    let addr = env.images.get(idx).map(|img| img.runtime_base).unwrap_or(0);
     regs.set_ret_int(addr);
 }
 
@@ -1951,8 +2016,7 @@ pub fn s_dlopen(env: &mut Environment, regs: &mut Regs) {
                         patch_code: true,
                         app_bundle: env.app_bundle.clone(),
                     };
-                    if let Ok(idx) =
-                        i2d64_core::loader::load_dylib(env, &candidate, &bytes, &opts)
+                    if let Ok(idx) = i2d64_core::loader::load_dylib(env, &candidate, &bytes, &opts)
                     {
                         crate::objc::run_pending_objc_loads(env);
                         let inits = env
@@ -1963,13 +2027,7 @@ pub fn s_dlopen(env: &mut Environment, regs: &mut Regs) {
                         for func in inits {
                             let mut iregs = Regs::new();
                             let stack_top = env.threads.current_stack_top();
-                            let _ = abi::call_guest_function(
-                                env,
-                                func,
-                                &mut iregs,
-                                &[],
-                                stack_top,
-                            );
+                            let _ = abi::call_guest_function(env, func, &mut iregs, &[], stack_top);
                         }
                         regs.set_ret_int((0x5000_0000 + idx) as u64);
                         return;
@@ -2062,7 +2120,8 @@ fn libcpp_sort<T: Ord>(env: &mut Environment, regs: &mut Regs) {
     }
     // SAFETY: libc++ passes a contiguous writable range and a stateless
     // std::__less comparator for T.
-    let values = unsafe { std::slice::from_raw_parts_mut(first as *mut T, (bytes / width) as usize) };
+    let values =
+        unsafe { std::slice::from_raw_parts_mut(first as *mut T, (bytes / width) as usize) };
     values.sort_unstable();
 }
 
@@ -2081,7 +2140,10 @@ fn s_cpp_new_aligned_nothrow(_env: &mut Environment, regs: &mut Regs) {
 fn s_cpp_new_aligned(env: &mut Environment, regs: &mut Regs) {
     s_cpp_new_aligned_nothrow(env, regs);
     if regs.x[0] == 0 {
-        env.stop_with_report("libc++ aligned operator new could not allocate memory", regs);
+        env.stop_with_report(
+            "libc++ aligned operator new could not allocate memory",
+            regs,
+        );
     }
 }
 
@@ -2113,9 +2175,15 @@ fn s_cpp_add_weak(_env: &mut Environment, regs: &mut Regs) {
 fn s_cpp_lock_weak(_env: &mut Environment, regs: &mut Regs) {
     let this = regs.x[0];
     let block = unsafe { &*(this as *const SharedControlBlock) };
-    let result = block.strong_owners.fetch_update(Ordering::AcqRel, Ordering::Acquire, |owners| {
-        if owners >= 0 { owners.checked_add(1) } else { None }
-    });
+    let result = block
+        .strong_owners
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |owners| {
+            if owners >= 0 {
+                owners.checked_add(1)
+            } else {
+                None
+            }
+        });
     regs.set_ret_int(if result.is_ok() { this } else { 0 });
 }
 
@@ -2157,9 +2225,9 @@ fn s_cpp_call_once(env: &mut Environment, regs: &mut Regs) {
     struct ResetOnUnwind<'a>(&'a AtomicU64);
     impl Drop for ResetOnUnwind<'_> {
         fn drop(&mut self) {
-            let _ = self.0.compare_exchange(
-                PENDING, UNSET, Ordering::Release, Ordering::Relaxed,
-            );
+            let _ = self
+                .0
+                .compare_exchange(PENDING, UNSET, Ordering::Release, Ordering::Relaxed);
         }
     }
 
@@ -2186,7 +2254,8 @@ fn s_cpp_call_once(env: &mut Environment, regs: &mut Regs) {
     let mut callback = Regs::new();
     callback.x[0] = regs.arg_int(1);
     let stack_top = env.threads.current_stack_top();
-    if let Err(err) = abi::call_guest_function(env, regs.arg_int(2), &mut callback, &[], stack_top) {
+    if let Err(err) = abi::call_guest_function(env, regs.arg_int(2), &mut callback, &[], stack_top)
+    {
         env.stop_with_report(&format!("libc++ call_once callback failed: {err}"), regs);
     }
     flag.store(COMPLETE, Ordering::Release);
@@ -2203,10 +2272,7 @@ pub fn s_cxa_throw(env: &mut Environment, regs: &mut Regs) {
         object,
         env.symbolicate(regs.guest_lr).unwrap_or_default()
     );
-    env.stop_with_report(
-        &format!("guest threw a C++ exception: {what}"),
-        regs,
-    );
+    env.stop_with_report(&format!("guest threw a C++ exception: {what}"), regs);
 }
 
 fn s_exception_ptr_copy(_env: &mut Environment, regs: &mut Regs) {
@@ -2243,7 +2309,12 @@ struct GuardInitialization {
 
 // Guest initialization callbacks may release the environment lock. Keep their
 // state pending until they complete so another guest thread cannot proceed early.
-fn claim_initializer(env: &mut Environment, regs: &Regs, address: GuestUSize, is_done: impl Fn() -> bool) -> bool {
+fn claim_initializer(
+    env: &mut Environment,
+    regs: &Regs,
+    address: GuestUSize,
+    is_done: impl Fn() -> bool,
+) -> bool {
     let owner = std::thread::current().id();
     loop {
         if is_done() {
@@ -2251,11 +2322,14 @@ fn claim_initializer(env: &mut Environment, regs: &Regs, address: GuestUSize, is
         }
         let initializers = &mut crate::state(env).dispatch.initializers;
         let Some(initializer) = initializers.get(&address).cloned() else {
-            initializers.insert(address, Arc::new(GuardInitialization {
-                owner,
-                done: Mutex::new(false),
-                ready: Condvar::new(),
-            }));
+            initializers.insert(
+                address,
+                Arc::new(GuardInitialization {
+                    owner,
+                    done: Mutex::new(false),
+                    ready: Condvar::new(),
+                }),
+            );
             return true;
         };
         if initializer.owner == owner {
@@ -2264,7 +2338,9 @@ fn claim_initializer(env: &mut Environment, regs: &Regs, address: GuestUSize, is
         let lock = env.lock.clone();
         let depth = lock.release_all();
         let done = initializer.done.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = initializer.ready.wait_timeout_while(done, Duration::from_millis(100), |done| !*done);
+        let _ = initializer
+            .ready
+            .wait_timeout_while(done, Duration::from_millis(100), |done| !*done);
         lock.reacquire(depth);
         if env.exit_requested() {
             env.stop_with_report("Guest stopped during initialization", regs);
@@ -2281,9 +2357,10 @@ fn finish_initializer(env: &mut Environment, address: GuestUSize) {
 
 pub fn s_cxa_guard_acquire(env: &mut Environment, regs: &mut Regs) {
     let guard = regs.arg_int(0);
-    let acquired = guard != 0 && claim_initializer(env, regs, guard, || {
-        unsafe { AtomicU8::from_ptr(guard as *mut u8) }.load(Ordering::Acquire) != 0
-    });
+    let acquired = guard != 0
+        && claim_initializer(env, regs, guard, || {
+            unsafe { AtomicU8::from_ptr(guard as *mut u8) }.load(Ordering::Acquire) != 0
+        });
     regs.set_ret_bool(acquired);
 }
 
@@ -2390,9 +2467,13 @@ unsafe fn libcpp_string_construct(this: GuestUSize, bytes: &[u8], min_cap: usize
 }
 
 fn s_libcpp_string_grow_by(env: &mut Environment, regs: &mut Regs) {
-    let [this, old_capacity, extra_capacity, old_size, prefix, removed, inserted] =
-        [regs.x[0], regs.x[1], regs.x[2], regs.x[3], regs.x[4], regs.x[5], regs.x[6]];
-    let Some(suffix) = old_size.checked_sub(prefix).and_then(|n| n.checked_sub(removed)) else {
+    let [this, old_capacity, extra_capacity, old_size, prefix, removed, inserted] = [
+        regs.x[0], regs.x[1], regs.x[2], regs.x[3], regs.x[4], regs.x[5], regs.x[6],
+    ];
+    let Some(suffix) = old_size
+        .checked_sub(prefix)
+        .and_then(|n| n.checked_sub(removed))
+    else {
         env.stop_with_report("Invalid libc++ string replacement range", regs);
     };
     let Some(capacity) = old_capacity
@@ -2404,7 +2485,10 @@ fn s_libcpp_string_grow_by(env: &mut Environment, regs: &mut Regs) {
         env.stop_with_report("libc++ string capacity overflow", regs);
     };
     if old_size > old_capacity
-        || prefix.checked_add(inserted).and_then(|n| n.checked_add(suffix)).is_none_or(|n| n >= capacity)
+        || prefix
+            .checked_add(inserted)
+            .and_then(|n| n.checked_add(suffix))
+            .is_none_or(|n| n >= capacity)
     {
         env.stop_with_report("Invalid libc++ string growth size", regs);
     }
@@ -2752,7 +2836,11 @@ pub fn s_libcpp_string_find_pkc_mm(_env: &mut Environment, regs: &mut Regs) {
     let n = (regs.arg_int(3) as usize).min(16 * 1024 * 1024);
     let hay = unsafe { libcpp_string_read_bytes(this) };
     if n == 0 {
-        regs.set_ret_int(if pos <= hay.len() { pos as u64 } else { u64::MAX });
+        regs.set_ret_int(if pos <= hay.len() {
+            pos as u64
+        } else {
+            u64::MAX
+        });
         return;
     }
     if s_ptr >= 0x1000 && pos < hay.len() && n <= hay.len() {
@@ -2782,7 +2870,11 @@ fn str_search(kind: StrSearch, hay: &[u8], needle: &[u8], pos: usize, n_cap: usi
     match kind {
         StrSearch::Find => {
             if needle.is_empty() {
-                return if pos <= hay.len() { pos as u64 } else { u64::MAX };
+                return if pos <= hay.len() {
+                    pos as u64
+                } else {
+                    u64::MAX
+                };
             }
             if pos >= hay.len() || needle.len() > hay.len() {
                 return u64::MAX;
@@ -2889,7 +2981,12 @@ macro_rules! search_family {
     };
 }
 
-search_family!(StrSearch::Find, s_str_find_pkc_m, s_str_find_str_m, s_str_find_str_mm);
+search_family!(
+    StrSearch::Find,
+    s_str_find_pkc_m,
+    s_str_find_str_m,
+    s_str_find_str_mm
+);
 macro_rules! search_family_char {
     ($kind:expr, $c_m:ident) => {
         pub fn $c_m(_env: &mut Environment, regs: &mut Regs) {
@@ -2905,11 +3002,36 @@ search_family_char!(StrSearch::FirstOf, s_str_first_of_c_m);
 search_family_char!(StrSearch::LastOf, s_str_last_of_c_m);
 search_family_char!(StrSearch::FirstNotOf, s_str_first_not_of_c_m);
 search_family_char!(StrSearch::LastNotOf, s_str_last_not_of_c_m);
-search_family!(StrSearch::RFind, s_str_rfind_pkc_m, s_str_rfind_str_m, s_str_rfind_str_mm);
-search_family!(StrSearch::FirstOf, s_str_first_of_pkc_m, s_str_first_of_str_m, s_str_first_of_str_mm);
-search_family!(StrSearch::LastOf, s_str_last_of_pkc_m, s_str_last_of_str_m, s_str_last_of_str_mm);
-search_family!(StrSearch::FirstNotOf, s_str_first_not_of_pkc_m, s_str_first_not_of_str_m, s_str_first_not_of_str_mm);
-search_family!(StrSearch::LastNotOf, s_str_last_not_of_pkc_m, s_str_last_not_of_str_m, s_str_last_not_of_str_mm);
+search_family!(
+    StrSearch::RFind,
+    s_str_rfind_pkc_m,
+    s_str_rfind_str_m,
+    s_str_rfind_str_mm
+);
+search_family!(
+    StrSearch::FirstOf,
+    s_str_first_of_pkc_m,
+    s_str_first_of_str_m,
+    s_str_first_of_str_mm
+);
+search_family!(
+    StrSearch::LastOf,
+    s_str_last_of_pkc_m,
+    s_str_last_of_str_m,
+    s_str_last_of_str_mm
+);
+search_family!(
+    StrSearch::FirstNotOf,
+    s_str_first_not_of_pkc_m,
+    s_str_first_not_of_str_m,
+    s_str_first_not_of_str_mm
+);
+search_family!(
+    StrSearch::LastNotOf,
+    s_str_last_not_of_pkc_m,
+    s_str_last_not_of_str_m,
+    s_str_last_not_of_str_mm
+);
 
 /// `std::__1::basic_string<char>::substr(unsigned long, unsigned long) const`
 /// with the 1-arg spelling `substr(pos)` -> npos length. The result string
@@ -2921,7 +3043,11 @@ pub fn s_libcpp_string_substr_m(_env: &mut Environment, regs: &mut Regs) {
     let this = regs.arg_int(0);
     let pos = regs.arg_int(1) as usize;
     let hay = unsafe { libcpp_string_read_bytes(this) };
-    let bytes = if pos <= hay.len() { &hay[pos..] } else { &[][..] };
+    let bytes = if pos <= hay.len() {
+        &hay[pos..]
+    } else {
+        &[][..]
+    };
     let dst = if sret >= 0x10000 {
         sret
     } else {
@@ -3276,7 +3402,11 @@ pub fn s_libcpp_string_substr(_env: &mut Environment, regs: &mut Regs) {
     } else {
         &[][..]
     };
-    let dst = if sret >= 0x10000 { sret } else { guest_malloc(24).to_bits() };
+    let dst = if sret >= 0x10000 {
+        sret
+    } else {
+        guest_malloc(24).to_bits()
+    };
     unsafe { libcpp_string_construct(dst, slice, slice.len()) };
     regs.set_ret_int(dst);
 }
@@ -3320,7 +3450,11 @@ pub fn s_libcpp_to_string_signed(_env: &mut Environment, regs: &mut Regs) {
     let sret = regs.x[8];
     let val = regs.arg_i64(0);
     let s = val.to_string();
-    let dst = if sret >= 0x10000 { sret } else { guest_malloc(24).to_bits() };
+    let dst = if sret >= 0x10000 {
+        sret
+    } else {
+        guest_malloc(24).to_bits()
+    };
     unsafe { libcpp_string_construct(dst, s.as_bytes(), s.len()) };
     regs.set_ret_int(dst);
 }
@@ -3330,7 +3464,11 @@ pub fn s_libcpp_to_string_unsigned(_env: &mut Environment, regs: &mut Regs) {
     let sret = regs.x[8];
     let val = regs.arg_int(0);
     let s = val.to_string();
-    let dst = if sret >= 0x10000 { sret } else { guest_malloc(24).to_bits() };
+    let dst = if sret >= 0x10000 {
+        sret
+    } else {
+        guest_malloc(24).to_bits()
+    };
     unsafe { libcpp_string_construct(dst, s.as_bytes(), s.len()) };
     regs.set_ret_int(dst);
 }
@@ -3340,7 +3478,11 @@ pub fn s_libcpp_to_string_float(_env: &mut Environment, regs: &mut Regs) {
     let sret = regs.x[8];
     let val = regs.arg_f64(0);
     let s = format!("{val:.6}");
-    let dst = if sret >= 0x10000 { sret } else { guest_malloc(24).to_bits() };
+    let dst = if sret >= 0x10000 {
+        sret
+    } else {
+        guest_malloc(24).to_bits()
+    };
     unsafe { libcpp_string_construct(dst, s.as_bytes(), s.len()) };
     regs.set_ret_int(dst);
 }
@@ -3365,7 +3507,8 @@ pub fn s_libcpp_stod(_env: &mut Environment, regs: &mut Regs) {
 
 /// `std::__1::random_device::operator()()`
 pub fn s_libcpp_random_device_call(_env: &mut Environment, regs: &mut Regs) {
-    static RNG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0x1234_5678_9abc_def0);
+    static RNG: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0x1234_5678_9abc_def0);
     let mut x = RNG.fetch_add(0x9e37_79b9_7f4a_7c15, std::sync::atomic::Ordering::Relaxed);
     x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
@@ -3390,8 +3533,8 @@ const CODECVT_VTABLE: &[&str] = &[
     "i2d64_facet_keep_alive", // complete and deleting destructors
     "i2d64_facet_keep_alive",
     "i2d64_facet_keep_alive", // locale::facet::__on_zero_shared
-    "i2d64_codecvt_noconv", // do_out
-    "i2d64_codecvt_noconv", // do_in
+    "i2d64_codecvt_noconv",   // do_out
+    "i2d64_codecvt_noconv",   // do_in
     "i2d64_codecvt_unshift",
     "i2d64_codecvt_one", // do_encoding
     "i2d64_codecvt_one", // do_always_noconv
@@ -3557,7 +3700,11 @@ fn build_libcpp_object(
 ) -> (GuestUSize, GuestUSize) {
     let mut slots = Vec::with_capacity(vtable_symbols.len());
     for symbol in vtable_symbols {
-        let Some(stub) = env.dyld.lookup(symbol).and_then(|index| env.host_stub_for_index(index)) else {
+        let Some(stub) = env
+            .dyld
+            .lookup(symbol)
+            .and_then(|index| env.host_stub_for_index(index))
+        else {
             env.stop_with_report("Could not allocate libc++ vtable stubs", regs);
         };
         slots.push(stub);
@@ -3648,7 +3795,9 @@ fn s_runtime_error_destroy(_env: &mut Environment, regs: &mut Regs) {
         unsafe {
             let count = guest_read_u32(message - 8);
             if count == 0 {
-                guest_free(i2d64_core::mem::MutVoidPtr::from_bits(message - EXCEPTION_STRING_HEADER));
+                guest_free(i2d64_core::mem::MutVoidPtr::from_bits(
+                    message - EXCEPTION_STRING_HEADER,
+                ));
             } else {
                 guest_write_u32(message - 8, count - 1);
             }
@@ -3663,7 +3812,11 @@ fn s_runtime_error_delete(env: &mut Environment, regs: &mut Regs) {
 
 fn libcpp_error_category(env: &mut Environment, regs: &mut Regs, system: bool) -> GuestUSize {
     let dispatch = &crate::state(env).dispatch;
-    let cached = if system { dispatch.system_category } else { dispatch.generic_category };
+    let cached = if system {
+        dispatch.system_category
+    } else {
+        dispatch.generic_category
+    };
     if cached != 0 {
         return cached;
     }
@@ -3708,7 +3861,10 @@ fn s_error_code_message(env: &mut Environment, regs: &mut Regs) {
     args.x[0] = category;
     args.x[1] = value.into();
     if let Err(err) = abi::call_guest_function(env, method, &mut args, &[], 0) {
-        env.stop_with_report(&format!("libc++ error_category::message failed: {err}"), regs);
+        env.stop_with_report(
+            &format!("libc++ error_category::message failed: {err}"),
+            regs,
+        );
     }
 }
 
@@ -3789,7 +3945,10 @@ fn s_libcpp_use_facet(env: &mut Environment, regs: &mut Regs) {
         unsafe {
             guest_write_u64(facet + 16, table);
             for byte in 0..=255u8 {
-                guest_write_u32(table + u64::from(byte) * 4, crate::libc::darwin_ctype_flags(byte));
+                guest_write_u32(
+                    table + u64::from(byte) * 4,
+                    crate::libc::darwin_ctype_flags(byte),
+                );
             }
         }
     }
@@ -3882,7 +4041,11 @@ fn fp128_to_f64(bits: u128) -> f64 {
     } else {
         (1.0 + (frac as f64) / 2f64.powi(112)) * 2f64.powi((exp - 16383) as i32)
     };
-    if sign == 1 { -magnitude } else { magnitude }
+    if sign == 1 {
+        -magnitude
+    } else {
+        magnitude
+    }
 }
 
 fn f64_to_fp128(v: f64) -> u128 {
@@ -3891,9 +4054,7 @@ fn f64_to_fp128(v: f64) -> u128 {
     let exp = u128::from((bits >> 52) & 0x7ff);
     let frac = u128::from(bits & 0x000f_ffff_ffff_ffff);
     if exp == 0x7ff {
-        return (sign << 127)
-            | (0x7fffu128 << 112)
-            | if frac != 0 { 1u128 << 111 } else { 0 };
+        return (sign << 127) | (0x7fffu128 << 112) | if frac != 0 { 1u128 << 111 } else { 0 };
     }
     if exp == 0 {
         // Denormal `double` inputs do not occur in parsed numbers; signed
@@ -3925,7 +4086,11 @@ fn num_text_unsigned(v: u64, flags: u32) -> String {
         (
             if upper { d.to_ascii_uppercase() } else { d },
             if flags & FMT_SHOWBASE != 0 {
-                if upper { "0X" } else { "0x" }
+                if upper {
+                    "0X"
+                } else {
+                    "0x"
+                }
             } else {
                 ""
             },
@@ -3936,10 +4101,7 @@ fn num_text_unsigned(v: u64, flags: u32) -> String {
         if d == "0" {
             return "0".to_string();
         }
-        (
-            d,
-            if flags & FMT_SHOWBASE != 0 { "0" } else { "" },
-        )
+        (d, if flags & FMT_SHOWBASE != 0 { "0" } else { "" })
     } else {
         (format!("{v}"), "")
     };
@@ -4022,12 +4184,17 @@ fn num_put_finish(env: &mut Environment, regs: &mut Regs, body: &str) {
         if width <= len {
             body.to_string()
         } else {
-            let pad: String = std::iter::repeat(fill as char).take((width - len) as usize).collect();
+            let pad: String = std::iter::repeat(fill as char)
+                .take((width - len) as usize)
+                .collect();
             let adjust = flags & (FMT_INTERNAL | FMT_LEFT | FMT_RIGHT);
             if adjust == FMT_LEFT {
                 format!("{body}{pad}")
             } else if adjust == FMT_INTERNAL {
-                let mut split = usize::from(matches!(body.as_bytes().first().copied(), Some(b'+' | b'-')));
+                let mut split = usize::from(matches!(
+                    body.as_bytes().first().copied(),
+                    Some(b'+' | b'-')
+                ));
                 let rest = &body[split..];
                 if rest.starts_with("0x") || rest.starts_with("0X") {
                     split += 2;
@@ -4052,10 +4219,16 @@ fn put_bytes(env: &mut Environment, regs: &mut Regs, buffer: GuestUSize, bytes: 
     while count < bytes.len() {
         let current = unsafe { guest_read_u64(buffer + 48) }; // pptr()
         let end = unsafe { guest_read_u64(buffer + 56) }; // epptr()
-        let space = end.saturating_sub(current).min((bytes.len() - count) as u64);
+        let space = end
+            .saturating_sub(current)
+            .min((bytes.len() - count) as u64);
         if space != 0 {
             unsafe {
-                std::ptr::copy(bytes.as_ptr().add(count), current as *mut u8, space as usize);
+                std::ptr::copy(
+                    bytes.as_ptr().add(count),
+                    current as *mut u8,
+                    space as usize,
+                );
                 guest_write_u64(buffer + 48, current + space);
             }
             count += space as usize;
@@ -4171,7 +4344,10 @@ fn collect_int(
         if c.to_digit(radix).is_some() {
             text.push(c);
             seen_digit = true;
-        } else if radix == 16 && matches!(text.as_str(), "0" | "+0" | "-0") && matches!(c, 'x' | 'X') {
+        } else if radix == 16
+            && matches!(text.as_str(), "0" | "+0" | "-0")
+            && matches!(c, 'x' | 'X')
+        {
             text.push(c);
             seen_digit = false;
         } else {
@@ -4277,7 +4453,9 @@ fn parse_int(text: &str, radix: u32) -> Option<u64> {
         (false, text.strip_prefix('+').unwrap_or(text))
     };
     let rest = if radix == 16 {
-        rest.strip_prefix("0x").or_else(|| rest.strip_prefix("0X")).unwrap_or(rest)
+        rest.strip_prefix("0x")
+            .or_else(|| rest.strip_prefix("0X"))
+            .unwrap_or(rest)
     } else {
         rest
     };
@@ -4296,7 +4474,12 @@ fn parse_float(text: &str) -> Option<f64> {
         return Some(v);
     }
     // Rust rejects "1.e5"; std accepts it. Insert the missing fraction digit.
-    if let Some(fixed) = text.replace(".e", ".0e").replace(".E", ".0E").parse::<f64>().ok() {
+    if let Some(fixed) = text
+        .replace(".e", ".0e")
+        .replace(".E", ".0E")
+        .parse::<f64>()
+        .ok()
+    {
         return Some(fixed);
     }
     None
@@ -4307,7 +4490,11 @@ fn parse_float(text: &str) -> Option<f64> {
 fn num_get_finish(regs: &mut Regs, ok: bool, eof: bool, err_cell: GuestUSize) {
     let buffer = regs.x[1];
     let err = if ok {
-        if eof { IOS_EOFBIT } else { 0 }
+        if eof {
+            IOS_EOFBIT
+        } else {
+            0
+        }
     } else {
         IOS_FAIL | if eof { IOS_EOFBIT } else { 0 }
     };
@@ -4329,7 +4516,13 @@ fn s_num_get_bool(env: &mut Environment, regs: &mut Regs) {
             (None, eof)
         }
     } else {
-        let radix = if flags & FMT_HEX != 0 { 16 } else if flags & FMT_OCT != 0 { 8 } else { 10 };
+        let radix = if flags & FMT_HEX != 0 {
+            16
+        } else if flags & FMT_OCT != 0 {
+            8
+        } else {
+            10
+        };
         let (text, eof) = collect_int(env, regs, buffer, radix);
         (parse_int(&text, radix).map(|v| v != 0), eof)
     };
@@ -4361,10 +4554,26 @@ macro_rules! num_get_int_stubs {
     };
 }
 
-num_get_int_stubs!(s_num_get_i64, |dst, v| unsafe { guest_write_u64(dst, v) }, u64::MAX);
-num_get_int_stubs!(s_num_get_u64, |dst, v| unsafe { guest_write_u64(dst, v) }, u64::MAX);
-num_get_int_stubs!(s_num_get_u32, |dst, v| unsafe { guest_write_u32(dst, v as u32) }, u64::from(u32::MAX));
-num_get_int_stubs!(s_num_get_u16, |dst, v| unsafe { (dst as *mut u16).write(v as u16) }, u64::from(u16::MAX));
+num_get_int_stubs!(
+    s_num_get_i64,
+    |dst, v| unsafe { guest_write_u64(dst, v) },
+    u64::MAX
+);
+num_get_int_stubs!(
+    s_num_get_u64,
+    |dst, v| unsafe { guest_write_u64(dst, v) },
+    u64::MAX
+);
+num_get_int_stubs!(
+    s_num_get_u32,
+    |dst, v| unsafe { guest_write_u32(dst, v as u32) },
+    u64::from(u32::MAX)
+);
+num_get_int_stubs!(
+    s_num_get_u16,
+    |dst, v| unsafe { (dst as *mut u16).write(v as u16) },
+    u64::from(u16::MAX)
+);
 
 macro_rules! num_get_float_stubs {
     ($name:ident, $store:expr) => {
@@ -4380,7 +4589,9 @@ macro_rules! num_get_float_stubs {
     };
 }
 
-num_get_float_stubs!(s_num_get_f64, |dst, v: f64| unsafe { guest_write_u64(dst, v.to_bits()) });
+num_get_float_stubs!(s_num_get_f64, |dst, v: f64| unsafe {
+    guest_write_u64(dst, v.to_bits())
+});
 num_get_float_stubs!(s_num_get_f32, |dst, v: f64| unsafe {
     guest_write_u32(dst, (v as f32).to_bits())
 });
@@ -4415,7 +4626,11 @@ fn s_num_get_ptr(env: &mut Environment, regs: &mut Regs) {
 
 fn sret_string(regs: &mut Regs, text: &str) {
     let sret = regs.x[8];
-    let dst = if sret >= 0x10000 { sret } else { guest_malloc(24).to_bits() };
+    let dst = if sret >= 0x10000 {
+        sret
+    } else {
+        guest_malloc(24).to_bits()
+    };
     unsafe {
         // sret storage starts uninitialized; normalize before rewriting.
         crate::guest_zero(dst, 24);
@@ -4517,8 +4732,6 @@ const IOS_END_AND_FAIL: u32 = 2 | IOS_FAIL;
 const STREAM_CURRENT: u64 = 24;
 const STREAM_END: u64 = 32;
 
-
-
 /// `basic_string::replace(pos, len, ...)` — splice bytes back in.
 fn string_replace_impl(env: &mut Environment, regs: &mut Regs, replacement: Vec<u8>) {
     let this = regs.x[0];
@@ -4551,7 +4764,9 @@ fn s_string_replace_mmstrmm(env: &mut Environment, regs: &mut Regs) {
 }
 
 fn s_string_replace_mmpkc(env: &mut Environment, regs: &mut Regs) {
-    let rep = crate::guest_cstring(env, regs.x[3]).unwrap_or_default().into_bytes();
+    let rep = crate::guest_cstring(env, regs.x[3])
+        .unwrap_or_default()
+        .into_bytes();
     string_replace_impl(env, regs, rep);
 }
 
@@ -4596,7 +4811,6 @@ fn s_string_resize_n(env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(this);
 }
 
-
 // ---- std::string family: replace/swap, operator+/-=/comparisons,
 //      to_string / stoi — including a mangled-name *family resolver*
 //      (`family_resolve`) that maps whole classes of future manglings onto
@@ -4613,7 +4827,9 @@ enum StrArgKind {
 fn read_str_arg(env: &mut Environment, kind: StrArgKind, value: u64) -> Vec<u8> {
     match kind {
         StrArgKind::Str => unsafe { libcpp_string_read_bytes(value) },
-        StrArgKind::CStr => crate::guest_cstring(env, value).unwrap_or_default().into_bytes(),
+        StrArgKind::CStr => crate::guest_cstring(env, value)
+            .unwrap_or_default()
+            .into_bytes(),
         StrArgKind::Char => vec![value as u8],
     }
 }
@@ -4628,17 +4844,23 @@ fn s_string_plus_impl(env: &mut Environment, regs: &mut Regs, ka: StrArgKind, kb
     regs.set_ret_int(sret);
 }
 
-fn s_string_cmp_impl(env: &mut Environment, regs: &mut Regs, ka: StrArgKind, kb: StrArgKind, op: u8) {
+fn s_string_cmp_impl(
+    env: &mut Environment,
+    regs: &mut Regs,
+    ka: StrArgKind,
+    kb: StrArgKind,
+    op: u8,
+) {
     let a = read_str_arg(env, ka, regs.x[0]);
     let b = read_str_arg(env, kb, regs.x[1]);
     let ord = a.as_slice().cmp(b.as_slice());
     let v = match op {
-        0 => ord.is_eq(),          // eq
-        1 => ord.is_ne(),          // ne
-        2 => ord.is_lt(),          // lt
-        3 => ord.is_le(),          // le
-        4 => ord.is_gt(),          // gt
-        _ => ord.is_ge(),          // ge
+        0 => ord.is_eq(), // eq
+        1 => ord.is_ne(), // ne
+        2 => ord.is_lt(), // lt
+        3 => ord.is_le(), // le
+        4 => ord.is_gt(), // gt
+        _ => ord.is_ge(), // ge
     };
     regs.set_ret_int(v as u64);
 }
@@ -4854,8 +5076,7 @@ fn parse_str_params(tail: &str) -> Option<Vec<StrArgKind>> {
 
 const STR_PLUS_PREFIX: &str =
     "ZNSt3__1plIcNS_11char_traitsIcEENS_9allocatorIcEEEENS_12basic_stringIT_T0_T1_EE";
-const STR_PLE_PREFIX: &str =
-    "ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEpLE";
+const STR_PLE_PREFIX: &str = "ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEpLE";
 const STR_CMP_PREFIXES: [(&str, usize); 6] = [
     ("ZNSt3__1eqIcNS_11char_traitsIcEENS_9allocatorIcEEE", 0),
     ("ZNSt3__1neIcNS_11char_traitsIcEENS_9allocatorIcEEE", 1),
@@ -4964,7 +5185,10 @@ fn parse_number(input: &str, base: u32, float: bool) -> (usize, f64, i64, u64) {
     if float {
         let mut j = i;
         while j < b.len()
-            && (b[j].is_ascii_digit() || b[j] == b'.' || b[j] == b'e' || b[j] == b'E'
+            && (b[j].is_ascii_digit()
+                || b[j] == b'.'
+                || b[j] == b'e'
+                || b[j] == b'E'
                 || ((b[j] == b'+' || b[j] == b'-') && (b[j - 1] == b'e' || b[j - 1] == b'E')))
         {
             j += 1;
@@ -5098,7 +5322,6 @@ pub fn family_resolve(name: &str) -> Option<i2d64_core::abi::HostFn> {
     None
 }
 
-
 // ---- basic_ostream operators -------------------------------------------
 //
 // `basic_ostream` has no storage of its own: the virtual base `basic_ios`
@@ -5144,10 +5367,9 @@ fn ostream_resolve(env: &mut Environment, ostream: u64) -> (u64, u64) {
 fn ostream_write(env: &mut Environment, regs: &Regs, ostream: u64, text: &[u8]) {
     let (ios, buffer) = ostream_resolve(env, ostream);
     let (flags, width) = if ios != 0 {
-        (
-            unsafe { guest_read_u32(ios + IOS_FMTFLAGS) },
-            unsafe { guest_read_u64(ios + IOS_WIDTH) },
-        )
+        (unsafe { guest_read_u32(ios + IOS_FMTFLAGS) }, unsafe {
+            guest_read_u64(ios + IOS_WIDTH)
+        })
     } else {
         (0, 0)
     };
@@ -5212,15 +5434,18 @@ fn fmt_int(value: i128, signed: bool, flags: u32) -> String {
         value as u128
     };
     let (radix, prefix) = if flags & IOS_HEX != 0 {
-        (16, if flags & IOS_SHOWBASE != 0 {
-            if flags & IOS_UPPERCASE != 0 {
-                "0X"
+        (
+            16,
+            if flags & IOS_SHOWBASE != 0 {
+                if flags & IOS_UPPERCASE != 0 {
+                    "0X"
+                } else {
+                    "0x"
+                }
             } else {
-                "0x"
-            }
-        } else {
-            ""
-        })
+                ""
+            },
+        )
     } else if flags & IOS_OCT != 0 {
         (8, if flags & IOS_SHOWBASE != 0 { "0" } else { "" })
     } else {
@@ -5285,10 +5510,9 @@ fn fmt_float(value: f64, precision: u64, flags: u32) -> String {
 fn ostream_fmt_float(env: &mut Environment, regs: &Regs, ostream: u64, value: f64) {
     let (ios, _) = ostream_resolve(env, ostream);
     let (flags, precision) = if ios != 0 {
-        (
-            unsafe { guest_read_u32(ios + IOS_FMTFLAGS) },
-            unsafe { guest_read_u64(ios + IOS_PRECISION) },
-        )
+        (unsafe { guest_read_u32(ios + IOS_FMTFLAGS) }, unsafe {
+            guest_read_u64(ios + IOS_PRECISION)
+        })
     } else {
         (IOS_DEC, 6)
     };
@@ -5423,7 +5647,11 @@ fn s_libcpp_ostream_put(env: &mut Environment, regs: &mut Regs) {
 }
 
 fn s_libcpp_ostream_write(env: &mut Environment, regs: &mut Regs) {
-    let (ostream, src, len) = (regs.x[0], regs.x[1], regs.arg_i64(2).clamp(0, 1 << 20) as usize);
+    let (ostream, src, len) = (
+        regs.x[0],
+        regs.x[1],
+        regs.arg_i64(2).clamp(0, 1 << 20) as usize,
+    );
     let bytes = unsafe { std::slice::from_raw_parts(src as *const u8, len) };
     ostream_write(env, regs, ostream, bytes);
     regs.set_ret_int(ostream);
@@ -5465,7 +5693,10 @@ fn clear_ios_state(env: &mut Environment, regs: &Regs, ios: u64, state: u32) {
     unsafe {
         guest_write_u32(ios + IOS_STATE, state);
         if guest_read_u32(ios + IOS_EXCEPTIONS) & state != 0 {
-            env.stop_with_report("libc++ ios_base state triggered an enabled stream exception", regs);
+            env.stop_with_report(
+                "libc++ ios_base state triggered an enabled stream exception",
+                regs,
+            );
         }
     }
 }
@@ -5492,7 +5723,10 @@ fn call_streambuf(env: &mut Environment, regs: &Regs, buffer: u64, slot: u64, ar
     callback.x[1] = arg;
     let stack_top = env.threads.current_stack_top();
     if let Err(err) = abi::call_guest_function(env, func, &mut callback, &[], stack_top) {
-        env.stop_with_report(&format!("libc++ streambuf character read failed: {err}"), regs);
+        env.stop_with_report(
+            &format!("libc++ streambuf character read failed: {err}"),
+            regs,
+        );
     }
     callback.x[0] as i32
 }
@@ -5523,7 +5757,11 @@ fn s_streambuf_xsgetn(env: &mut Environment, regs: &mut Regs) {
         let available = end.saturating_sub(current).min(limit - count);
         if available != 0 {
             unsafe {
-                std::ptr::copy(current as *const u8, (output + count) as *mut u8, available as usize);
+                std::ptr::copy(
+                    current as *const u8,
+                    (output + count) as *mut u8,
+                    available as usize,
+                );
                 guest_write_u64(buffer + STREAM_CURRENT, current + available);
             }
             count += available;
@@ -5548,13 +5786,18 @@ fn s_streambuf_xsputn(env: &mut Environment, regs: &mut Regs) {
         let space = end.saturating_sub(current).min(limit - count);
         if space != 0 {
             unsafe {
-                std::ptr::copy((input + count) as *const u8, current as *mut u8, space as usize);
+                std::ptr::copy(
+                    (input + count) as *const u8,
+                    current as *mut u8,
+                    space as usize,
+                );
                 guest_write_u64(buffer + 48, current + space);
             }
             count += space;
         } else {
             let value = unsafe { *((input + count) as *const u8) };
-            if call_streambuf(env, regs, buffer, 13, value.into()) < 0 { // overflow
+            if call_streambuf(env, regs, buffer, 13, value.into()) < 0 {
+                // overflow
                 break;
             }
             count += 1;
@@ -5623,7 +5866,8 @@ fn s_istream_sentry(env: &mut Environment, regs: &mut Regs) {
             }
             if current < end {
                 unsafe { guest_write_u64(buffer + STREAM_CURRENT, current + 1) };
-            } else if call_streambuf(env, regs, buffer, 10, 0) < 0 { // uflow
+            } else if call_streambuf(env, regs, buffer, 10, 0) < 0 {
+                // uflow
                 clear_ios_state(env, regs, ios, IOS_END_AND_FAIL);
                 ok = false;
                 break;
@@ -5654,7 +5898,12 @@ fn istream_extract(env: &mut Environment, regs: &mut Regs, get_number: HostFn) {
     input.x[7] = regs.x[1];
     get_number(env, &mut input);
     if error != 0 {
-        clear_ios_state(env, regs, ios, unsafe { guest_read_u32(ios + IOS_STATE) } | error);
+        clear_ios_state(
+            env,
+            regs,
+            ios,
+            unsafe { guest_read_u32(ios + IOS_STATE) } | error,
+        );
     }
 }
 
@@ -6814,10 +7063,16 @@ pub fn init(env: &mut Environment) {
         // Facet `locale::id` objects need distinct addresses: use_facet
         // dispatches on the id value, so aliased ids would return the
         // wrong facet.
-        for sym in [NUMPUT_CHAR_ID, "__ZNSt3__17num_putIcNS_19ostreambuf_iteratorIcNS_11char_traitsIcEEEEE2idE"] {
+        for sym in [
+            NUMPUT_CHAR_ID,
+            "__ZNSt3__17num_putIcNS_19ostreambuf_iteratorIcNS_11char_traitsIcEEEEE2idE",
+        ] {
             env.register_hle_variable(sym, cpp_globals + 144);
         }
-        for sym in [NUMGET_CHAR_ID, "__ZNSt3__17num_getIcNS_19istreambuf_iteratorIcNS_11char_traitsIcEEEEE2idE"] {
+        for sym in [
+            NUMGET_CHAR_ID,
+            "__ZNSt3__17num_getIcNS_19istreambuf_iteratorIcNS_11char_traitsIcEEEEE2idE",
+        ] {
             env.register_hle_variable(sym, cpp_globals + 176);
         }
         for sym in [NUMPUNCT_CHAR_ID, "__ZNSt3__18numpunctIcE2idE"] {
@@ -6891,7 +7146,10 @@ mod gcd_queue_tests {
         regs.x[0] = queue;
         s_dispatch_queue_get_label(&mut env, &mut regs);
         let first = regs.x[0];
-        assert_eq!(unsafe { guest_string(first) }.as_deref(), Some("com.example.work"));
+        assert_eq!(
+            unsafe { guest_string(first) }.as_deref(),
+            Some("com.example.work")
+        );
 
         // The label pointer handed out for a queue stays stable.
         regs.x[0] = queue;
@@ -7108,7 +7366,12 @@ mod facet_tests {
         let mut ios = [0u64; 8];
         let ios_addr = ios.as_mut_ptr() as u64;
         // hex | showbase | uppercase
-        unsafe { guest_write_u32(ios_addr + IOS_FMTFLAGS, FMT_HEX | FMT_SHOWBASE | FMT_UPPERCASE) };
+        unsafe {
+            guest_write_u32(
+                ios_addr + IOS_FMTFLAGS,
+                FMT_HEX | FMT_SHOWBASE | FMT_UPPERCASE,
+            )
+        };
         let mut regs = Regs::new();
         regs.x[1] = sbuf_addr;
         regs.x[3] = ios_addr;
@@ -7155,8 +7418,11 @@ mod facet_tests {
         s_num_get_i64(&mut env, &mut regs);
         assert_eq!(dst, (-1234i64) as u64);
         assert_eq!(err, 0); // goodbit
-        // The 'x' terminator stays in the get area for the next extraction.
-        assert_eq!(unsafe { guest_read_u64(sbuf_addr + 24) }, input.as_ptr() as u64 + 7);
+                            // The 'x' terminator stays in the get area for the next extraction.
+        assert_eq!(
+            unsafe { guest_read_u64(sbuf_addr + 24) },
+            input.as_ptr() as u64 + 7
+        );
         // Returned iterator keeps the streambuf and is not exhausted.
         assert_eq!(regs.x[0], sbuf_addr);
         assert_eq!(regs.x[1], 0);
@@ -7432,7 +7698,7 @@ mod ostream_tests {
         regs.x[1] = 42;
         s_libcpp_ostream_ls_j(&mut env, &mut regs);
         assert_eq!(out_text(out, 64), b"    0x2a"); // width 8: 4 spaces + "0x2a"
-        // width is consumed after one insertion
+                                                    // width is consumed after one insertion
         assert_eq!(unsafe { guest_read_u64(ios + IOS_WIDTH) }, 0);
     }
 
@@ -7689,7 +7955,10 @@ mod string_family_tests {
         assert!(family_resolve(eq_form).is_some());
         let tostr = "_ZNSt3__19to_stringEd";
         assert!(family_resolve(tostr).is_some());
-        assert!(family_resolve("_ZNSt3__15stollERKNS_12basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEEEPmi").is_some());
+        assert!(family_resolve(
+            "_ZNSt3__15stollERKNS_12basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEEEPmi"
+        )
+        .is_some());
     }
 }
 
@@ -7936,7 +8205,10 @@ mod thread_struct_tests {
         let mut regs = Regs::new();
         s_libcpp_thread_local_data(&mut env, &mut regs);
         let slot = regs.x[0];
-        assert!(slot >= 0x10000, "slot must be a guest address, got {slot:#x}");
+        assert!(
+            slot >= 0x10000,
+            "slot must be a guest address, got {slot:#x}"
+        );
         assert_eq!(unsafe { crate::guest_read_u64(slot) }, 0);
         unsafe { crate::guest_write_u64(slot, 0x1234_0000) };
         assert_eq!(unsafe { crate::guest_read_u64(slot) }, 0x1234_0000);
@@ -7951,7 +8223,10 @@ mod thread_struct_tests {
         // cell, so thread_local state can never alias across threads.
         let handle_a = pthread_handle(&mut env);
         let slot_a = thread_local_slots().lock().unwrap()[&handle_a];
-        thread_local_slots().lock().unwrap().insert(0x7000_0555, 0x6677_0000);
+        thread_local_slots()
+            .lock()
+            .unwrap()
+            .insert(0x7000_0555, 0x6677_0000);
         let slot_b = thread_local_slots().lock().unwrap()[&0x7000_0555];
         assert_ne!(slot_a, slot_b);
     }
@@ -7981,7 +8256,15 @@ mod thread_struct_tests {
             regs.x[2] = 0x4000 + i;
             s_libcpp_thread_struct_push_back(&mut env, &mut regs);
         }
-        assert_eq!(thread_struct_lists().lock().unwrap().get(&this).unwrap().len(), 3);
+        assert_eq!(
+            thread_struct_lists()
+                .lock()
+                .unwrap()
+                .get(&this)
+                .unwrap()
+                .len(),
+            3
+        );
 
         // dtor drains the list (and runs entries - dummy fns are unmapped
         // so the calls fail softly; the bookkeeping must still clear).

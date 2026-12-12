@@ -114,7 +114,13 @@ impl DisplayBuffer {
     }
 
     #[cfg(target_os = "android")]
-    pub(super) fn publish_gles(&mut self, width: u32, height: u32, pixels: &mut Vec<u8>, draws: u64) {
+    pub(super) fn publish_gles(
+        &mut self,
+        width: u32,
+        height: u32,
+        pixels: &mut Vec<u8>,
+        draws: u64,
+    ) {
         self.width = width;
         self.height = height;
         std::mem::swap(&mut self.rgba, pixels);
@@ -163,7 +169,8 @@ impl DisplayBuffer {
                     self.rgba[idx..idx + 4].copy_from_slice(&color);
                 } else {
                     let inv = 255 - alpha;
-                    self.rgba[idx] = ((color[0] as u32 * alpha + self.rgba[idx] as u32 * inv) / 255) as u8;
+                    self.rgba[idx] =
+                        ((color[0] as u32 * alpha + self.rgba[idx] as u32 * inv) / 255) as u8;
                     self.rgba[idx + 1] =
                         ((color[1] as u32 * alpha + self.rgba[idx + 1] as u32 * inv) / 255) as u8;
                     self.rgba[idx + 2] =
@@ -235,13 +242,7 @@ impl DisplayBuffer {
             for (row, &bits) in glyph.iter().enumerate() {
                 for col in 0..5 {
                     if (bits >> (4 - col)) & 1 != 0 {
-                        self.fill_rect(
-                            x + (col as i32) * s,
-                            y + (row as i32) * s,
-                            s,
-                            s,
-                            color,
-                        );
+                        self.fill_rect(x + (col as i32) * s, y + (row as i32) * s, s, s, color);
                     }
                 }
             }
@@ -288,8 +289,10 @@ impl DisplayBuffer {
             let row_off = (py * fb_w) as usize;
             for px in min_x..=max_x {
                 let fx = px as f32 + 0.5;
-                let w0 = ((v1[1] - v2[1]) * (fx - v2[0]) + (v2[0] - v1[0]) * (fy - v2[1])) * inv_denom;
-                let w1 = ((v2[1] - v0[1]) * (fx - v2[0]) + (v0[0] - v2[0]) * (fy - v2[1])) * inv_denom;
+                let w0 =
+                    ((v1[1] - v2[1]) * (fx - v2[0]) + (v2[0] - v1[0]) * (fy - v2[1])) * inv_denom;
+                let w1 =
+                    ((v2[1] - v0[1]) * (fx - v2[0]) + (v0[0] - v2[0]) * (fy - v2[1])) * inv_denom;
                 let w2 = 1.0 - w0 - w1;
                 if w0 < -0.001 || w1 < -0.001 || w2 < -0.001 {
                     continue;
@@ -299,7 +302,10 @@ impl DisplayBuffer {
                 let mut b = (w0 * v0[6] + w1 * v1[6] + w2 * v2[6]).clamp(0.0, 255.0) as u32;
                 let mut a = (w0 * v0[7] + w1 * v1[7] + w2 * v2[7]).clamp(0.0, 255.0) as u32;
                 if let Some(t) = tex {
-                    if t.width > 0 && t.height > 0 && t.rgba.len() >= (t.width * t.height * 4) as usize {
+                    if t.width > 0
+                        && t.height > 0
+                        && t.rgba.len() >= (t.width * t.height * 4) as usize
+                    {
                         let u = (w0 * v0[2] + w1 * v1[2] + w2 * v2[2]).rem_euclid(1.0);
                         let v = (w0 * v0[3] + w1 * v1[3] + w2 * v2[3]).rem_euclid(1.0);
                         let tx = ((u * t.width as f32) as u32).min(t.width - 1);
@@ -364,8 +370,7 @@ impl VulkanBridgeInfo {
                 let mut handle =
                     libc::dlopen(b"libvulkan.so\0".as_ptr() as *const _, libc::RTLD_NOW);
                 if handle.is_null() {
-                    handle =
-                        libc::dlopen(b"libvulkan.so.1\0".as_ptr() as *const _, libc::RTLD_NOW);
+                    handle = libc::dlopen(b"libvulkan.so.1\0".as_ptr() as *const _, libc::RTLD_NOW);
                 }
                 if handle.is_null() {
                     return Self {
@@ -375,16 +380,11 @@ impl VulkanBridgeInfo {
                     };
                 }
 
-                let create_sym =
-                    libc::dlsym(handle, b"vkCreateInstance\0".as_ptr() as *const _);
-                let enum_sym = libc::dlsym(
-                    handle,
-                    b"vkEnumeratePhysicalDevices\0".as_ptr() as *const _,
-                );
-                let dev_sym =
-                    libc::dlsym(handle, b"vkCreateDevice\0".as_ptr() as *const _);
-                let queue_sym =
-                    libc::dlsym(handle, b"vkQueueSubmit\0".as_ptr() as *const _);
+                let create_sym = libc::dlsym(handle, b"vkCreateInstance\0".as_ptr() as *const _);
+                let enum_sym =
+                    libc::dlsym(handle, b"vkEnumeratePhysicalDevices\0".as_ptr() as *const _);
+                let dev_sym = libc::dlsym(handle, b"vkCreateDevice\0".as_ptr() as *const _);
+                let queue_sym = libc::dlsym(handle, b"vkQueueSubmit\0".as_ptr() as *const _);
 
                 if create_sym.is_null()
                     || enum_sym.is_null()
@@ -398,10 +398,8 @@ impl VulkanBridgeInfo {
                     };
                 }
 
-                let ver_sym = libc::dlsym(
-                    handle,
-                    b"vkEnumerateInstanceVersion\0".as_ptr() as *const _,
-                );
+                let ver_sym =
+                    libc::dlsym(handle, b"vkEnumerateInstanceVersion\0".as_ptr() as *const _);
                 let api_ver: u32 = if !ver_sym.is_null() {
                     0x0040_1000
                 } else {
@@ -788,8 +786,11 @@ pub fn preload_bundle_splash_screens(app_dir: &std::path::Path) -> Vec<GuestText
     let mut icon_candidates: Vec<std::path::PathBuf> = Vec::new();
 
     if let Ok(rd) = std::fs::read_dir(app_dir) {
-        let mut entries: Vec<std::path::PathBuf> =
-            rd.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
+        let mut entries: Vec<std::path::PathBuf> = rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_file())
+            .collect();
         entries.sort_by(|a, b| {
             let an = a.file_name().and_then(|s| s.to_str()).unwrap_or("");
             let bn = b.file_name().and_then(|s| s.to_str()).unwrap_or("");
@@ -803,7 +804,8 @@ pub fn preload_bundle_splash_screens(app_dir: &std::path::Path) -> Vec<GuestText
                 continue;
             };
             let lower = name.to_ascii_lowercase();
-            let is_img = lower.ends_with(".png") || lower.ends_with(".jpg") || lower.ends_with(".jpeg");
+            let is_img =
+                lower.ends_with(".png") || lower.ends_with(".jpg") || lower.ends_with(".jpeg");
             if !is_img {
                 continue;
             }
@@ -939,14 +941,24 @@ fn hm_mtldevice_false(_env: &mut Environment, regs: &mut Regs, _recv: GuestUSize
     regs.set_ret_int(0);
 }
 
-fn hm_mtldevice_max_threads(_env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
+fn hm_mtldevice_max_threads(
+    _env: &mut Environment,
+    regs: &mut Regs,
+    _recv: GuestUSize,
+    _sel: &str,
+) {
     // MTLSize { width=1024, height=1024, depth=64 } in x0, x1, x2
     regs.x[0] = 1024;
     regs.x[1] = 1024;
     regs.x[2] = 64;
 }
 
-fn hm_mtldevice_working_set(_env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
+fn hm_mtldevice_working_set(
+    _env: &mut Environment,
+    regs: &mut Regs,
+    _recv: GuestUSize,
+    _sel: &str,
+) {
     regs.set_ret_int(4 * 1024 * 1024 * 1024);
 }
 
@@ -1132,7 +1144,9 @@ fn hm_mtldevice_new_pso(env: &mut Environment, regs: &mut Regs, _recv: GuestUSiz
     if err_out != 0 {
         unsafe { guest_write_u64(err_out, 0) };
     }
-    let pso = crate::state(env).objc.alloc_object("MTLRenderPipelineState");
+    let pso = crate::state(env)
+        .objc
+        .alloc_object("MTLRenderPipelineState");
     regs.set_ret_int(pso);
 }
 
@@ -1152,7 +1166,9 @@ fn hm_mtlqueue_cmdbuf(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize,
 }
 
 fn hm_mtlpassdesc_new(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
-    let desc = crate::state(env).objc.alloc_object("MTLRenderPassDescriptor");
+    let desc = crate::state(env)
+        .objc
+        .alloc_object("MTLRenderPassDescriptor");
     let color_arr = crate::state(env)
         .objc
         .alloc_object("MTLRenderPassColorAttachmentDescriptorArray");
@@ -1266,7 +1282,9 @@ fn hm_mtlcmdbuf_present(env: &mut Environment, regs: &mut Regs, recv: GuestUSize
     let state = crate::state(env);
     state.graphics.draw_calls += 1;
     if let Some(command_buffer) = state.objc.objects.get_mut(&recv) {
-        command_buffer.props.insert("scheduledPresent".to_string(), 1);
+        command_buffer
+            .props
+            .insert("scheduledPresent".to_string(), 1);
     }
     regs.set_ret_int(0);
 }
@@ -1313,12 +1331,16 @@ fn hm_cametallayer_next_drawable(
     if let Some(o) = crate::state(env).objc.objects.get_mut(&drawable) {
         o.props.insert("texture".to_string(), tex);
     }
-    crate::state(env).graphics.textures.entry(tex).or_insert_with(|| GuestTexture {
-        width: w,
-        height: h,
-        pixel_format: 80,
-        rgba: vec![0u8; (w * h * 4) as usize],
-    });
+    crate::state(env)
+        .graphics
+        .textures
+        .entry(tex)
+        .or_insert_with(|| GuestTexture {
+            width: w,
+            height: h,
+            pixel_format: 80,
+            rgba: vec![0u8; (w * h * 4) as usize],
+        });
     regs.set_ret_int(drawable);
 }
 
@@ -1354,7 +1376,10 @@ fn hm_eaglcontext_init(env: &mut Environment, regs: &mut Regs, recv: GuestUSize,
             }
             crate::android_gles::Context::log_egl_failure("context creation");
         }
-        if graphics.android_gles.contains_key(&graphics.current_eagl_ctx) {
+        if graphics
+            .android_gles
+            .contains_key(&graphics.current_eagl_ctx)
+        {
             regs.set_ret_int(recv);
             return;
         }
@@ -1367,7 +1392,12 @@ fn hm_eaglcontext_init(env: &mut Environment, regs: &mut Regs, recv: GuestUSize,
     regs.set_ret_int(recv);
 }
 
-fn hm_eaglcontext_set_current(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
+fn hm_eaglcontext_set_current(
+    env: &mut Environment,
+    regs: &mut Regs,
+    _recv: GuestUSize,
+    _sel: &str,
+) {
     let ctx = regs.x[2];
     let graphics = &mut crate::state(env).graphics;
     #[cfg(target_os = "android")]
@@ -1419,12 +1449,19 @@ fn hm_eaglcontext_storage(_env: &mut Environment, regs: &mut Regs, _recv: GuestU
     #[cfg(target_os = "android")]
     {
         let device_scale = screen_scale(_env);
+        let render_scale = _env.settings.render_scale.clamp(0.25, 4.0);
         let state = crate::state(_env);
-        let scale = state.objc.objects.get(&regs.x[3])
+        // The render scale scales the UIKit framebuffer (the EAGL
+        // drawable), not the reported screen scale.
+        let scale = state
+            .objc
+            .objects
+            .get(&regs.x[3])
             .and_then(|layer| layer.props.get("contentScaleFactor"))
             .map(|&bits| f64::from_bits(bits))
             .filter(|scale| scale.is_finite() && *scale > 0.0)
-            .unwrap_or(device_scale);
+            .unwrap_or(device_scale)
+            * render_scale;
         let graphics = &mut state.graphics;
         if let Some(context) = graphics.android_gles.get_mut(&_recv) {
             let stored = graphics.current_eagl_ctx == _recv
@@ -1641,8 +1678,8 @@ pub fn s_glTexImage2D(env: &mut Environment, regs: &mut Regs) {
     let bound = crate::state(env).graphics.bound_gl_tex;
     if bound != 0 {
         let len = (w * h * 4) as usize;
-        let rgba = decode_gl_pixels(env, pixels_ptr, w, h, format, ty)
-            .unwrap_or_else(|| vec![0u8; len]);
+        let rgba =
+            decode_gl_pixels(env, pixels_ptr, w, h, format, ty).unwrap_or_else(|| vec![0u8; len]);
         crate::state(env).graphics.gl_textures.insert(
             bound,
             GuestTexture {
@@ -1730,11 +1767,12 @@ pub fn s_glBufferData(env: &mut Environment, regs: &mut Regs) {
     if buf == 0 {
         return;
     }
-    let bytes = if data_ptr >= 0x10000 && size > 0 && env.memory.is_mapped(data_ptr, size as GuestUSize) {
-        unsafe { crate::guest_read(data_ptr, size) }
-    } else {
-        vec![0u8; size]
-    };
+    let bytes =
+        if data_ptr >= 0x10000 && size > 0 && env.memory.is_mapped(data_ptr, size as GuestUSize) {
+            unsafe { crate::guest_read(data_ptr, size) }
+        } else {
+            vec![0u8; size]
+        };
     crate::state(env).graphics.gl_buffers.insert(buf, bytes);
 }
 
@@ -2067,19 +2105,35 @@ fn read_gl_attrib_f32(
             0x1401 => {
                 // GL_UNSIGNED_BYTE
                 let v = raw[off] as f32;
-                if attr.normalized { v / 255.0 } else { v }
+                if attr.normalized {
+                    v / 255.0
+                } else {
+                    v
+                }
             }
             0x1400 => {
                 let v = (raw[off] as i8) as f32;
-                if attr.normalized { (v / 127.0).clamp(-1.0, 1.0) } else { v }
+                if attr.normalized {
+                    (v / 127.0).clamp(-1.0, 1.0)
+                } else {
+                    v
+                }
             }
             0x1403 => {
                 let v = u16::from_le_bytes([raw[off], raw[off + 1]]) as f32;
-                if attr.normalized { v / 65535.0 } else { v }
+                if attr.normalized {
+                    v / 65535.0
+                } else {
+                    v
+                }
             }
             0x1402 => {
                 let v = i16::from_le_bytes([raw[off], raw[off + 1]]) as f32;
-                if attr.normalized { (v / 32767.0).clamp(-1.0, 1.0) } else { v }
+                if attr.normalized {
+                    (v / 32767.0).clamp(-1.0, 1.0)
+                } else {
+                    v
+                }
             }
             0x140c => {
                 // GL_FIXED (16.16)
@@ -2367,7 +2421,8 @@ pub fn s_glCheckFramebufferStatus(_env: &mut Environment, regs: &mut Regs) {
 
 pub fn s_glGetShaderPrecisionFormat(env: &mut Environment, regs: &mut Regs) {
     let shader = regs.arg_u32(0);
-    if !matches!(shader, 0x8B30 | 0x8B31) { // fragment or vertex shader
+    if !matches!(shader, 0x8B30 | 0x8B31) {
+        // fragment or vertex shader
         set_gl_error(env, GL_INVALID_ENUM);
         return;
     }
@@ -2378,7 +2433,7 @@ pub fn s_glGetShaderPrecisionFormat(env: &mut Environment, regs: &mut Regs) {
         _ => {
             set_gl_error(env, GL_INVALID_ENUM);
             return;
-        },
+        }
     };
     let (range, out_precision) = (regs.x[2], regs.x[3]);
     unsafe {
@@ -2475,16 +2530,31 @@ fn hm_cadisplaylink_create(env: &mut Environment, regs: &mut Regs, _recv: GuestU
     regs.set_ret_int(dl);
 }
 
-fn hm_cadisplaylink_duration(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
+fn hm_cadisplaylink_duration(
+    env: &mut Environment,
+    regs: &mut Regs,
+    _recv: GuestUSize,
+    _sel: &str,
+) {
     let hz = env.settings.target_refresh_rate.clamp(30, 240) as f64;
     regs.set_ret_f64(1.0 / hz);
 }
 
-fn hm_cadisplaylink_timestamp(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
+fn hm_cadisplaylink_timestamp(
+    env: &mut Environment,
+    regs: &mut Regs,
+    _recv: GuestUSize,
+    _sel: &str,
+) {
     s_CACurrentMediaTime(env, regs);
 }
 
-fn hm_cadisplaylink_invalidate(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
+fn hm_cadisplaylink_invalidate(
+    env: &mut Environment,
+    regs: &mut Regs,
+    recv: GuestUSize,
+    _sel: &str,
+) {
     crate::state(env)
         .graphics
         .display_links
@@ -2492,7 +2562,12 @@ fn hm_cadisplaylink_invalidate(env: &mut Environment, regs: &mut Regs, recv: Gue
     regs.set_ret_int(0);
 }
 
-fn hm_cadisplaylink_set_paused(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
+fn hm_cadisplaylink_set_paused(
+    env: &mut Environment,
+    regs: &mut Regs,
+    recv: GuestUSize,
+    _sel: &str,
+) {
     let paused = regs.x[2] != 0;
     for l in &mut crate::state(env).graphics.display_links {
         if l.link_obj == recv {
@@ -2502,7 +2577,12 @@ fn hm_cadisplaylink_set_paused(env: &mut Environment, regs: &mut Regs, recv: Gue
     regs.set_ret_int(0);
 }
 
-fn hm_cadisplaylink_is_paused(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
+fn hm_cadisplaylink_is_paused(
+    env: &mut Environment,
+    regs: &mut Regs,
+    recv: GuestUSize,
+    _sel: &str,
+) {
     let paused = crate::state(env)
         .graphics
         .display_links
@@ -2528,12 +2608,7 @@ fn hm_unity_framework_instance(
     regs.set_ret_int(uf);
 }
 
-fn hm_unity_framework_run(
-    env: &mut Environment,
-    regs: &mut Regs,
-    _recv: GuestUSize,
-    _sel: &str,
-) {
+fn hm_unity_framework_run(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
     let argc = regs.x[2];
     let argv = regs.x[3];
     let delegate_ns = crate::state(env).objc.alloc_nsstring("UnityAppController");
@@ -2590,7 +2665,10 @@ fn hm_uiscreen_bounds(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize,
 }
 
 fn screen_scale(env: &Environment) -> f64 {
-    env.settings.device_model().scale * env.settings.render_scale
+    // `render_scale` scales the framebuffers (the EAGL drawable is
+    // `base_resolution * render_scale` and is scaled to the display at
+    // present time), not the reported screen scale.
+    env.settings.device_model().scale
 }
 
 fn hm_uiscreen_scale(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
@@ -2946,7 +3024,11 @@ fn hm_uiimageview_set_image(env: &mut Environment, regs: &mut Regs, recv: GuestU
             button_action: String::new(),
         });
     entry.image_tex = if img_obj != 0 { Some(img_obj) } else { None };
-    regs.set_ret_int(if sel.starts_with("init") { target_view } else { 0 });
+    regs.set_ret_int(if sel.starts_with("init") {
+        target_view
+    } else {
+        0
+    });
 }
 
 fn hm_uilabel_set_text(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
@@ -3068,7 +3150,8 @@ fn hm_uivc_set_view(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _s
     let v = regs.x[2];
     if let Some(o) = crate::state(env).objc.objects.get_mut(&recv) {
         o.props.insert("view".to_string(), v);
-        o.props.insert("viewLoaded".to_string(), if v != 0 { 1 } else { 0 });
+        o.props
+            .insert("viewLoaded".to_string(), if v != 0 { 1 } else { 0 });
     }
     regs.set_ret_int(0);
 }
@@ -3102,7 +3185,8 @@ fn hm_uivc_view(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: 
     }
     let nib_name = {
         let objc = &crate::state(env).objc;
-        objc.objects.get(&recv)
+        objc.objects
+            .get(&recv)
             .and_then(|object| object.props.get("nibName"))
             .and_then(|&name| objc.read_nsstring(name))
     };
@@ -3184,9 +3268,9 @@ fn hm_uicolor_preset(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, 
 }
 
 fn decode_and_store_texture(env: &mut Environment, img_obj: GuestUSize, bytes: &[u8]) -> bool {
-    if let Ok(decoded) = i2d64_ipa::png::decode(bytes).or_else(|_| {
-        i2d64_ipa::jpeg::decode(bytes).map_err(|_| i2d64_ipa::png::PngError::NotPng)
-    }) {
+    if let Ok(decoded) = i2d64_ipa::png::decode(bytes)
+        .or_else(|_| i2d64_ipa::jpeg::decode(bytes).map_err(|_| i2d64_ipa::png::PngError::NotPng))
+    {
         crate::state(env).graphics.textures.insert(
             img_obj,
             GuestTexture {
@@ -3344,14 +3428,21 @@ pub fn s_UIApplicationMain(env: &mut Environment, regs: &mut Regs) {
     // methods over placeholder HLE classes that happen to have delegate names.
     if delegate_cls_name.is_empty() {
         let objc = &crate::state(env).objc;
-        delegate_cls_name = objc.classes.values()
+        delegate_cls_name = objc
+            .classes
+            .values()
             .filter(|class| {
-                ["application:didFinishLaunchingWithOptions:", "applicationDidFinishLaunching:"]
-                    .iter()
-                    .any(|selector| matches!(
+                [
+                    "application:didFinishLaunchingWithOptions:",
+                    "applicationDidFinishLaunching:",
+                ]
+                .iter()
+                .any(|selector| {
+                    matches!(
                         class.instance_methods.get(*selector),
                         Some(MethodImp::Guest(_))
-                    ))
+                    )
+                })
             })
             .min_by(|a, b| a.name.cmp(&b.name))
             .map(|class| class.name.clone())
@@ -3405,7 +3496,10 @@ pub fn s_UIApplicationMain(env: &mut Environment, regs: &mut Regs) {
         .objc
         .classes
         .get(&delegate_cls_name)
-        .and_then(|c| c.instance_methods.get("application:didFinishLaunchingWithOptions:"))
+        .and_then(|c| {
+            c.instance_methods
+                .get("application:didFinishLaunchingWithOptions:")
+        })
         .map(|imp| matches!(imp, crate::objc::MethodImp::Guest(_)))
         .unwrap_or(false);
     if has_launch_with_opts {
@@ -3478,12 +3572,7 @@ pub fn s_UIApplicationMain(env: &mut Environment, regs: &mut Regs) {
         0,
     );
     let _ = msg_send_1(env, delegate, "applicationDidBecomeActive:", app);
-    crate::objc::post_local_notification(
-        env,
-        "UIApplicationDidBecomeActiveNotification",
-        app,
-        0,
-    );
+    crate::objc::post_local_notification(env, "UIApplicationDidBecomeActiveNotification", app, 0);
 
     run_interactive_loop(env);
     regs.set_ret_int(0);
@@ -3496,12 +3585,10 @@ fn wait_for_frame(env: &mut Environment, duration: Duration) {
     let depth = lock.release_all();
     let perf_t0 = Instant::now();
     std::thread::sleep(duration);
-    env.perf.stage_ns[i2d64_core::env::STAGE_PACE_SLEEP] +=
-        perf_t0.elapsed().as_nanos() as u64;
+    env.perf.stage_ns[i2d64_core::env::STAGE_PACE_SLEEP] += perf_t0.elapsed().as_nanos() as u64;
     let perf_t1 = Instant::now();
     lock.reacquire(depth);
-    env.perf.stage_ns[i2d64_core::env::STAGE_PACE_REACQ] +=
-        perf_t1.elapsed().as_nanos() as u64;
+    env.perf.stage_ns[i2d64_core::env::STAGE_PACE_REACQ] += perf_t1.elapsed().as_nanos() as u64;
 }
 
 pub fn run_interactive_loop(env: &mut Environment) {
@@ -3524,15 +3611,13 @@ pub fn run_interactive_loop(env: &mut Environment) {
         for t in touches {
             deliver_touch(env, t);
         }
-        env.perf.stage_ns[i2d64_core::env::STAGE_TOUCHES] +=
-            perf_t.elapsed().as_nanos() as u64;
+        env.perf.stage_ns[i2d64_core::env::STAGE_TOUCHES] += perf_t.elapsed().as_nanos() as u64;
 
         // 2. Drain main-queue GCD blocks & NSTimers.
         let perf_t = Instant::now();
         drain_main_queue(env);
         tick_timers(env);
-        env.perf.stage_ns[i2d64_core::env::STAGE_QUEUE] +=
-            perf_t.elapsed().as_nanos() as u64;
+        env.perf.stage_ns[i2d64_core::env::STAGE_QUEUE] += perf_t.elapsed().as_nanos() as u64;
 
         let perf_t = Instant::now();
 
@@ -3575,28 +3660,24 @@ pub fn run_interactive_loop(env: &mut Environment) {
             }
         }
 
-        env.perf.stage_ns[i2d64_core::env::STAGE_LINKS] +=
-            perf_t.elapsed().as_nanos() as u64;
+        env.perf.stage_ns[i2d64_core::env::STAGE_LINKS] += perf_t.elapsed().as_nanos() as u64;
 
         // 3c. Drive registered AudioUnit / AUGraph render callbacks so audio engines
         //     don't stall waiting for output buffer consumption.
         let perf_t = Instant::now();
         tick_audio_callbacks(env);
-        env.perf.stage_ns[i2d64_core::env::STAGE_AUDIO] +=
-            perf_t.elapsed().as_nanos() as u64;
+        env.perf.stage_ns[i2d64_core::env::STAGE_AUDIO] += perf_t.elapsed().as_nanos() as u64;
 
         // 3d. Deliver soft-keyboard input to the guest first responder.
         let perf_t = Instant::now();
         dispatch_keyboard_input(env);
-        env.perf.stage_ns[i2d64_core::env::STAGE_KEYBOARD] +=
-            perf_t.elapsed().as_nanos() as u64;
+        env.perf.stage_ns[i2d64_core::env::STAGE_KEYBOARD] += perf_t.elapsed().as_nanos() as u64;
 
         // 4. Composite UIWindow / UIView hierarchy + telemetry HUD into DisplayBuffer.
         let perf_t = Instant::now();
         composite_frame(env);
         SESSION_FRAME_PROGRESS.fetch_add(1, Ordering::Relaxed);
-        env.perf.stage_ns[i2d64_core::env::STAGE_COMPOSITE] +=
-            perf_t.elapsed().as_nanos() as u64;
+        env.perf.stage_ns[i2d64_core::env::STAGE_COMPOSITE] += perf_t.elapsed().as_nanos() as u64;
         env.perf.frames += 1;
         env.report_perf_if_due();
 
@@ -3614,8 +3695,7 @@ pub fn run_interactive_loop(env: &mut Environment) {
         let spent = frame_start.elapsed();
         // Uncapped FPS (settings toggle or live JNI override): no frame
         // budget at all - the guest runs as fast as it can render.
-        if env.settings.uncapped_fps
-            || LIVE_UNCAPPED_FPS.load(std::sync::atomic::Ordering::Relaxed)
+        if env.settings.uncapped_fps || LIVE_UNCAPPED_FPS.load(std::sync::atomic::Ordering::Relaxed)
         {
             // no wait
         } else if env.settings.vsync {
@@ -3632,7 +3712,8 @@ pub fn run_interactive_loop(env: &mut Environment) {
 
 /// Live uncapped-FPS override (JNI `setUncappedFps`); ORed with
 /// `Settings::uncapped_fps` so the toggle applies mid-session.
-pub static LIVE_UNCAPPED_FPS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub static LIVE_UNCAPPED_FPS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 fn tick_audio_callbacks(env: &mut Environment) {
     // Self-clocking production. The Android AudioTrack drains the ring at
@@ -3706,17 +3787,14 @@ fn tick_audio_callbacks(env: &mut Environment) {
                 regs.x[4] = 512;
                 regs.x[5] = io_buf + 80;
                 let stack_top = env.threads.current_stack_top();
-                let _ = i2d64_core::abi::call_guest_function(
-                    env,
-                    proc_ptr,
-                    &mut regs,
-                    &[],
-                    stack_top,
-                );
+                let _ =
+                    i2d64_core::abi::call_guest_function(env, proc_ptr, &mut regs, &[], stack_top);
             }
         }
-        crate::state(env).graphics.audio_sample_time =
-            crate::state(env).graphics.audio_sample_time.wrapping_add(512);
+        crate::state(env).graphics.audio_sample_time = crate::state(env)
+            .graphics
+            .audio_sample_time
+            .wrapping_add(512);
         // Ship the rendered PCM (512 stereo frames, s16le) to the Android
         // AudioTrack. The ring is capped at 0.5 s so stale audio never
         // builds up latency.
@@ -3754,8 +3832,7 @@ fn tick_audio_queues(env: &mut Environment) {
             regs.x[1] = aq;
             regs.x[2] = buffer;
             let stack_top = env.threads.current_stack_top();
-            let _ =
-                i2d64_core::abi::call_guest_function(env, callback, &mut regs, &[], stack_top);
+            let _ = i2d64_core::abi::call_guest_function(env, callback, &mut regs, &[], stack_top);
         }
         // AudioQueueBuffer: mAudioDataBytesCapacity@0, mAudioData@8, mAudioDataByteSize@16
         let (data, filled) = unsafe {
@@ -3971,15 +4048,22 @@ fn deliver_touch(env: &mut Environment, t: TouchInput) {
 
     // Reuse the same UITouch object across Began -> Moved -> Ended for a pointer_id
     // because Cocos2d-x (`CCEAGLView`) keys active touches by the `UITouch*` address!
-    let touch_obj = if let Some(&existing) = crate::state(env).graphics.active_touches.get(&t.pointer_id) {
-        existing
-    } else {
-        let obj = crate::state(env).objc.alloc_object("UITouch");
-        crate::state(env).graphics.active_touches.insert(t.pointer_id, obj);
-        obj
-    };
+    let touch_obj =
+        if let Some(&existing) = crate::state(env).graphics.active_touches.get(&t.pointer_id) {
+            existing
+        } else {
+            let obj = crate::state(env).objc.alloc_object("UITouch");
+            crate::state(env)
+                .graphics
+                .active_touches
+                .insert(t.pointer_id, obj);
+            obj
+        };
     if t.phase >= 2 {
-        crate::state(env).graphics.active_touches.remove(&t.pointer_id);
+        crate::state(env)
+            .graphics
+            .active_touches
+            .remove(&t.pointer_id);
     }
 
     let key_win = crate::state(env).graphics.key_window;
@@ -4152,9 +4236,15 @@ pub fn composite_frame(env: &mut Environment) {
         if !SESSION_GUEST_PRESENTED.load(Ordering::Relaxed)
             && gfx.key_window != 0
             && views.iter().any(|(&id, view)| {
-                id != gfx.key_window && !view.hidden && view.w > 0.0 && view.h > 0.0
-                    && (view.bg_color[3] != 0 || (!view.text.is_empty() && view.text_color[3] != 0)
-                        || view.image_tex.is_some_and(|image| textures.contains_key(&image)))
+                id != gfx.key_window
+                    && !view.hidden
+                    && view.w > 0.0
+                    && view.h > 0.0
+                    && (view.bg_color[3] != 0
+                        || (!view.text.is_empty() && view.text_color[3] != 0)
+                        || view
+                            .image_tex
+                            .is_some_and(|image| textures.contains_key(&image)))
             })
         {
             SESSION_GUEST_PRESENTED.store(true, Ordering::Release);
@@ -4169,35 +4259,17 @@ pub fn composite_frame(env: &mut Environment) {
                 continue;
             }
             if v.bg_color[3] > 0 && draw_calls == 0 {
-                fb.fill_rect(
-                    v.x as i32,
-                    v.y as i32,
-                    v.w as i32,
-                    v.h as i32,
-                    v.bg_color,
-                );
+                fb.fill_rect(v.x as i32, v.y as i32, v.w as i32, v.h as i32, v.bg_color);
             }
             if let Some(tex_id) = v.image_tex {
                 if let Some(t) = textures.get(&tex_id) {
                     fb.blit_rgba(
-                        &t.rgba,
-                        t.width,
-                        t.height,
-                        v.x as i32,
-                        v.y as i32,
-                        v.w as i32,
-                        v.h as i32,
+                        &t.rgba, t.width, t.height, v.x as i32, v.y as i32, v.w as i32, v.h as i32,
                     );
                 }
             }
             if !v.text.is_empty() {
-                fb.draw_text(
-                    v.x as i32 + 6,
-                    v.y as i32 + 8,
-                    &v.text,
-                    2,
-                    v.text_color,
-                );
+                fb.draw_text(v.x as i32 + 6, v.y as i32 + 8, &v.text, 2, v.text_color);
             }
         }
     }
@@ -4328,8 +4400,12 @@ pub fn s_CGContextDrawImage(env: &mut Environment, regs: &mut Regs) {
     let Some(size) = stride.checked_mul(height) else {
         return;
     };
-    if data < 0x10000 || row_bytes > stride || size > isize::MAX as usize
-        || data.checked_add(size as u64).is_none() || source_width == 0 || source_height == 0
+    if data < 0x10000
+        || row_bytes > stride
+        || size > isize::MAX as usize
+        || data.checked_add(size as u64).is_none()
+        || source_width == 0
+        || source_height == 0
     {
         return;
     }
@@ -4339,7 +4415,10 @@ pub fn s_CGContextDrawImage(env: &mut Environment, regs: &mut Regs) {
     let mut scaled_row = Vec::new();
     for y in 0..height {
         let source_offset = y * source_height / height * source_width * 4;
-        let Some(source) = texture.rgba.get(source_offset..source_offset + source_width * 4) else {
+        let Some(source) = texture
+            .rgba
+            .get(source_offset..source_offset + source_width * 4)
+        else {
             return;
         };
         let target = data + (y * stride) as u64;
@@ -4437,7 +4516,10 @@ pub fn s_CGDataProviderCreateWithFilename(env: &mut Environment, regs: &mut Regs
 
 pub fn s_CGDataProviderCreateWithURL(env: &mut Environment, regs: &mut Regs) {
     let url = regs.arg_int(0);
-    let path = crate::state(env).objc.read_nsstring(url).unwrap_or_default();
+    let path = crate::state(env)
+        .objc
+        .read_nsstring(url)
+        .unwrap_or_default();
     let img_obj = crate::state(env).objc.alloc_object("UIImage");
     load_image_into_obj(env, img_obj, &path);
     regs.set_ret_int(img_obj);
@@ -4754,7 +4836,11 @@ pub fn s_AudioSessionGetProperty(_env: &mut Environment, regs: &mut Regs) {
             crate::guest_write_u32(out_data, 0);
         },
         _ => {
-            log_once!("AudioSessionGetProperty id {:#x} (size {}); returning zeros", prop_id, sz);
+            log_once!(
+                "AudioSessionGetProperty id {:#x} (size {}); returning zeros",
+                prop_id,
+                sz
+            );
             unsafe { crate::guest_zero(out_data, sz) };
         }
     }
@@ -4784,7 +4870,7 @@ pub fn s_alGetSourcei(_env: &mut Environment, regs: &mut Regs) {
                 }
             }
             0x1015 => src.map(|s| s.queue.len() as u32).unwrap_or(0), // AL_BUFFERS_QUEUED
-            0x1016 => 0,                                             // AL_BUFFERS_PROCESSED
+            0x1016 => 0,                                              // AL_BUFFERS_PROCESSED
             0x1007 => src.map(|s| s.looping as u32).unwrap_or(0),     // AL_LOOPING
             _ => 0,
         };
@@ -4951,10 +5037,10 @@ pub fn s_alBufferData(_env: &mut Environment, regs: &mut Regs) {
         return;
     }
     let (channels, bits) = match format {
-        0x1100 => (1u16, 8u16),  // AL_FORMAT_MONO8
-        0x1101 => (1, 16),       // AL_FORMAT_MONO16
-        0x1102 => (2, 8),        // AL_FORMAT_STEREO8
-        0x1103 => (2, 16),       // AL_FORMAT_STEREO16
+        0x1100 => (1u16, 8u16), // AL_FORMAT_MONO8
+        0x1101 => (1, 16),      // AL_FORMAT_MONO16
+        0x1102 => (2, 8),       // AL_FORMAT_STEREO8
+        0x1103 => (2, 16),      // AL_FORMAT_STEREO16
         _ => (2, 16),
     };
     let count = size.min(1 << 20) / (bits / 8) as usize;
@@ -4991,10 +5077,10 @@ pub fn s_alSourcei(env: &mut Environment, regs: &mut Regs) {
         .cloned()
         .unwrap_or_default();
     match param {
-        0x1009 => source.buffer = value as u32,  // AL_BUFFER
-        0x1007 => source.looping = value != 0,   // AL_LOOPING
+        0x1009 => source.buffer = value as u32, // AL_BUFFER
+        0x1007 => source.looping = value != 0,  // AL_LOOPING
         0x1010 if value == 0x1014 => source.playing = false, // AL_STOPPED
-        0x1010 if value == 0x1013 => source.playing = true,  // AL_PLAYING
+        0x1010 if value == 0x1013 => source.playing = true, // AL_PLAYING
         _ => {}
     }
     crate::state(env)
@@ -5007,10 +5093,14 @@ pub fn s_alSourcei(env: &mut Environment, regs: &mut Regs) {
 pub fn s_alSourcef(env: &mut Environment, regs: &mut Regs) {
     let (source_id, param) = (regs.x[0] as u32, regs.x[1] as u32);
     let value = f32::from_bits(regs.x[2] as u32);
-    let entry = crate::state(env).graphics.al_sources.entry(source_id).or_default();
+    let entry = crate::state(env)
+        .graphics
+        .al_sources
+        .entry(source_id)
+        .or_default();
     match param {
-        0x100A => entry.gain = value,   // AL_GAIN
-        0x1003 => entry.pitch = value,  // AL_PITCH
+        0x100A => entry.gain = value,  // AL_GAIN
+        0x1003 => entry.pitch = value, // AL_PITCH
         _ => {}
     }
     regs.set_ret_int(0);
@@ -5025,7 +5115,11 @@ pub fn s_alSourceQueueBuffers(env: &mut Environment, regs: &mut Regs) {
             ids.push(unsafe { *((ptr as *const u32).add(i)) });
         }
     }
-    let entry = crate::state(env).graphics.al_sources.entry(source).or_default();
+    let entry = crate::state(env)
+        .graphics
+        .al_sources
+        .entry(source)
+        .or_default();
     entry.queue.extend(ids);
     regs.set_ret_int(0);
 }
@@ -5034,7 +5128,11 @@ pub fn s_alSourceQueueBuffers(env: &mut Environment, regs: &mut Regs) {
 pub fn s_alSourceUnqueueBuffers(env: &mut Environment, regs: &mut Regs) {
     let (source, count, ptr) = (regs.x[0] as u32, regs.x[1].min(256) as usize, regs.x[2]);
     let ids: Vec<u32> = {
-        let entry = crate::state(env).graphics.al_sources.entry(source).or_default();
+        let entry = crate::state(env)
+            .graphics
+            .al_sources
+            .entry(source)
+            .or_default();
         entry.queue.drain(..count.min(entry.queue.len())).collect()
     };
     if ptr >= 0x1000 {
@@ -5051,14 +5149,22 @@ pub fn s_alSourceUnqueueBuffers(env: &mut Environment, regs: &mut Regs) {
 /// dropped everything past ~0.5 s and nothing looped or mixed.
 pub fn s_alSourcePlay(env: &mut Environment, regs: &mut Regs) {
     let source_id = regs.x[0] as u32;
-    let entry = crate::state(env).graphics.al_sources.entry(source_id).or_default();
+    let entry = crate::state(env)
+        .graphics
+        .al_sources
+        .entry(source_id)
+        .or_default();
     entry.playing = true;
     entry.offset_frames = 0;
     regs.set_ret_int(0);
 }
 
 pub fn s_alSourceStop(env: &mut Environment, regs: &mut Regs) {
-    if let Some(entry) = crate::state(env).graphics.al_sources.get_mut(&(regs.x[0] as u32)) {
+    if let Some(entry) = crate::state(env)
+        .graphics
+        .al_sources
+        .get_mut(&(regs.x[0] as u32))
+    {
         entry.playing = false;
         entry.offset_frames = 0;
     }
@@ -5067,14 +5173,22 @@ pub fn s_alSourceStop(env: &mut Environment, regs: &mut Regs) {
 
 pub fn s_alSourcePause(env: &mut Environment, regs: &mut Regs) {
     // Pause keeps the cursor so Play resumes where it left off.
-    if let Some(entry) = crate::state(env).graphics.al_sources.get_mut(&(regs.x[0] as u32)) {
+    if let Some(entry) = crate::state(env)
+        .graphics
+        .al_sources
+        .get_mut(&(regs.x[0] as u32))
+    {
         entry.playing = false;
     }
     regs.set_ret_int(0);
 }
 
 pub fn s_alSourceRewind(env: &mut Environment, regs: &mut Regs) {
-    if let Some(entry) = crate::state(env).graphics.al_sources.get_mut(&(regs.x[0] as u32)) {
+    if let Some(entry) = crate::state(env)
+        .graphics
+        .al_sources
+        .get_mut(&(regs.x[0] as u32))
+    {
         entry.offset_frames = 0;
     }
     regs.set_ret_int(0);
@@ -5097,7 +5211,11 @@ fn mix_al_sources(env: &mut Environment) {
         }
         any = true;
         let gain = if entry.gain > 0.0 { entry.gain } else { 1.0 };
-        let pitch = if entry.pitch > 0.0 { entry.pitch as f64 } else { 1.0 };
+        let pitch = if entry.pitch > 0.0 {
+            entry.pitch as f64
+        } else {
+            1.0
+        };
         let mut off = entry.offset_frames as f64;
         let mut cur_id = if entry.buffer != 0 {
             entry.buffer
@@ -5147,11 +5265,19 @@ fn mix_al_sources(env: &mut Environment) {
             let frac = (off - i0 as f64) as f32;
             let (l0, r0) = (
                 pcm.samples[i0 * ch] as f32,
-                if ch > 1 { pcm.samples[i0 * ch + 1] as f32 } else { pcm.samples[i0 * ch] as f32 },
+                if ch > 1 {
+                    pcm.samples[i0 * ch + 1] as f32
+                } else {
+                    pcm.samples[i0 * ch] as f32
+                },
             );
             let (l1, r1) = (
                 pcm.samples[i1 * ch] as f32,
-                if ch > 1 { pcm.samples[i1 * ch + 1] as f32 } else { pcm.samples[i1 * ch] as f32 },
+                if ch > 1 {
+                    pcm.samples[i1 * ch + 1] as f32
+                } else {
+                    pcm.samples[i1 * ch] as f32
+                },
             );
             mix[f * 2] += (l0 + (l1 - l0) * frac) * gain;
             mix[f * 2 + 1] += (r0 + (r1 - r0) * frac) * gain;
@@ -5299,12 +5425,7 @@ fn hm_avaudiosession_rate(_env: &mut Environment, regs: &mut Regs, _recv: GuestU
 
 /// Volume-ish float getters (`outputVolume`, latencies, buffer duration).
 /// A phantom 0.0 here reads as "muted" and disables engine output.
-fn hm_avaudiosession_volume(
-    _env: &mut Environment,
-    regs: &mut Regs,
-    _recv: GuestUSize,
-    sel: &str,
-) {
+fn hm_avaudiosession_volume(_env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, sel: &str) {
     let v = match sel {
         "IOBufferDuration" | "preferredIOBufferDuration" => 0.005,
         "outputLatency" | "inputLatency" => 0.001,
@@ -5534,7 +5655,12 @@ fn hm_avaudioplayer_loops(env: &mut Environment, regs: &mut Regs, recv: GuestUSi
     regs.set_ret_int(loops);
 }
 
-fn hm_avaudioplayer_duration(_env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
+fn hm_avaudioplayer_duration(
+    _env: &mut Environment,
+    regs: &mut Regs,
+    _recv: GuestUSize,
+    _sel: &str,
+) {
     regs.set_ret_f64(120.0);
 }
 
@@ -5550,7 +5676,10 @@ fn hm_avaudioplayer_current_time(
 pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
     let entries: &[(&'static str, HostFn)] = &[
         // Metal
-        ("MTLCreateSystemDefaultDevice", s_MTLCreateSystemDefaultDevice),
+        (
+            "MTLCreateSystemDefaultDevice",
+            s_MTLCreateSystemDefaultDevice,
+        ),
         ("MTLCopyAllDevices", s_MTLCopyAllDevices),
         // UIKit
         ("UIApplicationMain", s_UIApplicationMain),
@@ -5571,7 +5700,10 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
         ("CACurrentMediaTime", s_CACurrentMediaTime),
         // CoreGraphics & ImageIO
         ("CGColorSpaceCreateDeviceRGB", s_CGColorSpaceCreateDeviceRGB),
-        ("CGColorSpaceCreateDeviceGray", s_CGColorSpaceCreateDeviceRGB),
+        (
+            "CGColorSpaceCreateDeviceGray",
+            s_CGColorSpaceCreateDeviceRGB,
+        ),
         ("CGColorSpaceCreateWithName", s_CGColorSpaceCreateDeviceRGB),
         ("CGColorSpaceRelease", crate::foundation::s_CFRelease),
         ("CGColorSpaceRetain", crate::foundation::s_CFRetain),
@@ -5693,7 +5825,10 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
         ("glDeleteRenderbuffers", s_glNoop),
         ("glBindRenderbuffer", s_glNoop),
         ("glRenderbufferStorage", s_glNoop),
-        ("glGetRenderbufferParameteriv", s_glGetRenderbufferParameteriv),
+        (
+            "glGetRenderbufferParameteriv",
+            s_glGetRenderbufferParameteriv,
+        ),
         (
             "glGetRenderbufferParameterivOES",
             s_glGetRenderbufferParameteriv,
@@ -5967,10 +6102,7 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
         ("AudioSessionGetPropertySize", s_AudioSessionGetPropertySize),
         ("AudioSessionAddPropertyListener", s_glNoop),
         ("AudioSessionRemovePropertyListener", s_glNoop),
-        (
-            "AudioSessionRemovePropertyListenerWithUserData",
-            s_glNoop,
-        ),
+        ("AudioSessionRemovePropertyListenerWithUserData", s_glNoop),
         ("AudioFileOpenURL", s_glNoop),
         ("AudioFileOpenWithCallbacks", s_glNoop),
         ("AudioFileCreateWithURL", s_glNoop),
@@ -6005,14 +6137,26 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
         ("ExtAudioFileTell", s_glNoop),
         ("ExtAudioFileDispose", s_glNoop),
         ("AudioQueueNewOutput", s_AudioQueueNewOutput),
-        ("AudioQueueNewOutputWithDispatchQueue", s_AudioQueueNewOutputDispatch),
+        (
+            "AudioQueueNewOutputWithDispatchQueue",
+            s_AudioQueueNewOutputDispatch,
+        ),
         ("AudioQueueNewInput", s_AudioQueueNewInput),
-        ("AudioQueueNewInputWithDispatchQueue", s_AudioQueueNewInputDispatch),
+        (
+            "AudioQueueNewInputWithDispatchQueue",
+            s_AudioQueueNewInputDispatch,
+        ),
         ("AudioQueueAllocateBuffer", s_AudioQueueAllocateBuffer),
-        ("AudioQueueAllocateBufferWithPacketDescriptions", s_AudioQueueAllocateBuffer),
+        (
+            "AudioQueueAllocateBufferWithPacketDescriptions",
+            s_AudioQueueAllocateBuffer,
+        ),
         ("AudioQueueFreeBuffer", s_AudioQueueFreeBuffer),
         ("AudioQueueEnqueueBuffer", s_AudioQueueEnqueueBuffer),
-        ("AudioQueueEnqueueBufferWithParameters", s_AudioQueueEnqueueBuffer),
+        (
+            "AudioQueueEnqueueBufferWithParameters",
+            s_AudioQueueEnqueueBuffer,
+        ),
         ("AudioQueueStart", s_AudioQueueStart),
         ("AudioQueuePrime", s_AudioQueueStart),
         ("AudioQueuePause", s_AudioQueuePause),
@@ -6058,7 +6202,10 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
         ("CMBlockBufferGetDataLength", s_glNoop),
         ("CMClockGetHostTimeClock", s_alcOpenDevice),
         ("CMClockGetTime", s_CMTimeMake),
-        ("CVOpenGLESTextureCacheCreate", s_CVOpenGLESTextureCacheCreate),
+        (
+            "CVOpenGLESTextureCacheCreate",
+            s_CVOpenGLESTextureCacheCreate,
+        ),
         (
             "CVOpenGLESTextureCacheCreateTextureFromImage",
             s_CVOpenGLESTextureCacheCreateTextureFromImage,
@@ -6071,11 +6218,20 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
         ("CVPixelBufferLockBaseAddress", s_glNoop),
         ("CVPixelBufferUnlockBaseAddress", s_glNoop),
         ("CVPixelBufferGetBaseAddress", s_CGBitmapContextGetData),
-        ("CVPixelBufferGetBaseAddressOfPlane", s_CGBitmapContextGetData),
+        (
+            "CVPixelBufferGetBaseAddressOfPlane",
+            s_CGBitmapContextGetData,
+        ),
         ("CVPixelBufferGetWidth", s_CGBitmapContextGetWidth),
         ("CVPixelBufferGetHeight", s_CGBitmapContextGetHeight),
-        ("CVPixelBufferGetBytesPerRow", s_CGBitmapContextGetBytesPerRow),
-        ("CVPixelBufferGetBytesPerRowOfPlane", s_CGBitmapContextGetBytesPerRow),
+        (
+            "CVPixelBufferGetBytesPerRow",
+            s_CGBitmapContextGetBytesPerRow,
+        ),
+        (
+            "CVPixelBufferGetBytesPerRowOfPlane",
+            s_CGBitmapContextGetBytesPerRow,
+        ),
         ("CVPixelBufferGetPixelFormatType", s_CGImageGetAlphaInfo),
         ("CVPixelBufferGetDataSize", s_CGBitmapContextGetBytesPerRow),
         ("CVPixelBufferGetPlaneCount", s_glNoop),
@@ -6157,7 +6313,10 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
         ("CGAffineTransformRotate", s_CGAffineTransformIdentityRet),
         ("CGAffineTransformConcat", s_CGAffineTransformIdentityRet),
         ("CGAffineTransformInvert", s_CGAffineTransformIdentityRet),
-        ("CGAffineTransformIsIdentity", crate::foundation::s_CFGetTypeID),
+        (
+            "CGAffineTransformIsIdentity",
+            crate::foundation::s_CFGetTypeID,
+        ),
         (
             "CGAffineTransformEqualToTransform",
             crate::foundation::s_CFGetTypeID,
@@ -6205,7 +6364,12 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
 
 // --- UIKit first responder & soft keyboard (UIKeyInput) -----------------------
 
-fn hm_uiview_can_become_first(_env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
+fn hm_uiview_can_become_first(
+    _env: &mut Environment,
+    regs: &mut Regs,
+    _recv: GuestUSize,
+    _sel: &str,
+) {
     regs.set_ret_int(1);
 }
 
@@ -6803,7 +6967,11 @@ pub fn init(env: &mut Environment) {
         "systemVersion",
         MethodImp::Host(hm_uidevice_sysver),
     );
-    objc.add_instance_method("UIDevice", "systemName", MethodImp::Host(hm_uidevice_sysname));
+    objc.add_instance_method(
+        "UIDevice",
+        "systemName",
+        MethodImp::Host(hm_uidevice_sysname),
+    );
     for sel in ["model", "localizedModel", "name"] {
         objc.add_instance_method("UIDevice", sel, MethodImp::Host(hm_uidevice_model));
     }
@@ -6902,20 +7070,14 @@ pub fn init(env: &mut Environment) {
             MethodImp::Host(hm_avaudiosession_volume),
         );
     }
-    for sel in [
-        "maximumOutputNumberOfChannels",
-        "preferredIOBufferDuration",
-    ] {
+    for sel in ["maximumOutputNumberOfChannels", "preferredIOBufferDuration"] {
         objc.add_instance_method(
             "AVAudioSession",
             sel,
             MethodImp::Host(hm_avaudiosession_channels),
         );
     }
-    for sel in [
-        "outputNumberOfChannels",
-        "inputNumberOfChannels",
-    ] {
+    for sel in ["outputNumberOfChannels", "inputNumberOfChannels"] {
         objc.add_instance_method(
             "AVAudioSession",
             sel,
@@ -7057,35 +7219,23 @@ pub fn init(env: &mut Environment) {
             "initWithFrame:",
             MethodImp::Host(hm_uiview_init_frame),
         );
-        objc.add_instance_method(vcls, "initWithCoder:", MethodImp::Host(hm_uiview_init_coder));
         objc.add_instance_method(
             vcls,
-            "setFrame:",
-            MethodImp::Host(hm_uiview_set_frame),
+            "initWithCoder:",
+            MethodImp::Host(hm_uiview_init_coder),
         );
+        objc.add_instance_method(vcls, "setFrame:", MethodImp::Host(hm_uiview_set_frame));
         objc.add_instance_method(vcls, "frame", MethodImp::Host(hm_uiview_frame));
-        objc.add_instance_method(
-            vcls,
-            "setBounds:",
-            MethodImp::Host(hm_uiview_set_frame),
-        );
+        objc.add_instance_method(vcls, "setBounds:", MethodImp::Host(hm_uiview_set_frame));
         objc.add_instance_method(vcls, "bounds", MethodImp::Host(hm_uiview_bounds));
         objc.add_instance_method(vcls, "center", MethodImp::Host(hm_uiview_center));
-        objc.add_instance_method(
-            vcls,
-            "contentScaleFactor",
-            MethodImp::Host(hm_uiview_scale),
-        );
+        objc.add_instance_method(vcls, "contentScaleFactor", MethodImp::Host(hm_uiview_scale));
         objc.add_instance_method(
             vcls,
             "setContentScaleFactor:",
             MethodImp::Host(hm_uiview_set_scale),
         );
-        objc.add_instance_method(
-            vcls,
-            "contentsScale",
-            MethodImp::Host(hm_uiview_scale),
-        );
+        objc.add_instance_method(vcls, "contentsScale", MethodImp::Host(hm_uiview_scale));
         objc.add_instance_method(
             vcls,
             "setContentsScale:",
@@ -7111,11 +7261,7 @@ pub fn init(env: &mut Environment) {
             "isUserInteractionEnabled",
             MethodImp::Host(hm_mtldevice_true),
         );
-        objc.add_instance_method(
-            vcls,
-            "setOpaque:",
-            MethodImp::Host(hm_mtldevice_false),
-        );
+        objc.add_instance_method(vcls, "setOpaque:", MethodImp::Host(hm_mtldevice_false));
         objc.add_instance_method(
             vcls,
             "drawableProperties",
@@ -7126,17 +7272,9 @@ pub fn init(env: &mut Environment) {
             "setDrawableProperties:",
             MethodImp::Host(hm_calayer_set_drawable_props),
         );
-        objc.add_instance_method(
-            vcls,
-            "setHidden:",
-            MethodImp::Host(hm_uiview_set_hidden),
-        );
+        objc.add_instance_method(vcls, "setHidden:", MethodImp::Host(hm_uiview_set_hidden));
         objc.add_instance_method(vcls, "layer", MethodImp::Host(hm_uiview_layer));
-        objc.add_instance_method(
-            vcls,
-            "addSubview:",
-            MethodImp::Host(hm_uiview_add_subview),
-        );
+        objc.add_instance_method(vcls, "addSubview:", MethodImp::Host(hm_uiview_add_subview));
         objc.add_instance_method(
             vcls,
             "setBackgroundColor:",
@@ -7173,8 +7311,16 @@ pub fn init(env: &mut Environment) {
         "rootViewController",
         MethodImp::Host(hm_uiwindow_root_vc),
     );
-    objc.add_instance_method("UIApplication", "delegate", MethodImp::Host(hm_uiapp_delegate));
-    objc.add_instance_method("UIApplication", "setDelegate:", MethodImp::Host(hm_uiapp_set_delegate));
+    objc.add_instance_method(
+        "UIApplication",
+        "delegate",
+        MethodImp::Host(hm_uiapp_delegate),
+    );
+    objc.add_instance_method(
+        "UIApplication",
+        "setDelegate:",
+        MethodImp::Host(hm_uiapp_set_delegate),
+    );
     objc.add_instance_method("UIViewController", "view", MethodImp::Host(hm_uivc_view));
     objc.add_instance_method(
         "UIViewController",
@@ -7256,11 +7402,7 @@ pub fn init(env: &mut Environment) {
         objc.add_instance_method(class, "text", MethodImp::Host(hm_uitextfield_text));
         objc.add_instance_method(class, "setText:", MethodImp::Host(hm_uitextfield_set_text));
     }
-    objc.add_instance_method(
-        "UIEvent",
-        "allTouches",
-        MethodImp::Host(hm_uievent_touches),
-    );
+    objc.add_instance_method("UIEvent", "allTouches", MethodImp::Host(hm_uievent_touches));
     objc.add_instance_method(
         "UIEvent",
         "touchesForView:",
@@ -7271,11 +7413,7 @@ pub fn init(env: &mut Environment) {
         "touchesForWindow:",
         MethodImp::Host(hm_uievent_touches),
     );
-    objc.add_instance_method(
-        "UILabel",
-        "setText:",
-        MethodImp::Host(hm_uilabel_set_text),
-    );
+    objc.add_instance_method("UILabel", "setText:", MethodImp::Host(hm_uilabel_set_text));
     objc.add_instance_method(
         "UIButton",
         "setTitle:forState:",
@@ -7306,11 +7444,7 @@ pub fn init(env: &mut Environment) {
     ] {
         objc.add_class_method("UIColor", preset, MethodImp::Host(hm_uicolor_preset));
     }
-    objc.add_class_method(
-        "UIImage",
-        "imageNamed:",
-        MethodImp::Host(hm_uiimage_named),
-    );
+    objc.add_class_method("UIImage", "imageNamed:", MethodImp::Host(hm_uiimage_named));
     objc.add_class_method(
         "UIImage",
         "imageWithContentsOfFile:",
@@ -7331,21 +7465,9 @@ pub fn init(env: &mut Environment) {
         "initWithData:",
         MethodImp::Host(hm_uiimage_with_data),
     );
-    objc.add_instance_method(
-        "UIImage",
-        "CGImage",
-        MethodImp::Host(hm_uiimage_cgimage),
-    );
-    objc.add_instance_method(
-        "UIImage",
-        "size",
-        MethodImp::Host(hm_uiimage_size),
-    );
-    objc.add_instance_method(
-        "UIImage",
-        "scale",
-        MethodImp::Host(hm_uiimage_scale),
-    );
+    objc.add_instance_method("UIImage", "CGImage", MethodImp::Host(hm_uiimage_cgimage));
+    objc.add_instance_method("UIImage", "size", MethodImp::Host(hm_uiimage_size));
+    objc.add_instance_method("UIImage", "scale", MethodImp::Host(hm_uiimage_scale));
 
     let mtl_dev = crate::state(env).objc.alloc_object("MTLDevice");
     let mtl_q = crate::state(env).objc.alloc_object("MTLCommandQueue");
@@ -7362,56 +7484,154 @@ pub fn init(env: &mut Environment) {
 
 fn glyph_5x7(ch: char) -> [u8; 7] {
     match ch.to_ascii_uppercase() {
-        'A' => [0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
-        'B' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10001, 0b10001, 0b11110],
-        'C' => [0b01110, 0b10001, 0b10000, 0b10000, 0b10000, 0b10001, 0b01110],
-        'D' => [0b11100, 0b10010, 0b10001, 0b10001, 0b10001, 0b10010, 0b11100],
-        'E' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111],
-        'F' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b10000],
-        'G' => [0b01110, 0b10001, 0b10000, 0b10111, 0b10001, 0b10001, 0b01110],
-        'H' => [0b10001, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
-        'I' => [0b01110, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
-        'J' => [0b00111, 0b00010, 0b00010, 0b00010, 0b10010, 0b10010, 0b01100],
-        'K' => [0b10001, 0b10010, 0b10100, 0b11000, 0b10100, 0b10010, 0b10001],
-        'L' => [0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111],
-        'M' => [0b10001, 0b11011, 0b10101, 0b10101, 0b10001, 0b10001, 0b10001],
-        'N' => [0b10001, 0b11001, 0b10101, 0b10011, 0b10001, 0b10001, 0b10001],
-        'O' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
-        'P' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10000, 0b10000, 0b10000],
-        'Q' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10101, 0b10010, 0b01101],
-        'R' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001],
-        'S' => [0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110],
-        'T' => [0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100],
-        'U' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
-        'V' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01010, 0b00100],
-        'W' => [0b10001, 0b10001, 0b10001, 0b10101, 0b10101, 0b11011, 0b10001],
-        'X' => [0b10001, 0b10001, 0b01010, 0b00100, 0b01010, 0b10001, 0b10001],
-        'Y' => [0b10001, 0b10001, 0b01010, 0b00100, 0b00100, 0b00100, 0b00100],
-        'Z' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b10000, 0b11111],
-        '0' => [0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110],
-        '1' => [0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
-        '2' => [0b01110, 0b10001, 0b00001, 0b00010, 0b00100, 0b01000, 0b11111],
-        '3' => [0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110],
-        '4' => [0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010],
-        '5' => [0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110],
-        '6' => [0b00110, 0b01000, 0b10000, 0b11110, 0b10001, 0b10001, 0b01110],
-        '7' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000],
-        '8' => [0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110],
-        '9' => [0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b01100],
-        ':' => [0b00000, 0b00100, 0b00100, 0b00000, 0b00100, 0b00100, 0b00000],
-        '.' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b00100, 0b00100],
-        '-' => [0b00000, 0b00000, 0b00000, 0b11111, 0b00000, 0b00000, 0b00000],
-        '>' => [0b10000, 0b01000, 0b00100, 0b00010, 0b00100, 0b01000, 0b10000],
-        '/' => [0b00001, 0b00010, 0b00010, 0b00100, 0b01000, 0b01000, 0b10000],
-        '(' => [0b00010, 0b00100, 0b01000, 0b01000, 0b01000, 0b00100, 0b00010],
-        ')' => [0b01000, 0b00100, 0b00010, 0b00010, 0b00010, 0b00100, 0b01000],
-        '_' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b11111],
+        'A' => [
+            0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001,
+        ],
+        'B' => [
+            0b11110, 0b10001, 0b10001, 0b11110, 0b10001, 0b10001, 0b11110,
+        ],
+        'C' => [
+            0b01110, 0b10001, 0b10000, 0b10000, 0b10000, 0b10001, 0b01110,
+        ],
+        'D' => [
+            0b11100, 0b10010, 0b10001, 0b10001, 0b10001, 0b10010, 0b11100,
+        ],
+        'E' => [
+            0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111,
+        ],
+        'F' => [
+            0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b10000,
+        ],
+        'G' => [
+            0b01110, 0b10001, 0b10000, 0b10111, 0b10001, 0b10001, 0b01110,
+        ],
+        'H' => [
+            0b10001, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001,
+        ],
+        'I' => [
+            0b01110, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110,
+        ],
+        'J' => [
+            0b00111, 0b00010, 0b00010, 0b00010, 0b10010, 0b10010, 0b01100,
+        ],
+        'K' => [
+            0b10001, 0b10010, 0b10100, 0b11000, 0b10100, 0b10010, 0b10001,
+        ],
+        'L' => [
+            0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111,
+        ],
+        'M' => [
+            0b10001, 0b11011, 0b10101, 0b10101, 0b10001, 0b10001, 0b10001,
+        ],
+        'N' => [
+            0b10001, 0b11001, 0b10101, 0b10011, 0b10001, 0b10001, 0b10001,
+        ],
+        'O' => [
+            0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110,
+        ],
+        'P' => [
+            0b11110, 0b10001, 0b10001, 0b11110, 0b10000, 0b10000, 0b10000,
+        ],
+        'Q' => [
+            0b01110, 0b10001, 0b10001, 0b10001, 0b10101, 0b10010, 0b01101,
+        ],
+        'R' => [
+            0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001,
+        ],
+        'S' => [
+            0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110,
+        ],
+        'T' => [
+            0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100,
+        ],
+        'U' => [
+            0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110,
+        ],
+        'V' => [
+            0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01010, 0b00100,
+        ],
+        'W' => [
+            0b10001, 0b10001, 0b10001, 0b10101, 0b10101, 0b11011, 0b10001,
+        ],
+        'X' => [
+            0b10001, 0b10001, 0b01010, 0b00100, 0b01010, 0b10001, 0b10001,
+        ],
+        'Y' => [
+            0b10001, 0b10001, 0b01010, 0b00100, 0b00100, 0b00100, 0b00100,
+        ],
+        'Z' => [
+            0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b10000, 0b11111,
+        ],
+        '0' => [
+            0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110,
+        ],
+        '1' => [
+            0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110,
+        ],
+        '2' => [
+            0b01110, 0b10001, 0b00001, 0b00010, 0b00100, 0b01000, 0b11111,
+        ],
+        '3' => [
+            0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110,
+        ],
+        '4' => [
+            0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010,
+        ],
+        '5' => [
+            0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110,
+        ],
+        '6' => [
+            0b00110, 0b01000, 0b10000, 0b11110, 0b10001, 0b10001, 0b01110,
+        ],
+        '7' => [
+            0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000,
+        ],
+        '8' => [
+            0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110,
+        ],
+        '9' => [
+            0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b01100,
+        ],
+        ':' => [
+            0b00000, 0b00100, 0b00100, 0b00000, 0b00100, 0b00100, 0b00000,
+        ],
+        '.' => [
+            0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b00100, 0b00100,
+        ],
+        '-' => [
+            0b00000, 0b00000, 0b00000, 0b11111, 0b00000, 0b00000, 0b00000,
+        ],
+        '>' => [
+            0b10000, 0b01000, 0b00100, 0b00010, 0b00100, 0b01000, 0b10000,
+        ],
+        '/' => [
+            0b00001, 0b00010, 0b00010, 0b00100, 0b01000, 0b01000, 0b10000,
+        ],
+        '(' => [
+            0b00010, 0b00100, 0b01000, 0b01000, 0b01000, 0b00100, 0b00010,
+        ],
+        ')' => [
+            0b01000, 0b00100, 0b00010, 0b00010, 0b00010, 0b00100, 0b01000,
+        ],
+        '_' => [
+            0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b11111,
+        ],
         _ => [0b00000; 7],
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn render_scale_scales_framebuffers_not_screen_scale() {
+        let mut env = i2d64_core::env::Environment::new(i2d64_core::settings::Settings::default());
+        let base = screen_scale(&env);
+        env.settings.render_scale = 0.5;
+        assert_eq!(screen_scale(&env), base);
+        env.settings.render_scale = 3.0;
+        assert_eq!(screen_scale(&env), base);
+    }
+
     use super::*;
 
     #[test]
@@ -7425,7 +7645,6 @@ mod tests {
         assert_eq!(out.len(), 8);
     }
 }
-
 
 #[cfg(test)]
 mod audio_keyboard_tests {
@@ -7475,7 +7694,11 @@ mod audio_keyboard_tests {
         regs.x[4] = 44_100;
         s_alBufferData(&mut env, &mut regs);
         assert_eq!(
-            crate::state(&mut env).graphics.al_buffers.get(&1).map(|b| b.samples.clone()),
+            crate::state(&mut env)
+                .graphics
+                .al_buffers
+                .get(&1)
+                .map(|b| b.samples.clone()),
             Some(pcm.clone())
         );
 

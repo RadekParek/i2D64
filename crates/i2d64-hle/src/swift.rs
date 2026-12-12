@@ -279,8 +279,9 @@ pub fn s_hasher_finalize(env: &mut Environment, regs: &mut Regs) {
 // ---------------------------------------------------------------------------
 
 fn arc_counts() -> &'static std::sync::Mutex<std::collections::HashMap<u64, (i64, i64)>> {
-    static TABLE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<u64, (i64, i64)>>> =
-        std::sync::OnceLock::new();
+    static TABLE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<u64, (i64, i64)>>,
+    > = std::sync::OnceLock::new();
     TABLE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
@@ -661,7 +662,10 @@ pub fn register(table: &mut Vec<(&'static str, HostFn)>) {
     table.push(("swift_task_dealloc", s_swift_task_dealloc));
     table.push(("swift_once", s_swift_once));
     table.push(("swift_getTypeByMangledNameInContext", s_swift_type_by_name));
-    table.push(("swift_getTypeByMangledNameInMetadataState", s_swift_type_by_name));
+    table.push((
+        "swift_getTypeByMangledNameInMetadataState",
+        s_swift_type_by_name,
+    ));
     table.push(("swift_getTypeByMangledName", s_swift_type_by_name));
     table.push(("swift_checkMetadataState", s_swift_check_metadata));
     table.push(("swift_conformsToProtocol", s_swift_conforms_to_protocol));

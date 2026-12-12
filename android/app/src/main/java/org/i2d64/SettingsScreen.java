@@ -1,64 +1,114 @@
 package org.i2d64;
 
 import android.app.Activity;
+import android.app.ActivityManager;
 import android.content.Context;
 import android.content.SharedPreferences;
-import android.view.Gravity;
 import android.view.View;
-import android.view.ViewGroup;
 import android.widget.AdapterView;
 import android.widget.ArrayAdapter;
 import android.widget.CompoundButton;
 import android.widget.LinearLayout;
+import android.widget.RadioGroup;
 import android.widget.ScrollView;
 import android.widget.Spinner;
-import android.widget.RadioButton;
-import android.widget.RadioGroup;
 import android.widget.Switch;
 import android.widget.TextView;
-import android.widget.Toast;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 
 /**
- * Runtime settings screen: target iOS device model, HLE call tracing,
- * verbose debug logging, and auto-stub behavior.
+ * Runtime settings: device profile, graphics, language, RAM, logging,
+ * display and execution switches. Everything applies live.
  */
 public final class SettingsScreen {
     private static final String PREFS = "i2d64_settings_v2";
-    private static final String[] FALLBACK_MODELS = new String[]{
-            "iPhone14,7\tiPhone 14\t1170x2532\t390x844\t3",
-            "iPhone15,2\tiPhone 14 Pro\t1179x2556\t393x852\t3",
-            "iPhone16,2\tiPhone 15 Pro Max\t1290x2796\t430x932\t3",
-            "iPhone10,4\tiPhone 8\t750x1334\t375x667\t2",
-            "iPad13,18\tiPad (10th gen)\t1640x2360\t820x1180\t2"
+
+    private static final String[] SCALE_LABELS = {"0.5x", "1x", "2x", "3x"};
+    private static final double[] SCALES = {0.5, 1.0, 2.0, 3.0};
+
+    private static final String[] BACKEND_LABELS = {"Vulkan", "OpenGL ES 3.2", "ANGLE"};
+    private static final String[] BACKEND_KEYS = {"vulkan", "gles", "angle"};
+
+    private static final String[] LOG_LABELS = {"Off", "On", "Verbose"};
+    private static final String[] LOG_KEYS = {"off", "on", "verbose"};
+
+    private static final String[] LANG_LABELS = {
+            "Device default", "English", "Slovenčina", "Čeština", "Polski", "Magyar",
+            "Deutsch", "Español", "Français", "Italiano", "Português", "Nederlands",
+            "Русский", "日本語", "한국어", "中文"
     };
+    private static final String[] LANG_KEYS = {
+            "", "en", "sk", "cs", "pl", "hu",
+            "de", "es", "fr", "it", "pt", "nl",
+            "ru", "ja", "ko", "zh"
+    };
+
+    private static final String[] RAM_LABELS = {
+            "Device default", "2 GB", "4 GB", "6 GB", "8 GB", "12 GB", "16 GB", "32 GB"
+    };
+    private static final int[] RAM_MB = {0, 2048, 4096, 6144, 8192, 12288, 16384, 32768};
 
     private SettingsScreen() {}
 
-    private static final String[] SCALE_LABELS = {"Off", "0.5x", "2x", "3x"};
-    private static final double[] SCALES = {1.0, 0.5, 2.0, 3.0};
-
     private static int scaleChoice(SharedPreferences prefs) {
-        int i = prefs.getInt("scalehack", 0);
-        return i >= 0 && i < SCALES.length ? i : 0;
+        int i = prefs.getInt("render_scale", 1);
+        return i >= 0 && i < SCALES.length ? i : 1;
+    }
+
+    /** Effective language code: the override, or the device language. */
+    public static String effectiveLanguage(Context c) {
+        String lang = c.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .getString("language", "");
+        return lang == null || lang.isEmpty() ? Locale.getDefault().getLanguage() : lang;
+    }
+
+    /** Total device RAM in MiB (rounded to the nearest GiB). */
+    public static int deviceRamMb(Context c) {
+        ActivityManager am = (ActivityManager) c.getSystemService(Context.ACTIVITY_SERVICE);
+        if (am != null) {
+            ActivityManager.MemoryInfo mi = new ActivityManager.MemoryInfo();
+            am.getMemoryInfo(mi);
+            if (mi.totalMem > 0) {
+                return (int) Math.max(2048, (mi.totalMem / (1024 * 1024) + 512) / 1024 * 1024);
+            }
+        }
+        return 12288;
+    }
+
+    private static int ramLimitMb(Context c, SharedPreferences prefs) {
+        int mb = prefs.getInt("ram_limit_mb", 0);
+        return mb > 0 ? mb : deviceRamMb(c);
     }
 
     public static void loadPersisted(Context c) {
         SharedPreferences prefs = c.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
-        String deviceId = prefs.getString("device_id", "iPhone14,7");
+        String deviceId = prefs.getString("device_id", "iphone15promax");
         boolean autoStub = prefs.getBoolean("auto_stub", false);
-        boolean traceHle = prefs.getBoolean("trace_hle", true);
-        boolean verboseLog = prefs.getBoolean("verbose_log", false);
         boolean vsync = prefs.getBoolean("vsync", true);
         int refreshHz = prefs.getInt("refresh_rate_hz", 120);
-        // Verbose logging also enables HLE tracing.
-        String logLevel = verboseLog ? "trace" : prefs.getString("log_level", "info");
-        NativeBridge.applySettings(deviceId, autoStub, traceHle || verboseLog, logLevel,
-                SCALES[scaleChoice(prefs)], prefs.getBoolean("network_access", false));
+        String logging = prefs.getString("log_mode", "");
+        if (logging == null || logging.isEmpty()) {
+            // Migrate the old trace/verbose switches.
+            boolean trace = prefs.getBoolean("trace_hle", true);
+            boolean verbose = prefs.getBoolean("verbose_log", false);
+            logging = verbose ? "verbose" : (trace ? "on" : "off");
+        }
+        String lang = effectiveLanguage(c);
+        NativeBridge.applySettings(
+                deviceId, autoStub, logging, SCALES[scaleChoice(prefs)],
+                prefs.getBoolean("network_access", false),
+                lang, ramLimitMb(c, prefs),
+                prefs.getString("graphics_backend", "vulkan"));
         NativeBridge.setDisplayRefreshRate(vsync, refreshHz);
         NativeBridge.setUncappedFps(prefs.getBoolean("uncapped_fps", false));
+    }
+
+    public static String graphicsBackend(Context c) {
+        return c.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .getString("graphics_backend", "vulkan");
     }
 
     public static boolean showHud(Context context) {
@@ -81,266 +131,259 @@ public final class SettingsScreen {
         int pad = Ui.dp(a, 16);
         root.setPadding(pad, Ui.dp(a, 12), pad, Ui.dp(a, 28));
 
-        // 1. Target Device Model
-        root.addView(Ui.sectionHeader(a, "TARGET IOS DEVICE"));
-        LinearLayout devCard = Ui.card(a);
-        devCard.addView(Ui.title(a, "Device Profile", 15f));
-        devCard.addView(Ui.subtitle(a, "Screen size and hardware identity reported to games."));
+        // --- GRAPHICS ---
+        root.addView(Ui.sectionHeader(a, "GRAPHICS"));
+        LinearLayout gfxCard = Ui.card(a);
+
+        final RadioGroup backendGroup = choiceGroup(a, BACKEND_LABELS,
+                indexOf(prefs.getString("graphics_backend", "vulkan"), BACKEND_KEYS));
+        gfxCard.addView(Ui.title(a, "Graphics backend", 15f));
+        gfxCard.addView(backendGroup);
+        backendGroup.setOnCheckedChangeListener(new RadioGroup.OnCheckedChangeListener() {
+            @Override
+            public void onCheckedChanged(RadioGroup group, int checkedId) {
+                prefs.edit().putString("graphics_backend",
+                        BACKEND_KEYS[checkedId - 1]).apply();
+                applyNow(a);
+            }
+        });
+
+        final RadioGroup scaleGroup = choiceGroup(a, SCALE_LABELS, scaleChoice(prefs));
+        gfxCard.addView(Ui.title(a, "Resolution scale", 15f));
+        gfxCard.addView(scaleGroup);
+        scaleGroup.setOnCheckedChangeListener(new RadioGroup.OnCheckedChangeListener() {
+            @Override
+            public void onCheckedChanged(RadioGroup group, int checkedId) {
+                prefs.edit().putInt("render_scale", checkedId - 1).apply();
+                applyNow(a);
+            }
+        });
+        root.addView(gfxCard);
+
+        // --- SYSTEM ---
+        root.addView(Ui.sectionHeader(a, "SYSTEM"));
+        LinearLayout sysCard = Ui.card(a);
 
         final List<String> modelIds = new ArrayList<>();
         final List<String> modelLabels = new ArrayList<>();
         String rawModels = NativeBridge.deviceModels();
-        String[] lines = (rawModels != null && !rawModels.trim().isEmpty())
-                ? rawModels.split("\n")
-                : FALLBACK_MODELS;
-        for (String line : lines) {
-            if (line == null || line.trim().isEmpty()) continue;
-            String[] cols = line.split("\t");
-            if (cols.length >= 5) {
-                modelIds.add(cols[0]);
-                modelLabels.add(cols[1] + " (" + cols[0] + ")");
-            }
-        }
-        if (modelIds.isEmpty()) {
-            for (String line : FALLBACK_MODELS) {
+        if (rawModels != null) {
+            for (String line : rawModels.split("\n")) {
+                if (line == null || line.trim().isEmpty()) continue;
                 String[] cols = line.split("\t");
-                modelIds.add(cols[0]);
-                modelLabels.add(cols[1] + " (" + cols[0] + ")");
+                if (cols.length >= 2) {
+                    modelIds.add(cols[0]);
+                    modelLabels.add(cols[1]);
+                }
             }
         }
-
-        final Spinner deviceSpinner = new Spinner(a, Spinner.MODE_DROPDOWN);
-        ArrayAdapter<String> devAdapter = new ArrayAdapter<String>(
-                a, android.R.layout.simple_spinner_item, modelLabels) {
-            @Override
-            public View getView(int position, View convertView, ViewGroup parent) {
-                TextView tv = (TextView) super.getView(position, convertView, parent);
-                tv.setTextColor(Ui.TEXT_PRIMARY);
-                tv.setTextSize(14f);
-                int p = Ui.dp(a, 12);
-                tv.setPadding(p, p, p, p);
-                return tv;
-            }
-
-            @Override
-            public View getDropDownView(int position, View convertView, ViewGroup parent) {
-                TextView tv = (TextView) super.getDropDownView(position, convertView, parent);
-                tv.setBackgroundColor(Ui.BG_ELEVATED);
-                tv.setTextColor(Ui.TEXT_PRIMARY);
-                tv.setTextSize(14f);
-                int p = Ui.dp(a, 14);
-                tv.setPadding(p, p, p, p);
-                return tv;
-            }
-        };
-        deviceSpinner.setAdapter(devAdapter);
-        deviceSpinner.setBackground(Ui.roundRect(a, Ui.BG_ELEVATED, Ui.BORDER, 10, 1));
-        LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT);
-        dlp.topMargin = Ui.dp(a, 10);
-
-        String currentDev = prefs.getString("device_id", "iPhone14,7");
-        int devIdx = modelIds.indexOf(currentDev);
+        sysCard.addView(Ui.title(a, "Device profile", 15f));
+        final Spinner deviceSpinner = spinner(a, modelLabels);
+        sysCard.addView(deviceSpinner);
+        String devSel = prefs.getString("device_id", "iphone15promax");
+        int devIdx = modelIds.indexOf(devSel);
         if (devIdx >= 0) deviceSpinner.setSelection(devIdx);
-        devCard.addView(deviceSpinner, dlp);
-        root.addView(devCard);
+        deviceSpinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+            @Override
+            public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
+                if (position >= 0 && position < modelIds.size()) {
+                    prefs.edit().putString("device_id", modelIds.get(position)).apply();
+                    applyNow(a);
+                }
+            }
 
-        // 2. Logging & Diagnostics
-        root.addView(Ui.sectionHeader(a, "LOGGING & DIAGNOSTICS"));
+            @Override
+            public void onNothingSelected(AdapterView<?> parent) {
+            }
+        });
+
+        sysCard.addView(Ui.title(a, "Language", 15f));
+        final Spinner langSpinner = spinner(a, java.util.Arrays.asList(LANG_LABELS));
+        sysCard.addView(langSpinner);
+        int langIdx = indexOf(prefs.getString("language", ""), LANG_KEYS);
+        langSpinner.setSelection(langIdx);
+        langSpinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+            @Override
+            public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
+                if (position >= 0 && position < LANG_KEYS.length) {
+                    prefs.edit().putString("language", LANG_KEYS[position]).apply();
+                    applyNow(a);
+                }
+            }
+
+            @Override
+            public void onNothingSelected(AdapterView<?> parent) {
+            }
+        });
+
+        sysCard.addView(Ui.title(a, "RAM limit", 15f));
+        final Spinner ramSpinner = spinner(a, java.util.Arrays.asList(RAM_LABELS));
+        sysCard.addView(ramSpinner);
+        int ramSel = prefs.getInt("ram_limit_mb", 0);
+        int ramIdx = 0;
+        for (int i = 0; i < RAM_MB.length; i++) {
+            if (RAM_MB[i] == ramSel) ramIdx = i;
+        }
+        ramSpinner.setSelection(ramIdx);
+        ramSpinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+            @Override
+            public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
+                if (position >= 0 && position < RAM_MB.length) {
+                    prefs.edit().putInt("ram_limit_mb", RAM_MB[position]).apply();
+                    applyNow(a);
+                }
+            }
+
+            @Override
+            public void onNothingSelected(AdapterView<?> parent) {
+            }
+        });
+        root.addView(sysCard);
+
+        // --- LOGGING ---
+        root.addView(Ui.sectionHeader(a, "LOGGING"));
         LinearLayout logCard = Ui.card(a);
-
-        final Switch traceHleSwitch = new Switch(a);
-        traceHleSwitch.setChecked(prefs.getBoolean("trace_hle", true));
-        logCard.addView(switchRow(a,
-                "Trace HLE Calls",
-                "Record HLE calls and objc_msgSend traffic to the Logs tab.",
-                traceHleSwitch));
-
-        View div1 = new View(a);
-        div1.setBackgroundColor(Ui.BORDER);
-        LinearLayout.LayoutParams divLp1 = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, Ui.dp(a, 1));
-        divLp1.topMargin = Ui.dp(a, 12);
-        divLp1.bottomMargin = Ui.dp(a, 12);
-        logCard.addView(div1, divLp1);
-
-        final Switch verboseSwitch = new Switch(a);
-        verboseSwitch.setChecked(prefs.getBoolean("verbose_log", false));
-        logCard.addView(switchRow(a,
-                "Verbose Logging (Debug)",
-                "Record detailed HLE calls, symbol resolution, file I/O, signals and threads. This can slow down games.",
-                verboseSwitch));
+        logCard.addView(Ui.title(a, "Logging", 15f));
+        final RadioGroup logGroup = choiceGroup(a, LOG_LABELS, indexOf(prefs.getString("log_mode", "on"), LOG_KEYS));
+        logCard.addView(logGroup);
+        logGroup.setOnCheckedChangeListener(new RadioGroup.OnCheckedChangeListener() {
+            @Override
+            public void onCheckedChanged(RadioGroup group, int checkedId) {
+                prefs.edit().putString("log_mode", LOG_KEYS[checkedId - 1]).apply();
+                applyNow(a);
+            }
+        });
         root.addView(logCard);
 
-        // 3. Display & Frame Pacing (VSync & 120Hz+)
-        root.addView(Ui.sectionHeader(a, "DISPLAY & FRAME PACING"));
+        // --- DISPLAY ---
+        root.addView(Ui.sectionHeader(a, "DISPLAY"));
         LinearLayout dispCard = Ui.card(a);
+
+        final Switch showHudSwitch = new Switch(a);
+        showHudSwitch.setChecked(prefs.getBoolean("show_hud", true));
+        dispCard.addView(switchRow(a, "Show HUD", showHudSwitch));
+        showHudSwitch.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
+            @Override
+            public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
+                prefs.edit().putBoolean("show_hud", isChecked).apply();
+            }
+        });
+
         final Switch uncappedSwitch = new Switch(a);
         uncappedSwitch.setChecked(prefs.getBoolean("uncapped_fps", false));
-        dispCard.addView(switchRow(a,
-                "Uncapped FPS",
-                "No frame limit. Overrides VSync while on.",
-                uncappedSwitch));
-        final Switch vsyncSwitch = new Switch(a);
-        vsyncSwitch.setChecked(prefs.getBoolean("vsync", true));
-        final View vsyncLabel = switchRow(a,
-                "VSync & ProMotion",
-                "Match the display refresh rate (60/90/120 Hz).",
-                vsyncSwitch);
-        dispCard.addView(vsyncLabel);
-        final Runnable syncVsyncEnabled = new Runnable() {
-            @Override
-            public void run() {
-                boolean off = uncappedSwitch.isChecked();
-                vsyncSwitch.setEnabled(!off);
-                vsyncLabel.setAlpha(off ? 0.35f : 1f);
-            }
-        };
-        syncVsyncEnabled.run();
+        dispCard.addView(switchRow(a, "Uncapped FPS", uncappedSwitch));
         uncappedSwitch.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
             @Override
             public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
-                syncVsyncEnabled.run();
+                prefs.edit().putBoolean("uncapped_fps", isChecked).apply();
                 NativeBridge.setUncappedFps(isChecked);
             }
         });
-        final Switch showHudSwitch = new Switch(a);
-        showHudSwitch.setChecked(prefs.getBoolean("show_hud", true));
-        dispCard.addView(switchRow(a, "Show HUD", "FPS, draw calls, CPU, GPU and RAM overlay in games.", showHudSwitch));
-        dispCard.addView(Ui.subtitle(a, "Render scale (applies on relaunch)"));
-        final RadioGroup scaleOptions = new RadioGroup(a);
-        scaleOptions.setOrientation(RadioGroup.HORIZONTAL);
-        final int[] scaleIds = new int[SCALES.length];
-        for (int i = 0; i < scaleIds.length; i++) {
-            RadioButton option = new RadioButton(a);
-            scaleIds[i] = View.generateViewId();
-            option.setId(scaleIds[i]);
-            option.setText(SCALE_LABELS[i]);
-            option.setTextColor(Ui.TEXT_PRIMARY);
-            scaleOptions.addView(option);
-        }
-        scaleOptions.check(scaleIds[scaleChoice(prefs)]);
-        dispCard.addView(scaleOptions);
+
+        final Switch vsyncSwitch = new Switch(a);
+        vsyncSwitch.setChecked(prefs.getBoolean("vsync", true));
+        dispCard.addView(switchRow(a, "ProMotion", vsyncSwitch));
+        vsyncSwitch.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
+            @Override
+            public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
+                prefs.edit().putBoolean("vsync", isChecked).apply();
+                NativeBridge.setDisplayRefreshRate(isChecked, prefs.getInt("refresh_rate_hz", 120));
+            }
+        });
         root.addView(dispCard);
 
-        // 4. Execution Policy
-        root.addView(Ui.sectionHeader(a, "EXECUTION POLICY"));
+        // --- EXECUTION ---
+        root.addView(Ui.sectionHeader(a, "EXECUTION"));
         LinearLayout execCard = Ui.card(a);
 
         final Switch autoStubSwitch = new Switch(a);
         autoStubSwitch.setChecked(prefs.getBoolean("auto_stub", false));
-        execCard.addView(switchRow(a,
-                "Auto-Stub Unimplemented Symbols",
-                "Return 0 from missing symbols instead of stopping. Debugging aid.",
-                autoStubSwitch));
-        final Switch networkSwitch = new Switch(a);
-        networkSwitch.setChecked(prefs.getBoolean("network_access", false));
-        execCard.addView(switchRow(a, "Network access",
-                "Allow games to use the network. Applies on relaunch.", networkSwitch));
-        root.addView(execCard);
-
-        final Runnable persistAndApply = new Runnable() {
-            @Override
-            public void run() {
-                int idx = deviceSpinner.getSelectedItemPosition();
-                String devId = (idx >= 0 && idx < modelIds.size()) ? modelIds.get(idx) : "iPhone14,7";
-                boolean autoStub = autoStubSwitch.isChecked();
-                boolean traceHle = traceHleSwitch.isChecked();
-                boolean verbose = verboseSwitch.isChecked();
-                boolean vsync = vsyncSwitch.isChecked();
-                boolean uncapped = uncappedSwitch.isChecked();
-                String level = verbose ? "trace" : "info";
-                int selected = 0;
-                for (int i = 0; i < scaleIds.length; i++) {
-                    if (scaleIds[i] == scaleOptions.getCheckedRadioButtonId()) selected = i;
-                }
-
-                prefs.edit()
-                        .putString("device_id", devId)
-                        .putBoolean("auto_stub", autoStub)
-                        .putBoolean("trace_hle", traceHle)
-                        .putBoolean("verbose_log", verbose)
-                        .putBoolean("vsync", vsync)
-                        .putBoolean("uncapped_fps", uncapped)
-                        .putBoolean("network_access", networkSwitch.isChecked())
-                        .putBoolean("show_hud", showHudSwitch.isChecked())
-                        .putString("log_level", level)
-                        .putInt("scalehack", selected)
-                        .apply();
-
-                NativeBridge.applySettings(devId, autoStub, traceHle || verbose, level,
-                        SCALES[selected], networkSwitch.isChecked());
-                NativeBridge.setDisplayRefreshRate(vsync, prefs.getInt("refresh_rate_hz", 120));
-            }
-        };
-
-        deviceSpinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
-            private boolean initialized = false;
-
-            @Override
-            public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
-                if (!initialized) {
-                    initialized = true;
-                    return;
-                }
-                persistAndApply.run();
-            }
-
-            @Override
-            public void onNothingSelected(AdapterView<?> parent) {}
-        });
-
-        CompoundButton.OnCheckedChangeListener toggleListener = new CompoundButton.OnCheckedChangeListener() {
+        execCard.addView(switchRow(a, "Auto-stub unimplemented APIs", autoStubSwitch));
+        autoStubSwitch.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
             @Override
             public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
-                persistAndApply.run();
-            }
-        };
-        traceHleSwitch.setOnCheckedChangeListener(toggleListener);
-        verboseSwitch.setOnCheckedChangeListener(toggleListener);
-        vsyncSwitch.setOnCheckedChangeListener(toggleListener);
-        showHudSwitch.setOnCheckedChangeListener(toggleListener);
-        networkSwitch.setOnCheckedChangeListener(toggleListener);
-        autoStubSwitch.setOnCheckedChangeListener(toggleListener);
-        scaleOptions.setOnCheckedChangeListener((group, id) -> persistAndApply.run());
-
-        // Save button
-        TextView saveBtn = Ui.button(a, "Save & Apply Settings", true, new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                persistAndApply.run();
-                Toast.makeText(a, "Settings applied", Toast.LENGTH_SHORT).show();
+                prefs.edit().putBoolean("auto_stub", isChecked).apply();
+                applyNow(a);
             }
         });
-        LinearLayout.LayoutParams sblp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT);
-        sblp.topMargin = Ui.dp(a, 14);
-        root.addView(saveBtn, sblp);
+
+        final Switch netSwitch = new Switch(a);
+        netSwitch.setChecked(prefs.getBoolean("network_access", false));
+        execCard.addView(switchRow(a, "Network access", netSwitch));
+        netSwitch.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
+            @Override
+            public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
+                prefs.edit().putBoolean("network_access", isChecked).apply();
+                applyNow(a);
+            }
+        });
+        root.addView(execCard);
 
         scroll.addView(root);
         return scroll;
     }
 
-    private static View switchRow(Context c, String titleText, String subText, Switch sw) {
-        LinearLayout row = new LinearLayout(c);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setGravity(Gravity.CENTER_VERTICAL);
+    private static void applyNow(Context c) {
+        loadPersisted(c);
+    }
 
-        LinearLayout textCol = new LinearLayout(c);
-        textCol.setOrientation(LinearLayout.VERTICAL);
+    private static int indexOf(String key, String[] keys) {
+        for (int i = 0; i < keys.length; i++) {
+            if (keys[i].equals(key)) return i;
+        }
+        return key.isEmpty() ? 0 : 1;
+    }
+
+    private static Spinner spinner(Context a, List<String> labels) {
+        Spinner s = new Spinner(a, Spinner.MODE_DROPDOWN);
+        ArrayAdapter<String> adapter = new ArrayAdapter<>(a,
+                android.R.layout.simple_spinner_dropdown_item, labels);
+        s.setAdapter(adapter);
+        s.setBackground(Ui.roundRect(a, Ui.BG_ELEVATED, Ui.BORDER, 10, 1));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = Ui.dp(a, 8);
+        lp.bottomMargin = Ui.dp(a, 8);
+        s.setLayoutParams(lp);
+        return s;
+    }
+
+    private static RadioGroup choiceGroup(Context a, String[] labels, int checked) {
+        RadioGroup group = new RadioGroup(a);
+        group.setOrientation(RadioGroup.HORIZONTAL);
+        for (int i = 0; i < labels.length; i++) {
+            android.widget.RadioButton rb = new android.widget.RadioButton(a);
+            rb.setId(i + 1);
+            rb.setText(labels[i]);
+            rb.setTextSize(13f);
+            rb.setTextColor(Ui.TEXT_SECONDARY);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+            lp.rightMargin = Ui.dp(a, 14);
+            group.addView(rb, lp);
+        }
+        group.check(checked + 1);
+        LinearLayout.LayoutParams glp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        glp.topMargin = Ui.dp(a, 4);
+        group.setLayoutParams(glp);
+        return group;
+    }
+
+    private static LinearLayout switchRow(Context a, String title, Switch sw) {
+        LinearLayout row = new LinearLayout(a);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = Ui.dp(a, 10);
+        lp.bottomMargin = Ui.dp(a, 2);
+        row.setLayoutParams(lp);
+
+        TextView label = Ui.title(a, title, 15f);
         LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(
                 0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
-        tlp.rightMargin = Ui.dp(c, 12);
-        textCol.setLayoutParams(tlp);
-
-        textCol.addView(Ui.title(c, titleText, 15f));
-        TextView sub = Ui.subtitle(c, subText);
-        sub.setPadding(0, Ui.dp(c, 2), 0, 0);
-        textCol.addView(sub);
-
-        row.addView(textCol);
+        row.addView(label, tlp);
         row.addView(sw);
         return row;
     }

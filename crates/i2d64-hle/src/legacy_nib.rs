@@ -52,8 +52,14 @@ impl<'a> Archive<'a> {
         fn geometry(data: &Value) -> Option<Vec<f64>> {
             let Value::Data(raw) = data else { return None };
             let raw = raw.strip_prefix(&[7])?;
-            if raw.len() % 8 != 0 { return None; }
-            Some(raw.chunks_exact(8).map(|part| f64::from_le_bytes(part.try_into().unwrap())).collect())
+            if raw.len() % 8 != 0 {
+                return None;
+            }
+            Some(
+                raw.chunks_exact(8)
+                    .map(|part| f64::from_le_bytes(part.try_into().unwrap()))
+                    .collect(),
+            )
         }
         let bounds = geometry(record.get("UIBounds")?)
             .or_else(|| Some(numbers(self.string(record, "UIBounds")?).collect()))?;
@@ -64,8 +70,15 @@ impl<'a> Archive<'a> {
             bounds.next()?,
             bounds.next()?,
         ];
-        let mut center = record.get("UICenter").and_then(geometry)
-            .unwrap_or_else(|| self.string(record, "UICenter").into_iter().flat_map(numbers).collect())
+        let mut center = record
+            .get("UICenter")
+            .and_then(geometry)
+            .unwrap_or_else(|| {
+                self.string(record, "UICenter")
+                    .into_iter()
+                    .flat_map(numbers)
+                    .collect()
+            })
             .into_iter();
         let left = center.next().map_or(x, |cx| cx - width / 2.0);
         let top = center.next().map_or(y, |cy| cy - height / 2.0);
@@ -177,9 +190,15 @@ fn parse_nib_archive(bytes: &[u8]) -> Option<Value> {
         let key = *keys.get(var(&mut value_data)?)?;
         let kind = take(&mut value_data, 1)?[0];
         let value = match kind {
-            0..=3 => { take(&mut value_data, 1 << kind)?; None }
+            0..=3 => {
+                take(&mut value_data, 1 << kind)?;
+                None
+            }
             4 | 5 | 9 => None,
-            6 | 7 => { take(&mut value_data, if kind == 6 { 4 } else { 8 })?; None }
+            6 | 7 => {
+                take(&mut value_data, if kind == 6 { 4 } else { 8 })?;
+                None
+            }
             8 => {
                 let len = var(&mut value_data)?;
                 let raw = take(&mut value_data, len)?;
@@ -199,18 +218,28 @@ fn parse_nib_archive(bytes: &[u8]) -> Option<Value> {
         let count = var(&mut objects)?;
         let fields = values.get(start..start.checked_add(count)?)?;
         let record = match class {
-            "NSString" => fields.iter().find_map(|(key, value)| {
-                if let ("NS.bytes", Some(Value::Data(raw))) = (*key, value) {
-                    Some(Value::String(std::str::from_utf8(raw).ok()?.to_owned()))
-                } else {
-                    None
-                }
-            }).unwrap_or_else(|| Value::String(String::new())),
+            "NSString" => fields
+                .iter()
+                .find_map(|(key, value)| {
+                    if let ("NS.bytes", Some(Value::Data(raw))) = (*key, value) {
+                        Some(Value::String(std::str::from_utf8(raw).ok()?.to_owned()))
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or_else(|| Value::String(String::new())),
             "NSArray" | "NSMutableArray" => Value::Dict(vec![(
                 "NS.objects".into(),
-                Value::Array(fields.iter().filter_map(|(key, value)| {
-                    (*key == "UINibEncoderEmptyKey").then(|| value.clone()).flatten()
-                }).collect()),
+                Value::Array(
+                    fields
+                        .iter()
+                        .filter_map(|(key, value)| {
+                            (*key == "UINibEncoderEmptyKey")
+                                .then(|| value.clone())
+                                .flatten()
+                        })
+                        .collect(),
+                ),
             )]),
             _ => {
                 let index = object_count.checked_add(class_index)?;
@@ -227,7 +256,10 @@ fn parse_nib_archive(bytes: &[u8]) -> Option<Value> {
     }
     let top = records.first()?.clone();
     for class in classes {
-        records.push(Value::Dict(vec![("$classname".into(), Value::String(class.into()))]));
+        records.push(Value::Dict(vec![(
+            "$classname".into(),
+            Value::String(class.into()),
+        )]));
     }
     Some(Value::Dict(vec![
         ("$archiver".into(), Value::String("NSKeyedArchiver".into())),
