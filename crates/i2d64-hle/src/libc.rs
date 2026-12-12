@@ -10619,7 +10619,7 @@ fn s_semaphore_create(env: &mut Environment, regs: &mut Regs) {
         regs.set_ret_int(KERN_INVALID_ARGUMENT);
         return;
     }
-    if env.legacy_mach_sync {
+    if env.legacy_sync {
         // #46 semantics for pre-iOS-9-era games: every creation handed out
         // the constant port 0x501 and the whole semaphore family was an
         // instant-success no-op. Games tuned against that never block here.
@@ -10638,7 +10638,7 @@ fn s_semaphore_create(env: &mut Environment, regs: &mut Regs) {
 }
 
 fn s_semaphore_destroy(env: &mut Environment, regs: &mut Regs) {
-    if env.legacy_mach_sync {
+    if env.legacy_sync {
         regs.set_ret_int(0);
         return;
     }
@@ -10667,7 +10667,7 @@ fn mach_semaphore_signal(env: &mut Environment, port: u32, all: bool) -> u64 {
 }
 
 fn s_semaphore_signal(env: &mut Environment, regs: &mut Regs) {
-    if env.legacy_mach_sync {
+    if env.legacy_sync {
         regs.set_ret_int(0);
         return;
     }
@@ -10675,7 +10675,7 @@ fn s_semaphore_signal(env: &mut Environment, regs: &mut Regs) {
 }
 
 fn s_semaphore_signal_all(env: &mut Environment, regs: &mut Regs) {
-    if env.legacy_mach_sync {
+    if env.legacy_sync {
         regs.set_ret_int(0);
         return;
     }
@@ -10716,7 +10716,7 @@ fn mach_semaphore_wait(env: &mut Environment, port: u32, deadline: Option<Instan
 }
 
 fn s_semaphore_wait(env: &mut Environment, regs: &mut Regs) {
-    if env.legacy_mach_sync {
+    if env.legacy_sync {
         regs.set_ret_int(0);
         return;
     }
@@ -10724,7 +10724,7 @@ fn s_semaphore_wait(env: &mut Environment, regs: &mut Regs) {
 }
 
 fn s_semaphore_timedwait(env: &mut Environment, regs: &mut Regs) {
-    if env.legacy_mach_sync {
+    if env.legacy_sync {
         regs.set_ret_int(0);
         return;
     }
@@ -10740,7 +10740,7 @@ fn s_semaphore_timedwait(env: &mut Environment, regs: &mut Regs) {
 }
 
 fn s_semaphore_wait_signal(env: &mut Environment, regs: &mut Regs) {
-    if env.legacy_mach_sync {
+    if env.legacy_sync {
         regs.set_ret_int(0);
         return;
     }
@@ -10767,7 +10767,7 @@ pub(crate) fn next_mach_port_name() -> u32 {
 
 fn s_mach_port_allocate(env: &mut Environment, regs: &mut Regs) {
     let name_out = regs.arg_int(2);
-    if env.legacy_mach_sync {
+    if env.legacy_sync {
         // #46 handed out the constant 0x401 for every allocation.
         if name_out >= 0x1000 {
             unsafe { crate::guest_write_u32(name_out, 0x401) };
@@ -10787,7 +10787,7 @@ fn s_mach_port_allocate(env: &mut Environment, regs: &mut Regs) {
 
 /// Route inline Mach messages between receive ports in the emulated task.
 fn s_mach_msg(env: &mut Environment, regs: &mut Regs) {
-    if env.legacy_mach_sync {
+    if env.legacy_sync {
         // #46 semantics: mach_msg was an instant-success no-op for
         // #46-era games (their IPC never actually moved data).
         regs.set_ret_int(0);
@@ -13263,7 +13263,7 @@ mod pid_consistency_tests {
 }
 
 #[cfg(test)]
-mod legacy_mach_sync_tests {
+mod legacy_sync_tests {
     use super::*;
     use i2d64_core::abi::Regs;
     use i2d64_core::env::Environment;
@@ -13276,7 +13276,7 @@ mod legacy_mach_sync_tests {
     #[test]
     fn legacy_semaphores_match_no46_stub_behavior() {
         let mut env = Environment::new(Settings::default());
-        env.legacy_mach_sync = true;
+        env.legacy_sync = true;
         let mut regs = Regs::new();
 
         let sem_out = guest_malloc(4).to_bits();
@@ -13327,7 +13327,7 @@ mod legacy_mach_sync_tests {
     #[test]
     fn modern_semaphores_keep_real_behavior() {
         let mut env = Environment::new(Settings::default());
-        assert!(!env.legacy_mach_sync);
+        assert!(!env.legacy_sync);
         let mut regs = Regs::new();
 
         let sem_out = guest_malloc(4).to_bits();
