@@ -1,5 +1,25 @@
 # Changelog
 
+## 2026-12-13 — MC 1.17 loading: strcmp fast path, flood filtering, CA bundle
+- `strcmp`/`strncmp` compare unsigned bytes directly in guest memory.
+  The old body copied both arguments into heap `String`s through a lossy
+  UTF-8 round-trip on every call — two allocations and two copies per
+  call, at 100k+ calls per second during world loading. (Binary keys
+  with bytes >= 0x80 now also compare exactly like real libc.)
+- The trace noise filter drops the remaining pure-function floods
+  (`strcmp`/`strncmp`, `memcmp`, `memcpy`, `memmove`, `push_back`) and
+  render-state spam (`glVertexAttribPointer`, `glBindBuffer`, `glUniform`,
+  `glDraw*`, `glTexImage*`, `glBindTexture`, `glTexParameteri`) — together
+  hundreds of thousands of identical-shape calls per second across both
+  Minecrafts. Condition waits, I/O, syscalls, lock lifecycle, math and
+  rare GL (shader/link/compile) stay in the crash-call ring; verbose mode
+  still traces everything.
+- Missing `cert.pem` (libHttpClient looks for its OpenSSL bundle at a
+  build-machine path) now falls back to the host's CA certificates,
+  cached in the sandbox — strictly closer to real iOS than ENOENT, and
+  it keeps the HTTP stack from unwinding a worker thread on a cert load
+  failure.
+
 ## 2026-12-13 — Minecraft 1.17 fps: cheaper hot calls, smarter clock boosts
 - The trace noise filter now also drops lock/unlock pairs (`std::mutex`,
   `pthread_mutex_*`, `try_lock`) and `_tlv_bootstrap`: together they were

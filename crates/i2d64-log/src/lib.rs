@@ -310,6 +310,24 @@ pub fn trace_is_noise(sym: &str) -> bool {
         "pthread_mutex_lock",
         "pthread_mutex_unlock",
         "pthread_mutex_trylock",
+        // Pure-function floods: hundreds of thousands of identical-shape
+        // calls per second in the Minecrafts with no state to inspect.
+        "strcmp",
+        "strncmp",
+        "memcmp",
+        "memcpy",
+        "memmove",
+        "push_backEc",
+        // Render-state spam: hundreds per frame, one line of signal.
+        "glVertexAttribPointer",
+        "glBindBuffer",
+        "glUniform",
+        "glDrawElements",
+        "glDrawArrays",
+        "glTexImage",
+        "glTexSubImage",
+        "glBindTexture",
+        "glTexParameteri",
     ];
     if NOISE.iter().any(|n| sym.contains(n)) {
         return true;
@@ -715,17 +733,27 @@ mod noise_filter_tests {
         assert!(trace_is_noise("pthread_mutex_trylock"));
         assert!(trace_is_noise("_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEED1Ev"));
         assert!(trace_is_noise("_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEC1ERKS5_"));
-        // Algorithms, I/O, locks and GL stay in the ring.
-        assert!(!trace_is_noise("memcmp"));
-        assert!(!trace_is_noise("memcpy"));
+        // Pure-function and render-state floods are dropped.
+        assert!(trace_is_noise("strcmp"));
+        assert!(trace_is_noise("strncmp"));
+        assert!(trace_is_noise("memcmp"));
+        assert!(trace_is_noise("memcpy"));
+        assert!(trace_is_noise("memmove"));
+        assert!(trace_is_noise("_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE9push_backEc"));
+        assert!(trace_is_noise("glDrawElements"));
+        assert!(trace_is_noise("glVertexAttribPointer"));
+        assert!(trace_is_noise("glUniformMatrix4fv"));
+        assert!(trace_is_noise("glTexImage2D"));
+        // Signal stays in: condvars, lock lifecycle, math, I/O, rare GL.
         assert!(!trace_is_noise("sin"));
+        assert!(!trace_is_noise("fopen"));
         assert!(!trace_is_noise("_ZNSt3__118condition_variable4waitERNS_11unique_lockINS_5mutexEEE"));
         assert!(!trace_is_noise("pthread_mutex_init"));
         assert!(!trace_is_noise("pthread_mutex_destroy"));
         assert!(!trace_is_noise("pthread_cond_wait"));
         assert!(!trace_is_noise("usleep"));
         assert!(!trace_is_noise("semaphore_wait"));
-        assert!(!trace_is_noise("glDrawElements"));
-        assert!(!trace_is_noise("_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE9push_backEc"));
+        assert!(!trace_is_noise("glLinkProgram"));
+        assert!(!trace_is_noise("glCreateShader"));
     }
 }

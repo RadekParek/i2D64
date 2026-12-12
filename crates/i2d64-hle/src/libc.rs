@@ -1061,20 +1061,51 @@ fn s_strncat(_env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(dst);
 }
 
+/// Byte-wise `strcmp` directly in guest memory. The old body copied both
+/// arguments into heap `String`s (through a lossy UTF-8 round-trip) on
+/// every call; at Minecraft 1.17's 100k+ calls per second that dominated
+/// loading. Unsigned-byte semantics match libc exactly.
 fn s_strcmp(_env: &mut Environment, regs: &mut Regs) {
-    let a = read_cstr_arg(regs, 0).unwrap_or_default();
-    let b = read_cstr_arg(regs, 1).unwrap_or_default();
-    regs.set_ret_i32(c_str_cmp(a.as_bytes(), b.as_bytes()));
+    let (a, b) = (regs.arg_int(0), regs.arg_int(1));
+    regs.set_ret_i32(unsafe { cstr_cmp_mem(a, b, usize::MAX) });
 }
 
 fn s_strncmp(_env: &mut Environment, regs: &mut Regs) {
-    let a = read_cstr_arg(regs, 0).unwrap_or_default();
-    let b = read_cstr_arg(regs, 1).unwrap_or_default();
-    let n = regs.arg_int(2) as usize;
-    regs.set_ret_i32(c_str_cmp(
-        &a.as_bytes()[..a.len().min(n)],
-        &b.as_bytes()[..b.len().min(n)],
-    ));
+    let (a, b, n) = (regs.arg_int(0), regs.arg_int(1), regs.arg_int(2) as usize);
+    regs.set_ret_i32(unsafe { cstr_cmp_mem(a, b, n) });
+}
+
+/// `strcmp` (bounded by `n`, `usize::MAX` = unbounded) over guest memory.
+/// Same safety model as `read_c_string`: `is_valid_guest_ptr` gate, raw
+/// deref, stop at NUL, cap at `MAX_C_STRING`. An unreadable pointer
+/// reads as the empty string - the fallback the old
+/// `guest_string(..).unwrap_or_default()` body had.
+unsafe fn cstr_cmp_mem(a: GuestUSize, b: GuestUSize, n: usize) -> i32 {
+    let a_ok = i2d64_core::mem::is_valid_guest_ptr(a);
+    let b_ok = i2d64_core::mem::is_valid_guest_ptr(b);
+    let mut i = 0usize;
+    loop {
+        if i >= n || i >= i2d64_core::mem::MAX_C_STRING {
+            return 0;
+        }
+        let x = if a_ok {
+            unsafe { *((a + i as u64) as *const u8) }
+        } else {
+            0
+        };
+        let y = if b_ok {
+            unsafe { *((b + i as u64) as *const u8) }
+        } else {
+            0
+        };
+        if x != y {
+            return x as i32 - y as i32;
+        }
+        if x == 0 {
+            return 0;
+        }
+        i += 1;
+    }
 }
 
 fn c_str_cmp(a: &[u8], b: &[u8]) -> i32 {
@@ -3396,6 +3427,69 @@ fn open_host_file(path: &Path, mode: &OpenMode) -> std::io::Result<std::fs::File
     }
 }
 
+/// Materialize the host's CA certificates into the sandbox and return the
+/// cache path. libHttpClient looks for its OpenSSL bundle at a build-machine
+/// path that never exists on device; serving real host CAs is strictly
+/// closer to real iOS than ENOENT and keeps the HTTP stack from unwinding
+/// a worker thread on a cert load failure.
+fn host_ca_bundle(sandbox: &Path) -> Option<PathBuf> {
+    if sandbox.as_os_str().is_empty() {
+        return None;
+    }
+    let cache = sandbox.join("cacert.pem");
+    if let Ok(meta) = std::fs::metadata(&cache) {
+        if meta.len() >= 256 {
+            return Some(cache);
+        }
+    }
+    let pem = collect_host_ca_pem()?;
+    if pem.len() < 256 {
+        return None;
+    }
+    std::fs::write(&cache, &pem).ok()?;
+    Some(cache)
+}
+
+fn collect_host_ca_pem() -> Option<Vec<u8>> {
+    // Single-file bundles first.
+    for f in [
+        "/etc/ssl/certs/ca-certificates.crt",
+        "/etc/pki/tls/certs/ca-bundle.crt",
+        "/etc/ssl/cert.pem",
+    ] {
+        if let Ok(b) = std::fs::read(f) {
+            if b.windows(11).any(|w| w == b"BEGIN CERTIF") {
+                return Some(b);
+            }
+        }
+    }
+    // Android hashed-cert directories: concatenate everything PEM-shaped.
+    for d in [
+        "/system/etc/security/cacerts",
+        "/apex/com.android.conscrypt/cacerts",
+    ] {
+        let Ok(rd) = std::fs::read_dir(d) else { continue };
+        let mut out = Vec::new();
+        for e in rd.flatten() {
+            if let Ok(b) = std::fs::read(e.path()) {
+                if b.windows(11).any(|w| w == b"BEGIN CERTIF") {
+                    out.extend_from_slice(&b);
+                    if !b.ends_with(b"\n") {
+                        out.push(b'\n');
+                    }
+                }
+            }
+            if out.len() > 4 * 1024 * 1024 {
+                break;
+            }
+        }
+        if out.len() >= 256 {
+            return Some(out);
+        }
+    }
+    None
+}
+
 fn s_fopen(env: &mut Environment, regs: &mut Regs) {
     let path = read_cstr_arg(regs, 0);
     let mode_text = read_cstr_arg(regs, 1).unwrap_or_default();
@@ -3427,6 +3521,17 @@ fn s_fopen(env: &mut Environment, regs: &mut Regs) {
             // fresh install; create it empty instead of letting the game
             // throw on the open (Rovio "fusion.registry" and friends).
             if !mode.writable && e.kind() == std::io::ErrorKind::NotFound {
+                // CA bundle for the OpenSSL build-path lookup: serve host
+                // certificates instead of a missing file.
+                if path.ends_with("cert.pem") {
+                    if let Some(pem_path) = host_ca_bundle(&sandbox) {
+                        if let Ok(file) = open_host_file(&pem_path, &mode) {
+                            log_once!("fopen served host CA bundle for '{}'", path);
+                            finish_fopen(env, regs, file, &mode, &path);
+                            return;
+                        }
+                    }
+                }
                 let bundle = state(env).foundation.bundle_path.clone();
                 let seeded = (!bundle.is_empty() && seed_from_bundle(&host_path, &bundle))
                     || create_empty_state_registry(&host_path);
@@ -13753,5 +13858,92 @@ mod zlib_forwarding_tests {
         assert_eq!(rc, 0, "uncompress must return Z_OK");
         let got: Vec<u8> = unsafe { crate::guest_read(out, src_text.len()) };
         assert_eq!(got, src_text, "round-tripped bytes must match");
+    }
+}
+
+#[cfg(test)]
+mod strcmp_fast_path_tests {
+    use super::*;
+    use i2d64_core::settings::Settings;
+
+    fn put(bytes: &[u8]) -> GuestUSize {
+        let p = guest_malloc(bytes.len() as u64).to_bits();
+        unsafe { guest_write(p, bytes) };
+        p
+    }
+
+    /// libc semantics, pinned: unsigned byte comparison, NUL stop,
+    /// strncmp bound, unreadable pointers read as the empty string.
+    #[test]
+    fn strcmp_and_strncmp_match_libc() {
+        let mut env = Environment::new(Settings::default());
+        let eq1 = put(b"hello world\0");
+        let eq2 = put(b"hello world\0");
+        let mut regs = Regs::new();
+        regs.x[0] = eq1;
+        regs.x[1] = eq2;
+        s_strcmp(&mut env, &mut regs);
+        assert_eq!(regs.x[0] as i64, 0);
+
+        // Unsigned bytes: 0xff sorts above 0x01 (the old lossy-UTF-8
+        // round-trip got this wrong for binary keys).
+        let hi = put(b"\xffx\0");
+        let lo = put(b"\x01x\0");
+        let mut regs = Regs::new();
+        regs.x[0] = hi;
+        regs.x[1] = lo;
+        s_strcmp(&mut env, &mut regs);
+        assert_eq!(regs.x[0] as i64, 0xfe);
+
+        // Prefix sorts first.
+        let a = put(b"abc\0");
+        let ab = put(b"abcd\0");
+        let mut regs = Regs::new();
+        regs.x[0] = a;
+        regs.x[1] = ab;
+        s_strcmp(&mut env, &mut regs);
+        assert!((regs.x[0] as i64) < 0);
+
+        // strncmp bound: equal within n, NUL difference exposed at n=4.
+        let mut regs = Regs::new();
+        regs.x[0] = a;
+        regs.x[1] = ab;
+        regs.x[2] = 3;
+        s_strncmp(&mut env, &mut regs);
+        assert_eq!(regs.x[0] as i64, 0);
+        let mut regs = Regs::new();
+        regs.x[0] = a;
+        regs.x[1] = ab;
+        regs.x[2] = 4;
+        s_strncmp(&mut env, &mut regs);
+        assert!((regs.x[0] as i64) < 0);
+
+        // Unreadable pointers read as the empty string (old fallback).
+        let mut regs = Regs::new();
+        regs.x[0] = 0;
+        regs.x[1] = 0;
+        s_strcmp(&mut env, &mut regs);
+        assert_eq!(regs.x[0] as i64, 0);
+        let mut regs = Regs::new();
+        regs.x[0] = 0;
+        regs.x[1] = eq1;
+        s_strcmp(&mut env, &mut regs);
+        assert!((regs.x[0] as i64) < 0);
+    }
+
+    #[test]
+    fn host_ca_bundle_cached() {
+        assert!(host_ca_bundle(Path::new("")).is_none());
+        let dir = std::env::temp_dir().join(format!("i2d64-ca-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        if let Some(p) = host_ca_bundle(&dir) {
+            assert!(p.ends_with("cacert.pem"));
+            let len1 = std::fs::metadata(&p).unwrap().len();
+            assert!(len1 >= 256);
+            let p2 = host_ca_bundle(&dir).unwrap();
+            assert_eq!(p, p2);
+            assert_eq!(std::fs::metadata(&p2).unwrap().len(), len1);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
