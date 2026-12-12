@@ -1372,10 +1372,17 @@ fn hm_eaglcontext_init(env: &mut Environment, regs: &mut Regs, recv: GuestUSize,
     let graphics = &mut crate::state(env).graphics;
     #[cfg(target_os = "android")]
     {
-        if regs.x[2] == 3 && (_sel == "initWithAPI:" || regs.x[3] == 0) {
+        // ES2 and ES3 both run on the native GLES bridge (GPU through the
+        // ANGLE Vulkan backend). An ES3 context accepts the whole ES2 API
+        // and both shading-language versions, so ES2 games like
+        // Minecraft 0.10.4 render on the GPU instead of the software
+        // rasterizer. ES1 (fixed-function) stays on the software path;
+        // the Software Rendering setting still forces the CPU backend.
+        let api = regs.x[2];
+        if (api == 2 || api == 3) && (_sel == "initWithAPI:" || regs.x[3] == 0) {
             if let Some(context) = crate::android_gles::Context::new(&backend) {
                 graphics.android_gles.insert(recv, context);
-                log_info!("Android GLES: created an EAGL ES 3 context ({backend} backend)");
+                log_info!("Android GLES: created an EAGL ES {api} context ({backend} backend)");
                 regs.set_ret_int(recv);
                 return;
             }
@@ -1389,7 +1396,7 @@ fn hm_eaglcontext_init(env: &mut Environment, regs: &mut Regs, recv: GuestUSize,
             return;
         }
         log_info!(
-            "EAGLContext initWithAPI:{api} -> software rasterizer (ES3 would use the native GLES bridge)",
+            "EAGLContext initWithAPI:{api} -> software rasterizer (ES2/ES3 use the native GLES bridge)",
             api = regs.x[2]
         );
     }
