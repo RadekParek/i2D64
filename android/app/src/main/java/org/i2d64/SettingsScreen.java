@@ -402,7 +402,6 @@ public final class SettingsScreen {
             // spare so nothing renders clipped at the top.
             rb.setGravity(android.view.Gravity.CENTER_VERTICAL);
             rb.setPadding(rb.getPaddingLeft(), Ui.dp(a, 8), rb.getPaddingRight(), Ui.dp(a, 8));
-            rb.setClipToPadding(false);
             LinearLayout.LayoutParams lp = vertical
                     ? new LinearLayout.LayoutParams(
                             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
@@ -436,7 +435,6 @@ public final class SettingsScreen {
         LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(
                 0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
         row.addView(label, tlp);
-        sw.setClipToPadding(false);
         LinearLayout.LayoutParams swlp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         swlp.gravity = android.view.Gravity.CENTER_VERTICAL;
