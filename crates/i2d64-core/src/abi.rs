@@ -517,19 +517,7 @@ pub fn call_guest_function(
         ensure_signal_handlers_installed();
         clear_pending_signal_crash();
         let lock = env.lock.clone();
-        // Release the dispatch lock across the guest call only when another
-        // guest thread is queued on it. The queued waiter is exactly the
-        // deadlock class the release exists for: a worker blocked at an HLE
-        // entry while this callback runs can never make progress unless the
-        // big lock is free. With no waiter the call keeps the lock held and
-        // stays on the cheap reentrant path (#46 behavior); releasing
-        // unconditionally turned every guest callback into a full lock
-        // handoff, which stalled contending games frame after frame.
-        let depth = if lock.has_waiters() {
-            lock.release_all()
-        } else {
-            0
-        };
+        let depth = lock.release_all();
         // SAFETY: i2d64_call_guest_asm preserves host callee-saved
         // registers, switches stacks, and returns with results stored
         // back into `regs`. `env` outlives the call.
