@@ -285,7 +285,7 @@ pub fn note_guest_call() {
 /// Allocator / lifecycle boilerplate that floods the trace ring without
 /// ever being the interesting signal (hundreds of entries per frame).
 /// I/O, pthread, syscalls, rand and string *algorithms* stay in.
-fn trace_is_noise(sym: &str) -> bool {
+pub fn trace_is_noise(sym: &str) -> bool {
     if sym == "free" {
         return true;
     }
@@ -677,5 +677,31 @@ mod tests {
         assert!(text.contains("_someMissingFunc x3"));
         assert!(text.contains("unimplemented symbols faked with return 0"));
         assert!(report.summary().contains("_main"));
+    }
+}
+
+#[cfg(test)]
+mod noise_filter_tests {
+    use super::trace_is_noise;
+
+    /// The dispatch layer skips building trace lines for symbols this
+    /// filter drops; both sides must agree exactly.
+    #[test]
+    fn noise_filter_pinned() {
+        assert!(trace_is_noise("malloc"));
+        assert!(trace_is_noise("free"));
+        assert!(trace_is_noise("calloc"));
+        assert!(trace_is_noise("_Znwm"));
+        assert!(trace_is_noise("memset"));
+        assert!(trace_is_noise("__shared_weak_count16__release_sharedEv"));
+        assert!(trace_is_noise("_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEED1Ev"));
+        assert!(trace_is_noise("_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEC1ERKS5_"));
+        // Algorithms, I/O, locks and GL stay in the ring.
+        assert!(!trace_is_noise("memcmp"));
+        assert!(!trace_is_noise("memcpy"));
+        assert!(!trace_is_noise("sin"));
+        assert!(!trace_is_noise("_ZNSt3__15mutex4lockEv"));
+        assert!(!trace_is_noise("glDrawElements"));
+        assert!(!trace_is_noise("_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE9push_backEc"));
     }
 }
