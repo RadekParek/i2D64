@@ -380,7 +380,9 @@ impl ObjCState {
     /// matching.
     pub fn dict_key(&self, key_ptr: GuestUSize) -> String {
         if let Some(o) = self.objects.get(&key_ptr) {
-            if o.class_name == "NSNumber" {
+            // Any object carrying an NSNumber value payload compares by
+            // value (covers class-cluster names like `__NSCFNumber`).
+            if o.props.contains_key("int") || o.props.contains_key("double") {
                 let int = o.props.get("int").copied();
                 let double = o.props.get("double").copied();
                 return Self::nsnumber_key(int, double);

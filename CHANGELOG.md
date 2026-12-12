@@ -1,5 +1,25 @@
 # Changelog
 
+## 2026-12-12 — real device zlib, typed NSUserDefaults, JSON class-cluster
+- Forwarded zlib now binds the host `libz` (`libz.so`/`libz.so.1`/`libz.1.dylib`)
+  when the symbol is not in the process image — on Android nothing linked
+  zlib, so Minecraft 0.10.4's LevelDB block decompression hit silent fakes
+  (zero output, wrong return codes) and the world loader re-read the same
+  blocks thousands of times per second until the game was unplayable. Level
+ , stream layout and allocation share the guest heap as before; the graceful
+  fake fallbacks remain only where no host zlib exists at all.
+- NSUserDefaults getters/setters are typed: `stringForKey:` returns only real
+  strings (nil otherwise), `integer/bool/float/doubleForKey:` read `NSNumber`
+  values, the setters store real `NSNumber` objects, and `removeObjectForKey:`
+  exists. Previously `integerForKey:` returned raw object pointers.
+- `kCFBooleanTrue/False` are real objects (`kCFBooleanGetValue` reads both the
+  old and new shapes), and JSON serialization / dictionary keying accept
+  class-cluster names (`__NSCFNumber`, `__NSArrayM`, `__NSDictionaryM`, …) and
+  value-shaped numbers regardless of name — Rovio's `util::JSON` was handed an
+  empty string whenever a defaults/config graph touched a boolean or cluster
+  name, and threw ParseError.
+- Settings: removed the software-rendering helper description text.
+
 All notable changes to i2D64 are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).

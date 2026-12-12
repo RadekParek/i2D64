@@ -286,9 +286,6 @@ public final class SettingsScreen {
         final Switch swRenderSwitch = new Switch(a);
         swRenderSwitch.setChecked(prefs.getBoolean("sw_render", false));
         dispCard.addView(switchRow(a, "Software rendering (CPU)", swRenderSwitch));
-        dispCard.addView(Ui.body(a,
-                "Renders 3D on the CPU (ANGLE SwiftShader) — slower, works on devices "
-                + "with broken GPU drivers. Off by default."));
         swRenderSwitch.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
             @Override
             public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
