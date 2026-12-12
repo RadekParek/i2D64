@@ -218,6 +218,64 @@ fn drand_next() -> u64 {
     *s
 }
 
+/// arc4random family: entropy-seeded xorshift64* stream. Darwin's
+/// arc4random is the "always returns real randomness" libc entry point
+/// games reach for, so the state is seeded from host entropy instead of
+/// a fixed constant.
+static ARC4_STATE: std::sync::Mutex<u64> = std::sync::Mutex::new(0);
+
+fn arc4_next() -> u32 {
+    let mut s = ARC4_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if *s == 0 {
+        let mut seed = [0u8; 8];
+        crate::libc::host_entropy(&mut seed);
+        *s = u64::from_le_bytes(seed) | 1;
+    }
+    let mut x = *s;
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    *s = x;
+    (x.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 32) as u32
+}
+
+fn s_arc4random(_env: &mut Environment, regs: &mut Regs) {
+    regs.set_ret_int(arc4_next() as u64);
+}
+
+fn s_arc4random_uniform(_env: &mut Environment, regs: &mut Regs) {
+    let bound = regs.arg_int(0) as u32;
+    if bound == 0 {
+        regs.set_ret_int(arc4_next() as u64);
+        return;
+    }
+    // Rejection sampling keeps the result unbiased (Darwin does the same).
+    let threshold = bound.wrapping_neg() % bound;
+    loop {
+        let r = arc4_next();
+        if r >= threshold {
+            regs.set_ret_int((r % bound) as u64);
+            return;
+        }
+    }
+}
+
+fn s_arc4random_buf(_env: &mut Environment, regs: &mut Regs) {
+    let ptr = regs.arg_int(0);
+    let len = (regs.arg_int(1) as usize).min(16 * 1024 * 1024);
+    if ptr >= 0x1000 && len > 0 {
+        let mut buf = vec![0u8; len];
+        let mut i = 0;
+        while i < len {
+            let r = arc4_next().to_le_bytes();
+            let n = (len - i).min(4);
+            buf[i..i + n].copy_from_slice(&r[..n]);
+            i += n;
+        }
+        unsafe { crate::guest_write(ptr, &buf) };
+    }
+}
+
 fn s_drand48(_env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_f64((drand_next() >> 4) as f64 / (1u64 << 48) as f64);
 }
@@ -276,18 +334,10 @@ fn s_getentropy(env: &mut Environment, regs: &mut Regs) {
         regs.set_ret_i32(-1);
         return;
     }
-    let mut seed = [0u8; 8];
-    let t = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0x9E37_79B9_7F4A_7C15);
-    seed.copy_from_slice(&t.to_le_bytes());
-    let mut x = u64::from_le_bytes(seed);
-    for i in 0..len {
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        unsafe { *((ptr as *mut u8).add(i)) = (x >> 24) as u8 };
+    if ptr >= 0x1000 && len > 0 {
+        let mut buf = vec![0u8; len];
+        crate::libc::host_entropy(&mut buf);
+        unsafe { crate::guest_write(ptr, &buf) };
     }
     let _ = env;
     regs.set_ret_i32(0);
@@ -726,6 +776,9 @@ pub fn register(table: &mut Vec<(&'static str, HostFn)>) {
         ("lcong48", s_seed48),
         ("random", s_random),
         ("srandom", s_srandom),
+        ("arc4random", s_arc4random),
+        ("arc4random_uniform", s_arc4random_uniform),
+        ("arc4random_buf", s_arc4random_buf),
         // misc libc
         ("getentropy", s_getentropy),
         ("strsep", s_strsep),
@@ -820,6 +873,24 @@ pub fn register(table: &mut Vec<(&'static str, HostFn)>) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn arc4random_family_is_real_randomness() {
+        let mut env = Environment::new(i2d64_core::settings::Settings::default());
+        let mut regs = Regs::new();
+        s_arc4random(&mut env, &mut regs);
+        let a = regs.x[0];
+        let mut regs = Regs::new();
+        s_arc4random(&mut env, &mut regs);
+        let b = regs.x[0];
+        assert_ne!(a, b, "arc4random must not repeat a constant");
+        for _ in 0..64 {
+            let mut regs = Regs::new();
+            regs.x[0] = 7;
+            s_arc4random_uniform(&mut env, &mut regs);
+            assert!(regs.x[0] < 7);
+        }
+    }
+
     use super::*;
 
     #[test]

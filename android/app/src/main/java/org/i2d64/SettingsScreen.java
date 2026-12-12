@@ -116,7 +116,8 @@ public final class SettingsScreen {
                 deviceId, autoStub, logging, SCALES[scaleChoice(prefs)],
                 prefs.getBoolean("network_access", false),
                 lang, ramLimitMb(c, prefs),
-                prefs.getString("graphics_backend", "vulkan"));
+                prefs.getString("graphics_backend", "vulkan"),
+                prefs.getBoolean("sw_render", false));
         NativeBridge.setDisplayRefreshRate(vsync, refreshHz);
         NativeBridge.setUncappedFps(prefs.getBoolean("uncapped_fps", false));
     }
@@ -282,6 +283,20 @@ public final class SettingsScreen {
         root.addView(Ui.sectionHeader(a, "DISPLAY"));
         LinearLayout dispCard = Ui.card(a);
 
+        final Switch swRenderSwitch = new Switch(a);
+        swRenderSwitch.setChecked(prefs.getBoolean("sw_render", false));
+        dispCard.addView(switchRow(a, "Software rendering (CPU)", swRenderSwitch));
+        dispCard.addView(Ui.body(a,
+                "Renders 3D on the CPU (ANGLE SwiftShader) — slower, works on devices "
+                + "with broken GPU drivers. Off by default."));
+        swRenderSwitch.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
+            @Override
+            public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
+                prefs.edit().putBoolean("sw_render", isChecked).apply();
+                applyNow(a);
+            }
+        });
+
         final Switch showHudSwitch = new Switch(a);
         showHudSwitch.setChecked(prefs.getBoolean("show_hud", true));
         dispCard.addView(switchRow(a, "Performance stats", showHudSwitch));
@@ -374,6 +389,8 @@ public final class SettingsScreen {
     private static RadioGroup choiceGroup(Context a, String[] labels, int checked, boolean vertical) {
         RadioGroup group = new RadioGroup(a);
         group.setOrientation(vertical ? RadioGroup.VERTICAL : RadioGroup.HORIZONTAL);
+        group.setClipChildren(false);
+        group.setClipToPadding(false);
         for (int i = 0; i < labels.length; i++) {
             android.widget.RadioButton rb = new android.widget.RadioButton(a);
             rb.setId(i + 1);
@@ -381,6 +398,11 @@ public final class SettingsScreen {
             rb.setTextSize(13f);
             rb.setSingleLine(true);
             rb.setTextColor(Ui.TEXT_SECONDARY);
+            // Keep the radio bubble and label inside the row with room to
+            // spare so nothing renders clipped at the top.
+            rb.setGravity(android.view.Gravity.CENTER_VERTICAL);
+            rb.setPadding(rb.getPaddingLeft(), Ui.dp(a, 8), rb.getPaddingRight(), Ui.dp(a, 8));
+            rb.setClipToPadding(false);
             LinearLayout.LayoutParams lp = vertical
                     ? new LinearLayout.LayoutParams(
                             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
@@ -402,15 +424,23 @@ public final class SettingsScreen {
         row.setGravity(android.view.Gravity.CENTER_VERTICAL);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        lp.topMargin = Ui.dp(a, 10);
-        lp.bottomMargin = Ui.dp(a, 2);
+        lp.topMargin = Ui.dp(a, 12);
+        lp.bottomMargin = Ui.dp(a, 4);
         row.setLayoutParams(lp);
+        row.setMinimumHeight(Ui.dp(a, 48));
+        row.setClipChildren(false);
+        row.setClipToPadding(false);
 
         TextView label = Ui.title(a, title, 15f);
+        label.setPadding(0, Ui.dp(a, 2), 0, Ui.dp(a, 2));
         LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(
                 0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
         row.addView(label, tlp);
-        row.addView(sw);
+        sw.setClipToPadding(false);
+        LinearLayout.LayoutParams swlp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        swlp.gravity = android.view.Gravity.CENTER_VERTICAL;
+        row.addView(sw, swlp);
         return row;
     }
 }

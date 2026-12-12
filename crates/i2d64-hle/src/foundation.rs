@@ -825,17 +825,15 @@ fn hm_nsdict_new(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, sel: 
 fn hm_nsdict_with_object_key(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, sel: &str) {
     let val = regs.x[2];
     let key_ptr = regs.x[3];
-    let key = crate::state(env)
-        .objc
-        .read_nsstring(key_ptr)
-        .unwrap_or_else(|| format!("{:#x}", key_ptr));
+    let key = crate::state(env).objc.dict_key(key_ptr);
     let d = if sel.starts_with("init") && recv != 0 {
         recv
     } else {
         crate::state(env).objc.alloc_object("NSMutableDictionary")
     };
     if let Some(o) = crate::state(env).objc.objects.get_mut(&d) {
-        o.dict_val.insert(key, val);
+        o.dict_val.insert(key.clone(), val);
+        o.dict_key_obj.insert(key, key_ptr);
     }
     regs.set_ret_int(d);
 }
@@ -858,12 +856,10 @@ fn hm_nsdict_with_objects_keys_count(
         for i in 0..count {
             let v = unsafe { guest_read_u64(objs_ptr + (i as u64) * 8) };
             let k_ptr = unsafe { guest_read_u64(keys_ptr + (i as u64) * 8) };
-            let key = crate::state(env)
-                .objc
-                .read_nsstring(k_ptr)
-                .unwrap_or_else(|| format!("{:#x}", k_ptr));
+            let key = crate::state(env).objc.dict_key(k_ptr);
             if let Some(o) = crate::state(env).objc.objects.get_mut(&d) {
-                o.dict_val.insert(key, v);
+                o.dict_val.insert(key.clone(), v);
+                o.dict_key_obj.insert(key, k_ptr);
             }
         }
     }
@@ -884,15 +880,14 @@ fn hm_nsdict_remove(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, se
     if sel == "removeAllObjects" {
         if let Some(o) = crate::state(env).objc.objects.get_mut(&recv) {
             o.dict_val.clear();
+            o.dict_key_obj.clear();
         }
     } else {
         let key_ptr = regs.x[2];
-        let key = crate::state(env)
-            .objc
-            .read_nsstring(key_ptr)
-            .unwrap_or_else(|| format!("{:#x}", key_ptr));
+        let key = crate::state(env).objc.dict_key(key_ptr);
         if let Some(o) = crate::state(env).objc.objects.get_mut(&recv) {
             o.dict_val.remove(&key);
+            o.dict_key_obj.remove(&key);
         }
     }
     regs.set_ret_int(0);
@@ -900,14 +895,25 @@ fn hm_nsdict_remove(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, se
 
 fn hm_nsdict_all_keys_values(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, sel: &str) {
     let items: Vec<GuestUSize> = if sel == "allKeys" {
-        let keys: Vec<String> = crate::state(env)
+        let keys: Vec<(GuestUSize, String)> = crate::state(env)
             .objc
             .objects
             .get(&recv)
-            .map(|o| o.dict_val.keys().cloned().collect())
+            .map(|o| {
+                o.dict_val
+                    .keys()
+                    .map(|k| (o.dict_key_obj.get(k).copied().unwrap_or(0), k.clone()))
+                    .collect()
+            })
             .unwrap_or_default();
         keys.into_iter()
-            .map(|k| crate::state(env).objc.alloc_nsstring(&k))
+            .map(|(key_obj, k)| {
+                if key_obj != 0 {
+                    key_obj
+                } else {
+                    crate::state(env).objc.alloc_nsstring(&k)
+                }
+            })
             .collect()
     } else {
         crate::state(env)
@@ -926,10 +932,7 @@ fn hm_nsdict_all_keys_values(env: &mut Environment, regs: &mut Regs, recv: Guest
 
 fn hm_nsdict_object_for_key(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
     let key_ptr = regs.x[2];
-    let key = crate::state(env)
-        .objc
-        .read_nsstring(key_ptr)
-        .unwrap_or_else(|| format!("{:#x}", key_ptr));
+    let key = crate::state(env).objc.dict_key(key_ptr);
     let val = crate::state(env)
         .objc
         .objects
@@ -942,12 +945,10 @@ fn hm_nsdict_object_for_key(env: &mut Environment, regs: &mut Regs, recv: GuestU
 fn hm_nsdict_set_object(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
     let val = regs.x[2];
     let key_ptr = regs.x[3];
-    let key = crate::state(env)
-        .objc
-        .read_nsstring(key_ptr)
-        .unwrap_or_else(|| format!("{:#x}", key_ptr));
+    let key = crate::state(env).objc.dict_key(key_ptr);
     if let Some(o) = crate::state(env).objc.objects.get_mut(&recv) {
-        o.dict_val.insert(key, val);
+        o.dict_val.insert(key.clone(), val);
+        o.dict_key_obj.insert(key, key_ptr);
     }
     regs.set_ret_int(0);
 }
@@ -956,34 +957,32 @@ fn hm_nsdict_set_object(env: &mut Environment, regs: &mut Regs, recv: GuestUSize
 // NSNumber
 // ---------------------------------------------------------------------------
 
+fn hm_nsnumber_bool(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
+    let n = crate::state(env).objc.intern_nsbool(regs.x[2] != 0);
+    regs.set_ret_int(n);
+}
+
 fn hm_nsnumber_int(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
     let val = regs.x[2];
-    let n = crate::state(env).objc.alloc_object("NSNumber");
-    if let Some(o) = crate::state(env).objc.objects.get_mut(&n) {
-        o.props.insert("int".to_string(), val);
-        o.props
-            .insert("double".to_string(), (val as i64 as f64).to_bits());
-    }
+    let n = crate::state(env)
+        .objc
+        .intern_nsnumber(val, (val as i64 as f64).to_bits());
     regs.set_ret_int(n);
 }
 
 fn hm_nsnumber_float(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
     let f = f32::from_bits(regs.v[0][0] as u32) as f64;
-    let n = crate::state(env).objc.alloc_object("NSNumber");
-    if let Some(o) = crate::state(env).objc.objects.get_mut(&n) {
-        o.props.insert("int".to_string(), f as i64 as u64);
-        o.props.insert("double".to_string(), f.to_bits());
-    }
+    let n = crate::state(env)
+        .objc
+        .intern_nsnumber(f as i64 as u64, f.to_bits());
     regs.set_ret_int(n);
 }
 
 fn hm_nsnumber_double(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
     let d = f64::from_bits(regs.v[0][0]);
-    let n = crate::state(env).objc.alloc_object("NSNumber");
-    if let Some(o) = crate::state(env).objc.objects.get_mut(&n) {
-        o.props.insert("int".to_string(), d as i64 as u64);
-        o.props.insert("double".to_string(), d.to_bits());
-    }
+    let n = crate::state(env)
+        .objc
+        .intern_nsnumber(d as i64 as u64, d.to_bits());
     regs.set_ret_int(n);
 }
 
@@ -3144,12 +3143,516 @@ pub fn s_SecRandomCopyBytes(_env: &mut Environment, regs: &mut Regs) {
     let bytes_ptr = regs.arg_int(2);
     if bytes_ptr >= 0x1000 && count > 0 {
         let mut buf = vec![0u8; count];
-        for (i, b) in buf.iter_mut().enumerate() {
-            *b = ((i as u64).wrapping_mul(0x9e37_79b9) ^ 0x5a) as u8;
-        }
+        crate::libc::host_entropy(&mut buf);
         unsafe { crate::guest_write(bytes_ptr, &buf) };
     }
-    regs.set_ret_i32(0);
+    regs.set_ret_i32(0); // errSecSuccess
+}
+
+// ---------------------------------------------------------------------------
+// NSJSONSerialization (real JSON over the guest object graph)
+// ---------------------------------------------------------------------------
+
+fn json_null(env: &mut Environment) -> GuestUSize {
+    crate::state(env).objc.get_or_alloc_singleton("NSNull")
+}
+
+/// Serialize one graph node. Returns false on depth overflow or a type
+/// JSON cannot express.
+fn json_write(
+    env: &mut Environment,
+    obj: GuestUSize,
+    out: &mut Vec<u8>,
+    pretty: bool,
+    depth: usize,
+) -> bool {
+    if depth > 64 {
+        return false;
+    }
+    let class_name = crate::state(env)
+        .objc
+        .objects
+        .get(&obj)
+        .map(|o| o.class_name.clone())
+        .unwrap_or_default();
+    match class_name.as_str() {
+        "NSNumber" => {
+            let o = match crate::state(env).objc.objects.get(&obj) {
+                Some(o) => o,
+                None => return false,
+            };
+            if o.props.contains_key("bool") {
+                out.extend_from_slice(if o.props.get("bool") == Some(&1) {
+                    b"true"
+                } else {
+                    b"false"
+                });
+                return true;
+            }
+            if let Some(&bits) = o.props.get("double") {
+                let d = f64::from_bits(bits);
+                if !d.is_finite() {
+                    return false;
+                }
+                if d.fract() == 0.0 && d.abs() <= 9_007_199_254_740_992.0 {
+                    out.extend_from_slice((d as i64).to_string().as_bytes());
+                } else {
+                    out.extend_from_slice(d.to_string().as_bytes());
+                }
+                return true;
+            }
+            if let Some(&v) = o.props.get("int") {
+                out.extend_from_slice((v as i64).to_string().as_bytes());
+                return true;
+            }
+            false
+        }
+        "NSNull" => {
+            out.extend_from_slice(b"null");
+            true
+        }
+        "NSArray" | "NSMutableArray" => {
+            let items = crate::state(env)
+                .objc
+                .objects
+                .get(&obj)
+                .map(|o| o.array_val.clone())
+                .unwrap_or_default();
+            out.push(b'[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(b',');
+                    if pretty {
+                        out.extend_from_slice(b"\n  ");
+                    }
+                } else if pretty {
+                    out.extend_from_slice(b"\n  ");
+                }
+                if !json_write(env, *item, out, pretty, depth + 1) {
+                    return false;
+                }
+            }
+            if pretty && !items.is_empty() {
+                out.push(b'\n');
+            }
+            out.push(b']');
+            true
+        }
+        "NSDictionary" | "NSMutableDictionary" => {
+            let entries: Vec<(String, GuestUSize, GuestUSize)> = crate::state(env)
+                .objc
+                .objects
+                .get(&obj)
+                .map(|o| {
+                    o.dict_val
+                        .iter()
+                        .map(|(k, v)| {
+                            (k.clone(), o.dict_key_obj.get(k).copied().unwrap_or(0), *v)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            out.push(b'{');
+            let mut first = true;
+            for (canon, key_obj, val) in entries {
+                // JSON keys are strings: prefer the real key object's
+                // text, else the canonical map form.
+                let key_text = if key_obj != 0 {
+                    match crate::state(env).objc.read_nsstring(key_obj) {
+                        Some(t) => t,
+                        None => canon.trim_start_matches('\u{1}').to_string(),
+                    }
+                } else {
+                    canon
+                };
+                if !first {
+                    out.push(b',');
+                }
+                first = false;
+                if pretty {
+                    out.extend_from_slice(b"\n  ");
+                }
+                json_string_bytes(&key_text, out);
+                out.push(b':');
+                if pretty {
+                    out.push(b' ');
+                }
+                if !json_write(env, val, out, pretty, depth + 1) {
+                    return false;
+                }
+            }
+            if pretty && !first {
+                out.push(b'\n');
+            }
+            out.push(b'}');
+            true
+        }
+        _ => {
+            // NSString (or any CFString-shaped object).
+            if let Some(t) = crate::state(env).objc.read_nsstring(obj) {
+                json_string_bytes(&t, out);
+                return true;
+            }
+            false
+        }
+    }
+}
+
+fn json_string_bytes(text: &str, out: &mut Vec<u8>) {
+    out.push(b'"');
+    for b in text.bytes() {
+        match b {
+            b'"' => out.extend_from_slice(b"\\\""),
+            b'\\' => out.extend_from_slice(b"\\\\"),
+            b'\n' => out.extend_from_slice(b"\\n"),
+            b'\r' => out.extend_from_slice(b"\\r"),
+            b'\t' => out.extend_from_slice(b"\\t"),
+            0x08 => out.extend_from_slice(b"\\b"),
+            0x0c => out.extend_from_slice(b"\\f"),
+            0x00..=0x1f => {
+                out.extend_from_slice(format!("\\u{:04x}", b).as_bytes());
+            }
+            _ => out.push(b),
+        }
+    }
+    out.push(b'"');
+}
+
+/// Recursive-descent JSON parser producing guest objects.
+struct JsonParser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> JsonParser<'a> {
+    fn skip_ws(&mut self) {
+        while self.pos < self.bytes.len()
+            && matches!(self.bytes[self.pos], b' ' | b'\t' | b'\n' | b'\r')
+        {
+            self.pos += 1;
+        }
+    }
+
+    fn peek(&mut self) -> Option<u8> {
+        self.skip_ws();
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn expect_lit(&mut self, lit: &[u8]) -> bool {
+        self.skip_ws();
+        if self.bytes[self.pos..].starts_with(lit) {
+            self.pos += lit.len();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn parse_value(&mut self, env: &mut Environment, depth: usize) -> Option<GuestUSize> {
+        if depth > 64 {
+            return None;
+        }
+        match self.peek()? {
+            b'{' => self.parse_object(env, depth),
+            b'[' => self.parse_array(env, depth),
+            b'"' => self
+                .parse_string()
+                .map(|t| crate::state(env).objc.alloc_nsstring(&t)),
+            b't' => self
+                .expect_lit(b"true")
+                .then(|| crate::state(env).objc.intern_nsbool(true)),
+            b'f' => self
+                .expect_lit(b"false")
+                .then(|| crate::state(env).objc.intern_nsbool(false)),
+            b'n' => self.expect_lit(b"null").then(|| json_null(env)),
+            _ => self.parse_number(env),
+        }
+    }
+
+    fn parse_object(&mut self, env: &mut Environment, depth: usize) -> Option<GuestUSize> {
+        self.expect_lit(b"{");
+        let dict = crate::state(env).objc.alloc_object("NSMutableDictionary");
+        if self.peek()? == b'}' {
+            self.pos += 1;
+            return Some(dict);
+        }
+        loop {
+            if self.peek()? != b'"' {
+                return None;
+            }
+            let key = self.parse_string()?;
+            let key_obj = crate::state(env).objc.alloc_nsstring(&key);
+            if self.peek()? != b':' {
+                return None;
+            }
+            self.pos += 1;
+            let val = self.parse_value(env, depth + 1)?;
+            let canon = crate::state(env).objc.dict_key(key_obj);
+            if let Some(o) = crate::state(env).objc.objects.get_mut(&dict) {
+                o.dict_val.insert(canon.clone(), val);
+                o.dict_key_obj.insert(canon, key_obj);
+            }
+            match self.peek()? {
+                b',' => self.pos += 1,
+                b'}' => {
+                    self.pos += 1;
+                    return Some(dict);
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    fn parse_array(&mut self, env: &mut Environment, depth: usize) -> Option<GuestUSize> {
+        self.expect_lit(b"[");
+        let arr = crate::state(env).objc.alloc_object("NSMutableArray");
+        if self.peek()? == b']' {
+            self.pos += 1;
+            return Some(arr);
+        }
+        loop {
+            let val = self.parse_value(env, depth + 1)?;
+            if let Some(o) = crate::state(env).objc.objects.get_mut(&arr) {
+                o.array_val.push(val);
+            }
+            match self.peek()? {
+                b',' => self.pos += 1,
+                b']' => {
+                    self.pos += 1;
+                    return Some(arr);
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    fn parse_string(&mut self) -> Option<String> {
+        self.skip_ws();
+        if self.bytes.get(self.pos)? != &b'"' {
+            return None;
+        }
+        self.pos += 1;
+        let mut out = Vec::new();
+        loop {
+            let b = *self.bytes.get(self.pos)?;
+            self.pos += 1;
+            match b {
+                b'"' => break,
+                b'\\' => {
+                    let e = *self.bytes.get(self.pos)?;
+                    self.pos += 1;
+                    match e {
+                        b'"' => out.push(b'"'),
+                        b'\\' => out.push(b'\\'),
+                        b'/' => out.push(b'/'),
+                        b'n' => out.push(b'\n'),
+                        b'r' => out.push(b'\r'),
+                        b't' => out.push(b'\t'),
+                        b'b' => out.push(0x08),
+                        b'f' => out.push(0x0c),
+                        b'u' => {
+                            let hi = self.parse_hex4()?;
+                            let cp = if (0xD800..0xDC00).contains(&hi) {
+                                // Surrogate pair.
+                                if self.bytes.get(self.pos) == Some(&b'\\')
+                                    && self.bytes.get(self.pos + 1) == Some(&b'u')
+                                {
+                                    self.pos += 2;
+                                    let lo = self.parse_hex4()?;
+                                    0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00)
+                                } else {
+                                    return None;
+                                }
+                            } else {
+                                hi
+                            };
+                            match char::from_u32(cp) {
+                                Some(c) => {
+                                    let mut tmp = [0u8; 4];
+                                    out.extend_from_slice(c.encode_utf8(&mut tmp).as_bytes());
+                                }
+                                None => return None,
+                            }
+                        }
+                        _ => return None,
+                    }
+                }
+                0x00..=0x1f => return None,
+                _ => out.push(b),
+            }
+        }
+        String::from_utf8(out).ok()
+    }
+
+    fn parse_hex4(&mut self) -> Option<u32> {
+        let mut v = 0u32;
+        for _ in 0..4 {
+            let b = *self.bytes.get(self.pos)?;
+            self.pos += 1;
+            v = v * 16
+                + match b {
+                    b'0'..=b'9' => (b - b'0') as u32,
+                    b'a'..=b'f' => (b - b'a' + 10) as u32,
+                    b'A'..=b'F' => (b - b'A' + 10) as u32,
+                    _ => return None,
+                };
+        }
+        Some(v)
+    }
+
+    fn parse_number(&mut self, env: &mut Environment) -> Option<GuestUSize> {
+        self.skip_ws();
+        let start = self.pos;
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        let mut integral = true;
+        while let Some(b) = self.bytes.get(self.pos) {
+            match b {
+                b'0'..=b'9' => self.pos += 1,
+                b'.' | b'e' | b'E' | b'+' | b'-' => {
+                    integral = false;
+                    self.pos += 1;
+                }
+                _ => break,
+            }
+        }
+        let text = std::str::from_utf8(&self.bytes[start..self.pos]).ok()?;
+        if text.is_empty() || text == "-" {
+            return None;
+        }
+        if integral {
+            if let Ok(v) = text.parse::<i64>() {
+                return Some(crate::state(env).objc.intern_nsnumber(
+                    v as u64,
+                    (v as f64).to_bits(),
+                ));
+            }
+        }
+        let d: f64 = text.parse().ok()?;
+        if !d.is_finite() {
+            return None;
+        }
+        Some(crate::state(env).objc.intern_nsnumber(d as i64 as u64, d.to_bits()))
+    }
+}
+
+/// `+[NSJSONSerialization isValidJSONObject:]`: top level must be an
+/// array or dictionary of JSON-expressible values.
+fn json_is_valid(env: &mut Environment, obj: GuestUSize, depth: usize) -> bool {
+    if depth > 64 {
+        return false;
+    }
+    let class_name = crate::state(env)
+        .objc
+        .objects
+        .get(&obj)
+        .map(|o| o.class_name.clone())
+        .unwrap_or_default();
+    match class_name.as_str() {
+        "NSNumber" => crate::state(env)
+            .objc
+            .objects
+            .get(&obj)
+            .map(|o| {
+                o.props
+                    .get("double")
+                    .map(|b| f64::from_bits(*b).is_finite())
+                    .unwrap_or_else(|| o.props.contains_key("int"))
+            })
+            .unwrap_or(false),
+        "NSNull" => true,
+        "NSArray" | "NSMutableArray" => {
+            let items = crate::state(env)
+                .objc
+                .objects
+                .get(&obj)
+                .map(|o| o.array_val.clone())
+                .unwrap_or_default();
+            items.iter().all(|i| json_is_valid(env, *i, depth + 1))
+        }
+        "NSDictionary" | "NSMutableDictionary" => {
+            let entries: Vec<(GuestUSize, GuestUSize)> = crate::state(env)
+                .objc
+                .objects
+                .get(&obj)
+                .map(|o| {
+                    o.dict_val
+                        .iter()
+                        .map(|(k, v)| (o.dict_key_obj.get(k).copied().unwrap_or(0), *v))
+                        .collect()
+                })
+                .unwrap_or_default();
+            entries.iter().all(|(k, v)| {
+                *k != 0
+                    && crate::state(env).objc.read_nsstring(*k).is_some()
+                    && json_is_valid(env, *v, depth + 1)
+            })
+        }
+        _ => crate::state(env).objc.read_nsstring(obj).is_some(),
+    }
+}
+
+fn hm_nsjson_object_with_data(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
+    let data_obj = regs.x[2];
+    let err_out = regs.x[4];
+    let bytes = crate::state(env)
+        .objc
+        .objects
+        .get(&data_obj)
+        .map(|o| o.bytes_val.clone())
+        .unwrap_or_default();
+    let mut parser = JsonParser {
+        bytes: &bytes,
+        pos: 0,
+    };
+    let parsed = parser.parse_value(env, 0).filter(|_| {
+        parser.skip_ws();
+        parser.pos == bytes.len()
+    });
+    if err_out >= 0x1000 {
+        unsafe { guest_write_u64(err_out, 0) };
+    }
+    regs.set_ret_int(parsed.unwrap_or(0));
+}
+
+fn hm_nsjson_data_with_object(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
+    let obj = regs.x[2];
+    let pretty = regs.x[3] & 1 != 0;
+    let err_out = regs.x[4];
+    let mut out = Vec::new();
+    let ok = json_write(env, obj, &mut out, pretty, 0);
+    if err_out >= 0x1000 {
+        unsafe { guest_write_u64(err_out, 0) };
+    }
+    if !ok {
+        regs.set_ret_int(0);
+        return;
+    }
+    let data = crate::state(env).objc.alloc_object("NSData");
+    if let Some(o) = crate::state(env).objc.objects.get_mut(&data) {
+        o.bytes_val = out;
+    }
+    regs.set_ret_int(data);
+}
+
+fn hm_nsjson_is_valid(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
+    let obj = regs.x[2];
+    let top = crate::state(env)
+        .objc
+        .objects
+        .get(&obj)
+        .map(|o| o.class_name.clone())
+        .unwrap_or_default();
+    let top_ok = top == "NSArray"
+        || top == "NSMutableArray"
+        || top == "NSDictionary"
+        || top == "NSMutableDictionary";
+    regs.set_ret_int(if top_ok && json_is_valid(env, obj, 0) {
+        1
+    } else {
+        0
+    });
 }
 
 pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
@@ -3913,8 +4416,12 @@ pub fn init(env: &mut Environment) {
     }
 
     // NSNumber
-    for sel in [
+    objc.add_class_method(
+        "NSNumber",
         "numberWithBool:",
+        MethodImp::Host(hm_nsnumber_bool),
+    );
+    for sel in [
         "numberWithInt:",
         "numberWithInteger:",
         "numberWithUnsignedInt:",
@@ -3953,6 +4460,23 @@ pub fn init(env: &mut Environment) {
         "NSNumber",
         "doubleValue",
         MethodImp::Host(hm_nsnumber_get_double),
+    );
+
+    // NSJSONSerialization (real JSON parse/serialize)
+    objc.add_class_method(
+        "NSJSONSerialization",
+        "JSONObjectWithData:options:error:",
+        MethodImp::Host(hm_nsjson_object_with_data),
+    );
+    objc.add_class_method(
+        "NSJSONSerialization",
+        "dataWithJSONObject:options:error:",
+        MethodImp::Host(hm_nsjson_data_with_object),
+    );
+    objc.add_class_method(
+        "NSJSONSerialization",
+        "isValidJSONObject:",
+        MethodImp::Host(hm_nsjson_is_valid),
     );
 
     // NSBundle
@@ -4359,5 +4883,229 @@ mod locale_tests {
         assert_eq!(locale_identifier("sk"), "sk-SK");
         assert_eq!(locale_identifier("ja"), "ja-JP");
         assert_eq!(locale_identifier("xx"), "xx-XX");
+    }
+}
+
+#[cfg(test)]
+mod nsjson_tests {
+    use super::*;
+    use i2d64_core::settings::Settings;
+
+    #[test]
+    fn json_round_trips_escaped_strings_bools_and_numbers() {
+        let mut env = Environment::new(Settings::default());
+        // {"k": ["a\"b", true, 1, 2.5, null]} built as a graph.
+        let arr = crate::state(&mut env).objc.alloc_object("NSMutableArray");
+        let s = crate::state(&mut env).objc.alloc_nsstring("a\"b");
+        let t = crate::state(&mut env).objc.intern_nsbool(true);
+        let one = crate::state(&mut env)
+            .objc
+            .intern_nsnumber(1, (1i64 as f64).to_bits());
+        let half = crate::state(&mut env)
+            .objc
+            .intern_nsnumber(0, 2.5f64.to_bits());
+        let nul = json_null(&mut env);
+        if let Some(o) = crate::state(&mut env).objc.objects.get_mut(&arr) {
+            o.array_val = vec![s, t, one, half, nul];
+        }
+        let dict = crate::state(&mut env)
+            .objc
+            .alloc_object("NSMutableDictionary");
+        let key = crate::state(&mut env).objc.alloc_nsstring("k");
+        let canon = crate::state(&mut env).objc.dict_key(key);
+        if let Some(o) = crate::state(&mut env).objc.objects.get_mut(&dict) {
+            o.dict_val.insert(canon.clone(), arr);
+            o.dict_key_obj.insert(canon, key);
+        }
+        // Serialize (bools must write as true/false, strings must escape).
+        let mut regs = Regs::new();
+        regs.x[2] = dict;
+        hm_nsjson_data_with_object(&mut env, &mut regs, 0, "dataWithJSONObject:options:error:");
+        let data = regs.x[0];
+        assert_ne!(data, 0);
+        let text = String::from_utf8(
+            crate::state(&mut env)
+                .objc
+                .objects
+                .get(&data)
+                .map(|o| o.bytes_val.clone())
+                .unwrap_or_default(),
+        )
+        .unwrap();
+        assert!(text.contains("true"), "{text}");
+        assert!(text.contains("\\\""), "{text}");
+        assert!(text.contains("2.5"), "{text}");
+        assert!(text.contains("null"), "{text}");
+        // Parse it back and walk the graph.
+        let mut regs = Regs::new();
+        regs.x[2] = data;
+        hm_nsjson_object_with_data(&mut env, &mut regs, 0, "JSONObjectWithData:options:error:");
+        let parsed = regs.x[0];
+        assert_ne!(parsed, 0);
+        let mut regs = Regs::new();
+        regs.x[2] = crate::state(&mut env).objc.alloc_nsstring("k");
+        hm_nsdict_object_for_key(&mut env, &mut regs, parsed, "objectForKey:");
+        let arr2 = regs.x[0];
+        let items = crate::state(&mut env)
+            .objc
+            .objects
+            .get(&arr2)
+            .map(|o| o.array_val.clone())
+            .unwrap_or_default();
+        assert_eq!(items.len(), 5);
+        let text2 = crate::state(&mut env)
+            .objc
+            .read_nsstring(items[0])
+            .unwrap_or_default();
+        assert_eq!(text2, "a\"b");
+        let t2 = crate::state(&mut env).objc.objects.get(&items[1]).unwrap();
+        assert_eq!(t2.props.get("bool"), Some(&1));
+    }
+
+    #[test]
+    fn json_parse_rejects_trailing_garbage() {
+        let mut env = Environment::new(Settings::default());
+        let data = crate::state(&mut env).objc.alloc_object("NSData");
+        crate::state(&mut env)
+            .objc
+            .objects
+            .get_mut(&data)
+            .unwrap()
+            .bytes_val = b"[1] junk".to_vec();
+        let mut regs = Regs::new();
+        regs.x[2] = data;
+        hm_nsjson_object_with_data(&mut env, &mut regs, 0, "JSONObjectWithData:options:error:");
+        assert_eq!(regs.x[0], 0);
+    }
+
+    #[test]
+    fn bool_numbers_keep_apple_key_semantics() {
+        // `@YES` and `@1` are one dictionary key (real NSNumber isEqual:).
+        let mut env = Environment::new(Settings::default());
+        let yes = crate::state(&mut env).objc.intern_nsbool(true);
+        let one = crate::state(&mut env)
+            .objc
+            .intern_nsnumber(1, (1i64 as f64).to_bits());
+        assert_ne!(yes, one);
+        assert_eq!(
+            crate::state(&mut env).objc.dict_key(yes),
+            crate::state(&mut env).objc.dict_key(one)
+        );
+    }
+
+    #[test]
+    fn sec_random_is_not_the_old_deterministic_pattern() {
+        let mut env = Environment::new(Settings::default());
+        let buf = guest_malloc(32).to_bits();
+        let mut regs = Regs::new();
+        regs.x[1] = 32;
+        regs.x[2] = buf;
+        s_SecRandomCopyBytes(&mut env, &mut regs);
+        let a = unsafe { crate::guest_read_u64(buf) };
+        let mut regs = Regs::new();
+        regs.x[1] = 32;
+        regs.x[2] = buf;
+        s_SecRandomCopyBytes(&mut env, &mut regs);
+        let b = unsafe { crate::guest_read_u64(buf) };
+        assert_ne!(a, b);
+    }
+}
+
+#[cfg(test)]
+mod nsdict_semantics_tests {
+    use super::*;
+    use i2d64_core::settings::Settings;
+
+    /// Equal numbers must intern to one object and agree as dictionary
+    /// keys (`@5` and `@5.0` are `isEqual:` on real iOS).
+    #[test]
+    fn nsnumber_interning_and_value_key_semantics() {
+        let mut env = Environment::new(Settings::default());
+        let a = crate::state(&mut env)
+            .objc
+            .intern_nsnumber(5, (5i64 as f64).to_bits());
+        let b = crate::state(&mut env)
+            .objc
+            .intern_nsnumber(5, (5i64 as f64).to_bits());
+        assert_eq!(a, b);
+        let c = crate::state(&mut env)
+            .objc
+            .intern_nsnumber(9, (9i64 as f64).to_bits());
+        assert_ne!(a, c);
+        // `@5` and `@5.0` share one key form.
+        let five_oh = crate::state(&mut env)
+            .objc
+            .intern_nsnumber(5, 5.0f64.to_bits());
+        assert_eq!(
+            crate::state(&mut env).objc.dict_key(a),
+            crate::state(&mut env).objc.dict_key(five_oh)
+        );
+        // A number key never collides with a plain string key of the same text.
+        let s5 = crate::state(&mut env).objc.alloc_nsstring("5");
+        assert_ne!(
+            crate::state(&mut env).objc.dict_key(a),
+            crate::state(&mut env).objc.dict_key(s5)
+        );
+    }
+
+    /// The historical dict-key regression: a cache keyed by a freshly
+    /// created `NSNumber` missed every lookup (keys compared by object
+    /// address), forcing games to rebuild and re-decompress per frame.
+    /// A fresh equal number must hit the stored entry.
+    #[test]
+    fn dict_lookup_hits_with_a_fresh_equal_number_key() {
+        let mut env = Environment::new(Settings::default());
+        let d = crate::state(&mut env)
+            .objc
+            .alloc_object("NSMutableDictionary");
+        let val = crate::state(&mut env).objc.alloc_object("NSObject");
+        // Store with one NSNumber(7).
+        let mut regs = Regs::new();
+        regs.x[2] = val;
+        regs.x[3] = crate::state(&mut env)
+            .objc
+            .intern_nsnumber(7, (7i64 as f64).to_bits());
+        hm_nsdict_set_object(&mut env, &mut regs, d, "setObject:forKey:");
+        // Look up with a *different* NSNumber(7) built like a game would.
+        let mut regs = Regs::new();
+        regs.x[2] = crate::state(&mut env)
+            .objc
+            .intern_nsnumber(7, (7i64 as f64).to_bits());
+        hm_nsdict_object_for_key(&mut env, &mut regs, d, "objectForKey:");
+        assert_eq!(regs.x[0], val);
+    }
+
+    /// String keys keep the historical plain form (internal literal-key
+    /// inserts must keep matching) and `allKeys` hands back the real key
+    /// objects so `objectForKey:` round-trips.
+    #[test]
+    fn dict_string_keys_and_allkeys_round_trip() {
+        let mut env = Environment::new(Settings::default());
+        let d = crate::state(&mut env)
+            .objc
+            .alloc_object("NSMutableDictionary");
+        let val = crate::state(&mut env).objc.alloc_object("NSObject");
+        let key = crate::state(&mut env).objc.alloc_nsstring("CFBundleIdentifier");
+        let mut regs = Regs::new();
+        regs.x[2] = val;
+        regs.x[3] = key;
+        hm_nsdict_set_object(&mut env, &mut regs, d, "setObject:forKey:");
+        // Plain-form compatibility with internal literal inserts.
+        if let Some(o) = crate::state(&mut env).objc.objects.get(&d) {
+            assert_eq!(o.dict_val.get("CFBundleIdentifier"), Some(&val));
+        } else {
+            panic!("dictionary missing");
+        }
+        // allKeys returns the original key object.
+        let mut regs = Regs::new();
+        hm_nsdict_all_keys_values(&mut env, &mut regs, d, "allKeys");
+        let arr = regs.x[0];
+        let keys = crate::state(&mut env)
+            .objc
+            .objects
+            .get(&arr)
+            .map(|o| o.array_val.clone())
+            .unwrap_or_default();
+        assert_eq!(keys, vec![key]);
     }
 }

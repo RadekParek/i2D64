@@ -1958,6 +1958,7 @@ pub extern "system" fn Java_org_i2d64_NativeBridge_nativeApplySettings(
     language: JString,
     ram_limit_mb: jint,
     graphics_backend: JString,
+    software_rendering: jboolean,
 ) -> jstring {
     let device_id = from_jstring(&mut env, &device_id);
     let logging = from_jstring(&mut env, &logging);
@@ -2002,18 +2003,20 @@ pub extern "system" fn Java_org_i2d64_NativeBridge_nativeApplySettings(
             "gles" | "angle" => graphics_backend,
             _ => "vulkan".to_string(),
         };
+        guard.software_rendering = software_rendering != 0;
         guard.clone()
     };
     apply_logger(&effective, None);
     let model = effective.device_model();
     i2d64_log::log_info!(
-        "settings applied: device={} auto_stub={} logging={} language={} ram_limit_mb={} graphics_backend={} network_enabled={}",
+        "settings applied: device={} auto_stub={} logging={} language={} ram_limit_mb={} graphics_backend={} software_rendering={} network_enabled={}",
         model.marketing_name,
         effective.auto_stub,
         logging,
         effective.language,
         effective.ram_limit_mb,
         effective.graphics_backend,
+        effective.software_rendering,
         effective.network_enabled
     );
     to_jstring(

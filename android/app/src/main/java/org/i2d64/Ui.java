@@ -119,6 +119,10 @@ final class Ui {
         box.setBackground(roundedBox(ctx, CARD, 0, 12));
         int p = dp(ctx, 14);
         box.setPadding(p, p, p, p);
+        // Switch thumbs and radio bubbles draw slightly above their rows;
+        // let them, instead of clipping the "toggle bubbles" at the top.
+        box.setClipChildren(false);
+        box.setClipToPadding(false);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT);

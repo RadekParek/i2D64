@@ -73,8 +73,29 @@ const DRIVER_NONE: u8 = 0;
 const DRIVER_SYSTEM: u8 = 1;
 const DRIVER_ANGLE: u8 = 2;
 
+/// Software rendering preference (set from the settings screen). When on,
+/// contexts initialize ANGLE's SwiftShader (CPU Vulkan) display so GL
+/// rasterizes on the CPU; when off the historical GPU path is unchanged.
+static WANT_SOFTWARE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// ANGLE platform display extension constants (ANGLE `eglext_angle.h`).
+const EGL_PLATFORM_ANGLE_ANGLE: u32 = 0x3202;
+const EGL_PLATFORM_ANGLE_TYPE_ANGLE: u32 = 0x3203;
+const EGL_PLATFORM_ANGLE_TYPE_VULKAN_ANGLE: u32 = 0x3450;
+const EGL_PLATFORM_ANGLE_DEVICE_TYPE_ANGLE: u32 = 0x3209;
+const EGL_PLATFORM_ANGLE_DEVICE_TYPE_SWIFTSHADER_ANGLE: u32 = 0x3487;
+
+/// Record the software-rendering preference from the settings screen.
+pub(crate) fn set_software_rendering(on: bool) {
+    WANT_SOFTWARE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// `eglGetPlatformDisplay` / `eglGetPlatformDisplayEXT` signature.
+type GetPlatformDisplayFn = unsafe extern "C" fn(u32, usize, *const i32) -> EglHandle;
+
 struct EglApi {
     get_display: unsafe extern "C" fn(EglHandle) -> EglHandle,
+    get_platform_display: Option<GetPlatformDisplayFn>,
     initialize: unsafe extern "C" fn(EglHandle, *mut i32, *mut i32) -> u32,
     bind_api: unsafe extern "C" fn(u32) -> u32,
     choose_config:
@@ -116,6 +137,8 @@ unsafe fn dlsym_fn<T>(lib: *mut c_void, name: &[u8]) -> Option<T> {
 unsafe fn load_egl_api(lib: *mut c_void) -> Option<EglApi> {
     Some(EglApi {
         get_display: dlsym_fn(lib, b"eglGetDisplay\0")?,
+        get_platform_display: dlsym_fn(lib, b"eglGetPlatformDisplay\0")
+            .or_else(|| dlsym_fn(lib, b"eglGetPlatformDisplayEXT\0")),
         initialize: dlsym_fn(lib, b"eglInitialize\0")?,
         bind_api: dlsym_fn(lib, b"eglBindAPI\0")?,
         choose_config: dlsym_fn(lib, b"eglChooseConfig\0")?,
@@ -145,7 +168,9 @@ fn egl_api() -> &'static EglApi {
 /// next session. Returns true when a driver is available.
 pub(crate) fn ensure_driver(backend: &str) -> bool {
     use std::sync::atomic::Ordering;
-    let want = if backend == "angle" {
+    // Software rendering rasterizes through ANGLE's SwiftShader display,
+    // so it routes to the ANGLE driver (with the built-in native fallback).
+    let want = if backend == "angle" || WANT_SOFTWARE.load(Ordering::Relaxed) {
         DRIVER_ANGLE
     } else {
         DRIVER_SYSTEM
@@ -227,6 +252,35 @@ pub(crate) fn ensure_driver(backend: &str) -> bool {
 #[allow(non_snake_case)]
 unsafe fn eglGetDisplay(native_display: EglHandle) -> EglHandle {
     (egl_api().get_display)(native_display)
+}
+
+/// Pick the EGL display for context creation. With software rendering
+/// requested on the ANGLE driver, prefer the SwiftShader (CPU Vulkan)
+/// display and fall back to the default display when this ANGLE build
+/// does not provide it. Otherwise this is exactly `eglGetDisplay(0)`.
+unsafe fn egl_select_display() -> EglHandle {
+    if WANT_SOFTWARE.load(std::sync::atomic::Ordering::Relaxed)
+        && ACTIVE_DRIVER.load(std::sync::atomic::Ordering::Relaxed) == DRIVER_ANGLE
+    {
+        if let Some(get_platform_display) = egl_api().get_platform_display {
+            let attrs = [
+                EGL_PLATFORM_ANGLE_TYPE_ANGLE as i32,
+                EGL_PLATFORM_ANGLE_TYPE_VULKAN_ANGLE as i32,
+                EGL_PLATFORM_ANGLE_DEVICE_TYPE_ANGLE as i32,
+                EGL_PLATFORM_ANGLE_DEVICE_TYPE_SWIFTSHADER_ANGLE as i32,
+                EGL_NONE,
+            ];
+            let display = get_platform_display(EGL_PLATFORM_ANGLE_ANGLE, 0, attrs.as_ptr());
+            if display != 0 && eglInitialize(display, ptr::null_mut(), ptr::null_mut()) != 0 {
+                log_info!("Android GLES: software rendering via ANGLE SwiftShader (CPU)");
+                return display;
+            }
+            log_info!(
+                "Android GLES: SwiftShader display unavailable; software rendering falls back to the default display"
+            );
+        }
+    }
+    eglGetDisplay(0)
 }
 #[inline(always)]
 #[allow(non_snake_case)]
@@ -344,7 +398,7 @@ impl Context {
         // attribute arrays are terminated with EGL_NONE and the driver
         // entry points were resolved by `ensure_driver`.
         unsafe {
-            let display = eglGetDisplay(0);
+            let display = egl_select_display();
             if display == 0
                 || eglInitialize(display, ptr::null_mut(), ptr::null_mut()) == 0
                 || eglBindAPI(EGL_OPENGL_ES_API) == 0

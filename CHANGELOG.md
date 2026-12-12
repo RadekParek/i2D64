@@ -8,6 +8,35 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Software rendering** option in settings (off by default): routes GL through
+  ANGLE's SwiftShader CPU rasterizer when the device provides it, for GPUs with
+  broken drivers; falls back to the normal path with a log line otherwise.
+- **Launch boosts**: the game keeps the screen on and the CPU awake (partial
+  wake lock), the frame thread runs at display priority, and on Android 13+ an
+  ADPF performance-hint session asks the scheduler to keep the game on the big
+  cores.
+- **NSJSONSerialization**: real JSON parsing and writing
+  (`JSONObjectWithData:options:error:`, `dataWithJSONObject:options:error:`,
+  `isValidJSONObject:`) with escapes, `\uXXXX` surrogate pairs, nested
+  arrays/dictionaries and pretty-print output.
+- `arc4random`, `arc4random_uniform` (rejection-sampled, unbiased) and
+  `arc4random_buf` with entropy-seeded state.
+
+### Fixed
+
+- **Progressive in-game frame-rate loss** (games that start smooth and get
+  "the longer I play the laggier", e.g. Minecraft 0.10.4): dictionary keys now
+  compare by value the way real `NSDictionary` `isEqual:` does — previously any
+  cache keyed by `NSNumber` missed every lookup (keys compared by object
+  address), so games rebuilt and re-decompressed their world every frame and
+  the backing storage grew without bound. `NSNumber` values also intern like
+  iOS tagged pointers, so per-frame cache probes no longer allocate a fresh
+  heap object per number touched, and `allKeys` returns the real key objects.
+- `SecRandomCopyBytes` and `getentropy` filled buffers with a fixed
+  predictable byte pattern; both now return real host entropy.
+- Settings: switch thumbs ("toggle bubbles") and radio buttons no longer clip
+  at the top of their cards.
+
 - Device profiles now run through the iPhone 18 generation (iPhone 17 / 17 Air /
   17 Pro / 17 Pro Max, iPhone 18 / 18 Pro / 18 Pro Max, iPhone 16e); the default
   device is the **iPhone 18 Pro Max**.
