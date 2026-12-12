@@ -67,6 +67,9 @@ pub struct ObjCHeapObject {
     pub bytes_val: Vec<u8>,
     pub array_val: Vec<GuestUSize>,
     pub dict_val: HashMap<String, GuestUSize>,
+    /// Canonical dict key -> original key object, so `allKeys` can hand
+    /// back the real key objects NSDictionary's contract promises.
+    pub dict_key_obj: HashMap<String, GuestUSize>,
     pub associated: HashMap<GuestUSize, GuestUSize>,
 }
 
@@ -81,6 +84,7 @@ impl ObjCHeapObject {
             bytes_val: Vec::new(),
             array_val: Vec::new(),
             dict_val: HashMap::new(),
+            dict_key_obj: HashMap::new(),
             associated: HashMap::new(),
         }
     }
@@ -131,6 +135,11 @@ pub struct ObjCState {
     pub active_guest_dispatches: Vec<(GuestUSize, GuestUSize)>,
     /// Cached singleton instances per class name for `+shared*` / `+default*` / `+current*` / `+main*`.
     pub singletons: HashMap<String, GuestUSize>,
+    /// Interned `NSNumber` values keyed by canonical numeric form. Real iOS
+    /// tags small NSNumbers so equal values are literally the same object;
+    /// intermatching that keeps per-frame cache probing from minting a fresh
+    /// heap object for every number a game touches.
+    pub nsnumbers: HashMap<String, GuestUSize>,
 }
 
 /// Strip Mach-O PAC / chained-fixup upper 16-bit tags while preserving
@@ -167,6 +176,7 @@ impl ObjCState {
             host_imp_stubs: HashMap::new(),
             active_guest_dispatches: Vec::new(),
             singletons: HashMap::new(),
+            nsnumbers: HashMap::new(),
         }
     }
 
@@ -337,6 +347,91 @@ impl ObjCState {
             }
         }
         None
+    }
+
+    /// Value key for one `NSNumber` payload. Integral values share a key
+    /// with their exact double equivalents (`@5` and `@5.0` are `isEqual:`
+    /// on real iOS), fractional doubles key by round-trip decimal, and
+    /// NaN/inf key by bits. The `\u{1}` prefix keeps number keys from ever
+    /// colliding with a plain string key in the same dictionary.
+    pub fn nsnumber_key(int: Option<u64>, double: Option<u64>) -> String {
+        if let Some(bits) = double {
+            let d = f64::from_bits(bits);
+            if d.is_finite() {
+                if d.fract() == 0.0 && d.abs() <= 9_007_199_254_740_992.0 {
+                    return format!("\u{1}n:{}", d as i64);
+                }
+                return format!("\u{1}n:{:?}", d);
+            }
+            return format!("\u{1}n:b{}", bits);
+        }
+        match int {
+            Some(v) => format!("\u{1}n:i{}", v as i64),
+            None => "\u{1}n:?".to_string(),
+        }
+    }
+
+    /// Canonical NSDictionary key for `key_ptr`, mirroring the `isEqual:` /
+    /// `hash` contract NSDictionary actually uses: NSString keys compare by
+    /// value, NSNumber keys by numeric value (see `nsnumber_key`), and
+    /// anything else falls back to pointer identity (NSObject `isEqual:`).
+    /// The plain-string and pointer forms stay exactly as historical builds
+    /// produced them, so dictionaries filled by internal literal keys keep
+    /// matching.
+    pub fn dict_key(&self, key_ptr: GuestUSize) -> String {
+        if let Some(o) = self.objects.get(&key_ptr) {
+            if o.class_name == "NSNumber" {
+                let int = o.props.get("int").copied();
+                let double = o.props.get("double").copied();
+                return Self::nsnumber_key(int, double);
+            }
+        }
+        if let Some(s) = self.read_nsstring(key_ptr) {
+            return s;
+        }
+        format!("{:#x}", key_ptr)
+    }
+
+    /// `NSNumber` for a `BOOL` value. Bool numbers intern separately from
+    /// the equal integer so JSON can round-trip `true`/`false`, while
+    /// `dict_key` still treats `@YES` and `@1` as one key (real
+    /// `NSNumber` `isEqual:` semantics).
+    pub fn intern_nsbool(&mut self, v: bool) -> GuestUSize {
+        let canonical = format!("\u{1}n:B{}", v);
+        if let Some(&existing) = self.nsnumbers.get(&canonical) {
+            return existing;
+        }
+        let obj = self.alloc_object("NSNumber");
+        if obj != 0 {
+            if let Some(o) = self.objects.get_mut(&obj) {
+                o.props.insert("int".to_string(), v as u64);
+                o.props
+                    .insert("double".to_string(), (v as i64 as f64).to_bits());
+                o.props.insert("bool".to_string(), v as u64);
+            }
+            self.nsnumbers.insert(canonical, obj);
+        }
+        obj
+    }
+
+    /// Allocate (or reuse) an `NSNumber` holding one value. Equal values
+    /// return the same object, matching iOS tagged-pointer NSNumbers: cache
+    /// lookups keyed by freshly created equal numbers now hit, and the heap
+    /// stops growing one dead object per number touched per frame.
+    pub fn intern_nsnumber(&mut self, int: u64, double: u64) -> GuestUSize {
+        let canonical = Self::nsnumber_key(Some(int), Some(double));
+        if let Some(&existing) = self.nsnumbers.get(&canonical) {
+            return existing;
+        }
+        let obj = self.alloc_object("NSNumber");
+        if obj != 0 {
+            if let Some(o) = self.objects.get_mut(&obj) {
+                o.props.insert("int".to_string(), int);
+                o.props.insert("double".to_string(), double);
+            }
+            self.nsnumbers.insert(canonical, obj);
+        }
+        obj
     }
 
     /// Resolve a method along the class hierarchy.

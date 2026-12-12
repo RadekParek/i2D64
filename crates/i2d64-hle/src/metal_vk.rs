@@ -1365,6 +1365,8 @@ fn hm_cametaldrawable_texture(
 
 fn hm_eaglcontext_init(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
     let backend = env.settings.graphics_backend.clone();
+    #[cfg(target_os = "android")]
+    crate::android_gles::set_software_rendering(env.settings.software_rendering);
     #[cfg(not(target_os = "android"))]
     let _ = &backend;
     let graphics = &mut crate::state(env).graphics;

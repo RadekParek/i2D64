@@ -412,6 +412,10 @@ pub struct Settings {
     pub ram_limit_mb: u32,
     /// Host graphics backend: `vulkan` (default), `gles` or `angle`.
     pub graphics_backend: String,
+    /// Software rendering: rasterize GL on the CPU through ANGLE's
+    /// SwiftShader display. Off by default; when on it routes the GLES
+    /// path through the ANGLE driver regardless of `graphics_backend`.
+    pub software_rendering: bool,
 }
 
 impl Default for Settings {
@@ -439,6 +443,7 @@ impl Default for Settings {
             language: "en".to_string(),
             ram_limit_mb: 12 * 1024,
             graphics_backend: "vulkan".to_string(),
+            software_rendering: false,
         }
     }
 }

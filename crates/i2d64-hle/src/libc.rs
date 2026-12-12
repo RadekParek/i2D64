@@ -8516,6 +8516,32 @@ fn s_pthread_kill(env: &mut Environment, regs: &mut Regs) {
 }
 
 // =====================================================================
+/// Fill `buf` with host entropy: `/dev/urandom` first (Linux/Android),
+/// falling back to a clock-seeded MINSTD stream so callers never see
+/// deterministic or all-zero bytes.
+pub(crate) fn host_entropy(buf: &mut [u8]) {
+    if buf.is_empty() {
+        return;
+    }
+    use std::io::Read;
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        if f.read_exact(buf).is_ok() {
+            return;
+        }
+    }
+    let mut state = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0x9e37_79b9_7f4a_7c15)
+        | 1;
+    for b in buf.iter_mut() {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        *b = (state >> 33) as u8;
+    }
+}
+
 // sysctl
 // =====================================================================
 

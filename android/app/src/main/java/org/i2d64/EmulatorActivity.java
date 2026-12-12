@@ -81,6 +81,75 @@ public final class EmulatorActivity extends Activity {
     private String lastInputText = "";
     private String appTitle = "Game";
     private final Handler handler = new Handler(Looper.getMainLooper());
+    private android.os.PowerManager.WakeLock wakeLock;
+    private Object perfHintSession;
+
+    /** Keep the CPU at game clocks while a game is in front: screen-on is
+     *  already set on the window; this adds the matching partial wake lock. */
+    private void acquireLaunchBoosts() {
+        try {
+            android.os.PowerManager pm =
+                    (android.os.PowerManager) getSystemService(POWER_SERVICE);
+            if (pm != null && wakeLock == null) {
+                wakeLock = pm.newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "i2d64:game");
+                wakeLock.setReferenceCounted(false);
+                wakeLock.acquire();
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private void releaseLaunchBoosts() {
+        try {
+            if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
+        } catch (Throwable ignored) {}
+    }
+
+    private void closePerfHints() {
+        PerfHints.close(perfHintSession);
+        perfHintSession = null;
+    }
+
+    /** Android 13+ ADPF performance-hint session. Kept in its own class so
+     *  older devices never verify the missing framework types. */
+    private static final class PerfHints {
+        static Object start(android.content.Context ctx, Handler handler, int... tids) {
+            if (Build.VERSION.SDK_INT < 33) return null;
+            try {
+                android.os.PerformanceHintManager phm =
+                        (android.os.PerformanceHintManager) ctx.getSystemService("performance_hint");
+                if (phm == null) return null;
+                final android.os.PerformanceHintManager.Session s =
+                        phm.createHintSession(tids, 16_000_000L);
+                if (s == null) return null;
+                final Runnable reporter = new Runnable() {
+                    private long last = System.nanoTime();
+
+                    @Override
+                    public void run() {
+                        try {
+                            long now = System.nanoTime();
+                            s.reportActualWorkDuration(Math.max(1_000_000L, now - last));
+                            last = now;
+                            handler.postDelayed(this, 16);
+                        } catch (Throwable ignored) {
+                            // Session closed or unavailable: stop reporting.
+                        }
+                    }
+                };
+                handler.postDelayed(reporter, 16);
+                return s;
+            } catch (Throwable t) {
+                return null;
+            }
+        }
+
+        static void close(Object session) {
+            if (session == null || Build.VERSION.SDK_INT < 33) return;
+            try {
+                ((android.os.PerformanceHintManager.Session) session).close();
+            } catch (Throwable ignored) {}
+        }
+    }
     private final SessionWatchdog watchdog = new SessionWatchdog();
 
     private final Runnable statsTicker = new Runnable() {
@@ -397,6 +466,8 @@ public final class EmulatorActivity extends Activity {
         getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING);
         SettingsScreen.loadPersisted(this);
         configureHighRefreshRateAndVsync();
+        final int mainTid = Process.myTid();
+        acquireLaunchBoosts();
 
         final String sourcePath = getIntent().getStringExtra(EXTRA_SOURCE_PATH);
         final String title = getIntent().getStringExtra(EXTRA_TITLE);
@@ -423,6 +494,16 @@ public final class EmulatorActivity extends Activity {
         glView.setRenderer(new GLSurfaceView.Renderer() {
             @Override
             public void onSurfaceCreated(GL10 gl, EGLConfig config) {
+                // Launch boost: the frame loop wants display-class priority,
+                // and the ADPF hint session (Android 13+) tells the scheduler
+                // to keep it on the big cores.
+                try {
+                    Process.setThreadPriority(Process.myTid(), Process.THREAD_PRIORITY_DISPLAY);
+                } catch (Throwable ignored) {}
+                if (perfHintSession == null) {
+                    perfHintSession = PerfHints.start(
+                            EmulatorActivity.this, handler, mainTid, Process.myTid());
+                }
                 NativeBridge.glSurfaceCreated();
             }
 
@@ -722,6 +803,7 @@ public final class EmulatorActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        acquireLaunchBoosts();
         Ui.applyImmersiveFullscreen(getWindow());
         if (glView != null) glView.onResume();
         startAudioStream();
@@ -739,6 +821,7 @@ public final class EmulatorActivity extends Activity {
     @Override
     protected void onPause() {
         handler.removeCallbacks(statsTicker);
+        releaseLaunchBoosts();
         watchdog.reset();
         stopAudioStream();
         hideSoftKeyboard();
@@ -755,6 +838,8 @@ public final class EmulatorActivity extends Activity {
     @Override
     protected void onDestroy() {
         handler.removeCallbacks(statsTicker);
+        closePerfHints();
+        releaseLaunchBoosts();
         stopAudioPlayer();
         stopAudioStream();
         super.onDestroy();

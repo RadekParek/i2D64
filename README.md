@@ -105,6 +105,11 @@ build you can do the same: drop those two arm64 libraries into
 (pinned source: the `angle-arm64-v8a-*` releases of chromium/angle builds).
 Without them the ANGLE backend falls back to the native GLES driver.
 
+The settings screen's **Software rendering** toggle (off by default) asks ANGLE
+for its SwiftShader CPU rasterizer so 3D renders on the CPU — useful on devices
+with broken GPU drivers. If the bundled ANGLE build has no SwiftShader display
+the emulator logs it and uses the normal path.
+
 The Mach-O parser, IPA scanner and inspector also build and test on any host:
 
 ```bash
