@@ -516,6 +516,11 @@ fn load_image(
         env.main_macho = Some(macho.clone());
         env.app_name = image_name.clone();
         env.app_arch = "arm64".to_string();
+        // Per-binary sync compatibility: #46-era games (deployment target
+        // < iOS 9) were built and tuned against the classic instant-success
+        // Mach semaphore/mach_msg stubs; real blocking sync there re-runs
+        // their per-frame work pipelines. Modern binaries keep real sync.
+        env.legacy_mach_sync = macho.minos.map_or(false, |(maj, _, _)| maj < 9);
     }
 
     // --- fixups -----------------------------------------------------------
