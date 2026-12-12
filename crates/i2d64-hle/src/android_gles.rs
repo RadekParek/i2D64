@@ -48,7 +48,7 @@ const GL_RENDERER: u32 = 0x1f01;
 const GL_VERSION: u32 = 0x1f02;
 const EGL_CONTEXT_MINOR_VERSION: i32 = 0x30fb;
 
-unsafe fn cstr(ptr: *const u8) -> String {
+pub(crate) unsafe fn cstr(ptr: *const u8) -> String {
     if ptr.is_null() {
         return String::new();
     }
@@ -125,7 +125,7 @@ unsafe fn dlopen_first(lib_names: &[&[u8]]) -> *mut c_void {
     ptr::null_mut()
 }
 
-unsafe fn dlsym_fn<T>(lib: *mut c_void, name: &[u8]) -> Option<T> {
+pub(crate) unsafe fn dlsym_fn<T>(lib: *mut c_void, name: &[u8]) -> Option<T> {
     let ptr = libc::dlsym(lib, name.as_ptr() as *const libc::c_char);
     if ptr.is_null() {
         None
@@ -205,6 +205,7 @@ pub(crate) fn ensure_driver(backend: &str) -> bool {
                 match (load_egl_api(egl_lib), driver::load(gl_lib)) {
                     (Some(egl), Some(gl)) => {
                         let _ = ANGLE_EGL.set(egl);
+                        GL_LIB.store(gl_lib, std::sync::atomic::Ordering::Relaxed);
                         driver::install_angle(gl);
                     }
                     _ => log_info!(
@@ -234,6 +235,7 @@ pub(crate) fn ensure_driver(backend: &str) -> bool {
             match (load_egl_api(egl_lib), driver::load(gl_lib)) {
                 (Some(egl), Some(gl)) => {
                     let _ = SYSTEM_EGL.set(egl);
+                    GL_LIB.store(gl_lib, std::sync::atomic::Ordering::Relaxed);
                     driver::install_system(gl);
                 }
                 _ => {
@@ -684,14 +686,23 @@ unsafe fn renderbuffer_size() -> (i32, i32) {
     (width, height)
 }
 
-fn current(env: &mut Environment) -> Option<&mut Context> {
+pub(crate) fn current(env: &mut Environment) -> Option<&mut Context> {
     let graphics = &mut crate::state(env).graphics;
     graphics.android_gles.get_mut(&graphics.current_eagl_ctx)
 }
 
 static SOFTWARE_GL: OnceLock<HashMap<&'static str, HostFn>> = OnceLock::new();
 
-fn software(name: &str, env: &mut Environment, regs: &mut Regs) {
+static GL_LIB: std::sync::atomic::AtomicPtr<c_void> =
+    std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
+/// Handle of the GLES driver library the bridge loaded (ANGLE or system),
+/// for late `dlsym` of optional entry points.
+pub(crate) fn gl_lib_handle() -> *mut c_void {
+    GL_LIB.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub(crate) fn software(name: &str, env: &mut Environment, regs: &mut Regs) {
     if let Some(handler) = SOFTWARE_GL.get().and_then(|gl| gl.get(name)) {
         handler(env, regs);
     }
@@ -785,7 +796,7 @@ macro_rules! gles {
 
             #[inline(always)]
             #[allow(non_snake_case)]
-            pub(super) unsafe fn glBlitFramebuffer(
+            pub(crate) unsafe fn glBlitFramebuffer(
                 src_x0: i32, src_y0: i32, src_x1: i32, src_y1: i32,
                 dst_x0: i32, dst_y0: i32, dst_x1: i32, dst_y1: i32,
                 mask: u32, filter: u32,
@@ -800,7 +811,7 @@ macro_rules! gles {
             $(
                 #[inline(always)]
                 #[allow(non_snake_case)]
-                pub(super) unsafe fn $name($($param: $ty),*) $(-> $ret)? {
+                pub(crate) unsafe fn $name($($param: $ty),*) $(-> $ret)? {
                     (active().$name)($($param),*)
                 }
             )*

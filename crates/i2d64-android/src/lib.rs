@@ -1390,6 +1390,7 @@ fn run_game_session(
     settings: Settings,
 ) {
     remember_session_root(&sandbox_root);
+    i2d64_hle::shader_cache::set_root(&sandbox_root);
     let log_path = session_log_path(&sandbox_root);
     if let Some(parent) = log_path.parent() {
         let _ = std::fs::create_dir_all(parent);
@@ -1802,7 +1803,7 @@ pub extern "system" fn Java_org_i2d64_NativeBridge_nativeGetSessionStats(
     let paused = SESSION_PAUSED.load(Ordering::Relaxed) as u8;
     let line = if let Ok(fb) = display_buffer().try_lock() {
         format!(
-            "{}\t{}\t{}\t{}\t{}\t{:.1}\t{}\t{}\t{}\t{:.0}\t{}\t{:.0}",
+            "{}\t{}\t{}\t{}\t{}\t{:.1}\t{}\t{}\t{}\t{:.0}\t{}\t{:.0}\t{}",
             running,
             paused,
             fb.width,
@@ -1817,6 +1818,7 @@ pub extern "system" fn Java_org_i2d64_NativeBridge_nativeGetSessionStats(
                 .map(|g| format!("{g:.0}"))
                 .unwrap_or_else(|| "-".to_string()),
             rss_mb(),
+            sanitize(&i2d64_hle::shader_cache::status_text()),
         )
     } else {
         String::new()

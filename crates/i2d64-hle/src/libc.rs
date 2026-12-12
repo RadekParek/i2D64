@@ -3446,8 +3446,57 @@ fn host_ca_bundle(sandbox: &Path) -> Option<PathBuf> {
     if pem.len() < 256 {
         return None;
     }
-    std::fs::write(&cache, &pem).ok()?;
+    if let Err(e) = std::fs::write(&cache, &pem) {
+        log_once!("CA bundle: writing {} failed: {e}", cache.display());
+        return None;
+    }
+    log_once!("CA bundle: served {} bytes as {}", pem.len(), cache.display());
     Some(cache)
+}
+
+fn base64_encode(input: &[u8]) -> String {
+    const TBL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((input.len() + 2) / 3 * 4);
+    for chunk in input.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
+        out.push(TBL[(n >> 18) as usize & 63] as char);
+        out.push(TBL[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 {
+            TBL[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TBL[n as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn der_to_pem(der: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(der.len() * 2 + 64);
+    out.extend_from_slice(b"-----BEGIN CERTIFICATE-----\n");
+    out.extend_from_slice(base64_encode(der).as_bytes());
+    out.extend_from_slice(b"\n-----END CERTIFICATE-----\n");
+    out
+}
+
+fn pem_cert_bytes(b: &[u8]) -> Option<Vec<u8>> {
+    if b.windows(11).any(|w| w == b"BEGIN CERTIF") {
+        return Some(b.to_vec());
+    }
+    // DER-encoded certificate (Android hashed stores ship both flavours).
+    if b.len() >= 256 && b[0] == 0x30 && (b[1] & 0xe0) == 0x20 {
+        return Some(der_to_pem(b));
+    }
+    None
 }
 
 fn collect_host_ca_pem() -> Option<Vec<u8>> {
@@ -3457,24 +3506,31 @@ fn collect_host_ca_pem() -> Option<Vec<u8>> {
         "/etc/pki/tls/certs/ca-bundle.crt",
         "/etc/ssl/cert.pem",
     ] {
-        if let Ok(b) = std::fs::read(f) {
-            if b.windows(11).any(|w| w == b"BEGIN CERTIF") {
-                return Some(b);
+        match std::fs::read(f) {
+            Ok(b) => {
+                if let Some(pem) = pem_cert_bytes(&b) {
+                    return Some(pem);
+                }
             }
+            Err(e) => log_once!("CA bundle: {f} unreadable: {e}"),
         }
     }
-    // Android hashed-cert directories: concatenate everything PEM-shaped.
+    // Hashed certificate directories (Android and desktop Linux).
     for d in [
         "/system/etc/security/cacerts",
         "/apex/com.android.conscrypt/cacerts",
+        "/etc/ssl/certs",
+        "/etc/pki/ca-trust/extracted/pem",
     ] {
         let Ok(rd) = std::fs::read_dir(d) else { continue };
         let mut out = Vec::new();
+        let mut entries = 0usize;
         for e in rd.flatten() {
+            entries += 1;
             if let Ok(b) = std::fs::read(e.path()) {
-                if b.windows(11).any(|w| w == b"BEGIN CERTIF") {
-                    out.extend_from_slice(&b);
-                    if !b.ends_with(b"\n") {
+                if let Some(pem) = pem_cert_bytes(&b) {
+                    out.extend_from_slice(&pem);
+                    if !out.ends_with(b"\n") {
                         out.push(b'\n');
                     }
                 }
@@ -3483,10 +3539,12 @@ fn collect_host_ca_pem() -> Option<Vec<u8>> {
                 break;
             }
         }
+        log_once!("CA bundle: {d} scanned {entries} entries, {} bytes", out.len());
         if out.len() >= 256 {
             return Some(out);
         }
     }
+    log_once!("CA bundle: no host certificates found anywhere");
     None
 }
 

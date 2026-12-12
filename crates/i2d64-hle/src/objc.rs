@@ -1998,12 +1998,13 @@ pub fn s_NSSelectorFromString(env: &mut Environment, regs: &mut Regs) {
 pub fn s_objc_msgSend(env: &mut Environment, regs: &mut Regs) {
     let receiver = regs.x[0];
     let mut sel_ptr = regs.x[1];
-    if let Some(stub_sym) = env.current_dispatch_symbol().map(str::to_string) {
-        let clean = stub_sym.strip_prefix('_').unwrap_or(&stub_sym);
-        if let Some(sel_str) = clean.strip_prefix("objc_msgSend$") {
-            sel_ptr = crate::state(env).objc.intern_sel(sel_str);
-            regs.x[1] = sel_ptr;
-        }
+    let stub_sel = env.current_dispatch_symbol().and_then(|sym| {
+        let clean = sym.strip_prefix('_').unwrap_or(sym);
+        clean.strip_prefix("objc_msgSend$").map(str::to_string)
+    });
+    if let Some(sel_str) = stub_sel {
+        sel_ptr = crate::state(env).objc.intern_sel(&sel_str);
+        regs.x[1] = sel_ptr;
     }
     if receiver == 0 {
         regs.x[0] = 0;
@@ -2020,12 +2021,9 @@ pub fn s_objc_msgSend(env: &mut Environment, regs: &mut Regs) {
     let sel_name = crate::state(env).objc.sel_name(sel_ptr);
     let (class_name, is_class_method) = resolve_receiver_class(env, receiver);
 
+    // objc_msgSend is flood noise at the dispatch level (thousands per
+    // second); the trace ring intentionally does not record it.
     let sign = if is_class_method { "+" } else { "-" };
-    if i2d64_log::trace_hle_calls_enabled() {
-        i2d64_log::record_call(format!(
-            "objc_msgSend {sign}[{class_name} {sel_name}] (self={receiver:#x})"
-        ));
-    }
     log_dbg!("objc_msgSend: {sign}[{class_name} {sel_name}] (self={receiver:#x})");
 
     dispatch_method(env, regs, receiver, &class_name, &sel_name, is_class_method);
@@ -2077,12 +2075,13 @@ pub fn s_objc_msgSendSuper(env: &mut Environment, regs: &mut Regs) {
 pub fn s_objc_msgSendSuper2(env: &mut Environment, regs: &mut Regs) {
     let super_struct = regs.x[0];
     let mut sel_ptr = regs.x[1];
-    if let Some(stub_sym) = env.current_dispatch_symbol().map(str::to_string) {
-        let clean = stub_sym.strip_prefix('_').unwrap_or(&stub_sym);
-        if let Some(sel_str) = clean.strip_prefix("objc_msgSendSuper2$") {
-            sel_ptr = crate::state(env).objc.intern_sel(sel_str);
-            regs.x[1] = sel_ptr;
-        }
+    let stub_sel = env.current_dispatch_symbol().and_then(|sym| {
+        let clean = sym.strip_prefix('_').unwrap_or(sym);
+        clean.strip_prefix("objc_msgSendSuper2$").map(str::to_string)
+    });
+    if let Some(sel_str) = stub_sel {
+        sel_ptr = crate::state(env).objc.intern_sel(&sel_str);
+        regs.x[1] = sel_ptr;
     }
     if super_struct == 0 {
         regs.x[0] = 0;
