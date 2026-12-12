@@ -207,7 +207,7 @@ public final class SettingsScreen {
         });
         final Switch showHudSwitch = new Switch(a);
         showHudSwitch.setChecked(prefs.getBoolean("show_hud", true));
-        dispCard.addView(switchRow(a, "Show HUD", "Show FPS and draw calls in games.", showHudSwitch));
+        dispCard.addView(switchRow(a, "Show HUD", "FPS, draw calls, CPU, GPU and RAM overlay in games.", showHudSwitch));
         dispCard.addView(Ui.subtitle(a, "Render scale (applies on relaunch)"));
         final RadioGroup scaleOptions = new RadioGroup(a);
         scaleOptions.setOrientation(RadioGroup.HORIZONTAL);
