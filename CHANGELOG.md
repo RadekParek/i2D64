@@ -1,5 +1,28 @@
 # Changelog
 
+## 2026-12-13 — Shader precompile screen + persistent shader cache
+- New persistent shader cache in `sandbox/shadercache/`: when a program
+  links, the driver's own program binary is saved keyed by shader
+  sources + attrib bindings + driver identity. Later launches replay the
+  binary (`glProgramBinary`) instead of recompiling GLSL; a bad, stale or
+  driver-updated entry self-heals with the real compile+link. First
+  launch builds the cache while you play; every launch after that shows
+  the new centered "Precompiling shaders X of Y" overlay while all stored
+  programs are validated and the driver's pipelines are warmed, then the
+  game starts.
+- The overlay also reports live compile counts during the first world
+  load ("Compiling shaders (N cached)").
+- Removed the Pause button from the performance-stats HUD (Menu stays).
+- The missing `cert.pem` fallback is now loud and thorough: DER-encoded
+  Android CA store entries are converted to PEM, more host CA locations
+  are scanned, and every failure step is logged — the goal is keeping
+  libHttpClient's worker thread alive instead of dying on an uncaught
+  `http_exception` mid-load.
+- `objc_msgSend` no longer double-enters the trace ring through a side
+  door (flood-filtered at dispatch level already), and its stub-selector
+  check no longer allocates on every call; the trace noise list checks
+  the flood symbols first, making the per-call pre-check cheaper.
+
 ## 2026-12-13 — MC 1.17 loading: strcmp fast path, flood filtering, CA bundle
 - `strcmp`/`strncmp` compare unsigned bytes directly in guest memory.
   The old body copied both arguments into heap `String`s through a lossy

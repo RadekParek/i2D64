@@ -65,7 +65,7 @@ public final class EmulatorActivity extends Activity {
 
     private GLSurfaceView glView;
     private TextView hudStats;
-    private TextView pauseBtn;
+    private TextView shaderOverlay;
     private boolean paused = false;
     private boolean autoRotatedToLandscape = false;
     private int guestWidth = 390;
@@ -548,17 +548,6 @@ public final class EmulatorActivity extends Activity {
         hudStats.setVisibility(SettingsScreen.showHud(this) ? View.VISIBLE : View.GONE);
         hud.addView(hudStats);
 
-        pauseBtn = hudButton("Pause", new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                paused = !paused;
-                NativeBridge.setPaused(paused);
-                pauseBtn.setText(paused ? "Resume" : "Pause");
-            }
-        });
-        pauseBtn.setText(paused ? "Resume" : "Pause");
-        hud.addView(pauseBtn);
-
         TextView exitBtn = hudButton("Menu", new View.OnClickListener() {
             @Override
             public void onClick(View v) {
@@ -566,6 +555,22 @@ public final class EmulatorActivity extends Activity {
             }
         });
         hud.addView(exitBtn);
+
+        // Launch-time shader precompile/prewarm progress panel.
+        shaderOverlay = new TextView(this);
+        shaderOverlay.setTextColor(Ui.TEXT_SECONDARY);
+        shaderOverlay.setTextSize(14f);
+        shaderOverlay.setTypeface(Typeface.MONOSPACE);
+        shaderOverlay.setGravity(Gravity.CENTER);
+        shaderOverlay.setBackground(Ui.roundRect(this, 0xE0111622, Ui.BORDER, 12, 1));
+        int sp = Ui.dp(this, 16);
+        shaderOverlay.setPadding(sp, sp, sp, sp);
+        shaderOverlay.setVisibility(View.GONE);
+        FrameLayout.LayoutParams slp = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.CENTER);
+        root.addView(shaderOverlay, slp);
 
         FrameLayout.LayoutParams hlp = new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT,
@@ -739,6 +744,15 @@ public final class EmulatorActivity extends Activity {
                     setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
                 }
             } catch (Throwable ignored) {}
+            String shader = cols.length > 12 ? cols[12] : "";
+            if (shaderOverlay != null) {
+                if (!shader.isEmpty()) {
+                    shaderOverlay.setText(shader);
+                    shaderOverlay.setVisibility(View.VISIBLE);
+                } else {
+                    shaderOverlay.setVisibility(View.GONE);
+                }
+            }
             if (hudStats.getVisibility() == View.VISIBLE) {
                 String cpu = cols.length > 9 ? cols[9] : "0";
                 String gpu = cols.length > 10 ? cols[10] : "-";

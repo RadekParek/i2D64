@@ -1411,6 +1411,10 @@ fn hm_eaglcontext_set_current(
             let activated = native.make_current();
             if activated {
                 graphics.current_eagl_ctx = ctx;
+                // Validate + warm the persistent shader cache before the
+                // guest draws (once per session; the launch overlay shows
+                // the progress).
+                crate::shader_cache::prewarm();
             } else {
                 crate::android_gles::Context::log_egl_failure("setCurrentContext");
             }
