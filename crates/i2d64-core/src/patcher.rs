@@ -249,12 +249,7 @@ pub fn encode_adrp(rd: u32, pc: GuestUSize, page: GuestUSize) -> Option<u32> {
         return None;
     }
     let imm_u = imm as u32;
-    Some(
-        0x9000_0000
-            | ((imm_u & 0x3) << 29)
-            | (((imm_u >> 2) & 0x7_ffff) << 5)
-            | rd,
-    )
+    Some(0x9000_0000 | ((imm_u & 0x3) << 29) | (((imm_u >> 2) & 0x7_ffff) << 5) | rd)
 }
 
 /// `add xRd, xRn, #imm12`.
@@ -500,22 +495,10 @@ mod tests {
     #[test]
     fn mrs_counter_detection() {
         // The Minecraft 1.17 crash instruction: `mrs x0, cntpct_el0`.
-        assert_eq!(
-            mrs_counter_dest(0xd53b_e020),
-            Some((0, CounterReg::Count))
-        );
-        assert_eq!(
-            mrs_counter_dest(0xd53b_e025),
-            Some((5, CounterReg::Count))
-        ); // mrs x5, cntpct_el0
-        assert_eq!(
-            mrs_counter_dest(0xd53b_e041),
-            Some((1, CounterReg::Count))
-        ); // mrs x1, cntvct_el0
-        assert_eq!(
-            mrs_counter_dest(0xd53b_e008),
-            Some((8, CounterReg::Freq))
-        ); // mrs x8, cntfrq_el0
+        assert_eq!(mrs_counter_dest(0xd53b_e020), Some((0, CounterReg::Count)));
+        assert_eq!(mrs_counter_dest(0xd53b_e025), Some((5, CounterReg::Count))); // mrs x5, cntpct_el0
+        assert_eq!(mrs_counter_dest(0xd53b_e041), Some((1, CounterReg::Count))); // mrs x1, cntvct_el0
+        assert_eq!(mrs_counter_dest(0xd53b_e008), Some((8, CounterReg::Freq))); // mrs x8, cntfrq_el0
         assert_eq!(mrs_counter_dest(0xd53b_d060), None); // tpidrro is not a counter
         assert_eq!(mrs_counter_dest(0xd53b_d040), None);
         assert_eq!(mrs_counter_dest(0xd65f_03c0), None); // ret

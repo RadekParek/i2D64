@@ -22,8 +22,8 @@ use crate::abi::{HostFn, Regs};
 use crate::dyld::DyldRegistry;
 use crate::loader::LoadedImage;
 use crate::macho::MachO;
-use crate::memory::MemoryManager;
 use crate::mem::GuestUSize;
+use crate::memory::MemoryManager;
 use crate::patcher::{PatchKind, PatchSite, TrampolinePool, PATCH_INDEX_TAG};
 use crate::settings::{Settings, UnimplementedBehavior};
 use crate::thread::ThreadManager;
@@ -269,10 +269,15 @@ impl GuestSession {
                     base,
                     size,
                 ),
-                None => env.threads.register_current(&mut env.memory, false, entry, argument),
+                None => env
+                    .threads
+                    .register_current(&mut env.memory, false, entry, argument),
             };
             registered.map_err(|err| err.to_string())?;
-            env.threads.current_mut().expect("registered worker").pthread_ptr = handle;
+            env.threads
+                .current_mut()
+                .expect("registered worker")
+                .pthread_ptr = handle;
             env.threads.current_stack_top()
         };
         // SAFETY: this worker registered a disjoint stack and holds the session
@@ -583,9 +588,17 @@ impl Environment {
         self.current_dispatch_index = index;
         let perf_t0 = std::time::Instant::now();
         let trace = i2d64_log::trace_hle_calls_enabled();
-        match self.dyld.entry(index).map(|e| (trace.then(|| e.name.clone()), e.func)) {
+        match self
+            .dyld
+            .entry(index)
+            .map(|e| (trace.then(|| e.name.clone()), e.func))
+        {
             Some((name, func)) => {
-                let args = if trace { self.describe_call_args(regs) } else { String::new() };
+                let args = if trace {
+                    self.describe_call_args(regs)
+                } else {
+                    String::new()
+                };
                 func(self, regs);
                 if let Some(name) = name {
                     let clean = name.strip_prefix('_').unwrap_or(&name);
@@ -600,10 +613,7 @@ impl Environment {
                             | "objc_retainAutoreleaseReturnValue"
                             | "objc_claimAutoreleasedReturnValue"
                     );
-                    let line = format!(
-                        "{name} (pc {:#x}){args} -> {:#x}",
-                        regs.pc, regs.x[0]
-                    );
+                    let line = format!("{name} (pc {:#x}){args} -> {:#x}", regs.pc, regs.x[0]);
                     // Crash-report ring stays noise-filtered; the verbose
                     // log gets EVERY call with args and return value.
                     if !is_noisy_arc && !clean.starts_with("objc_msgSend") {
@@ -856,10 +866,7 @@ impl Environment {
                         &image,
                     )
                 );
-                i2d64_log::record_call(format!(
-                    "UNIMPLEMENTED {symbol} from {:#x}",
-                    regs.pc
-                ));
+                i2d64_log::record_call(format!("UNIMPLEMENTED {symbol} from {:#x}", regs.pc));
                 let reason = format!(
                     "Unimplemented symbol {symbol} called from {}",
                     caller.as_deref().unwrap_or("unknown code")
@@ -1133,15 +1140,9 @@ impl Environment {
                 )
             })
             .collect();
-        report.memory_map = self
-            .memory
-            .regions()
-            .iter()
-            .map(|r| r.describe())
-            .collect();
+        report.memory_map = self.memory.regions().iter().map(|r| r.describe()).collect();
         report.auto_stubbed = {
-            let mut hits: Vec<(&String, &AutoStubHit)> =
-                self.auto_stub_hits.iter().collect();
+            let mut hits: Vec<(&String, &AutoStubHit)> = self.auto_stub_hits.iter().collect();
             hits.sort_by(|a, b| a.0.cmp(b.0));
             hits.iter()
                 .map(|(symbol, hit)| {
@@ -1252,9 +1253,7 @@ impl Environment {
                 .map_fixed(
                     grow_at,
                     grow_by,
-                    crate::memory::PROT_READ
-                        | crate::memory::PROT_WRITE
-                        | crate::memory::PROT_EXEC,
+                    crate::memory::PROT_READ | crate::memory::PROT_WRITE | crate::memory::PROT_EXEC,
                     "host trampolines (grown)",
                 )
                 .is_ok()
@@ -1276,13 +1275,13 @@ impl Environment {
             return Ok(());
         }
         let size: u64 = 16 * 1024 * 1024;
-        let base = self.memory.reserve(size, 0x1000, hint, "host trampolines")?;
+        let base = self
+            .memory
+            .reserve(size, 0x1000, hint, "host trampolines")?;
         self.memory.map_fixed(
             base,
             size,
-            crate::memory::PROT_READ
-                | crate::memory::PROT_WRITE
-                | crate::memory::PROT_EXEC,
+            crate::memory::PROT_READ | crate::memory::PROT_WRITE | crate::memory::PROT_EXEC,
             "host trampolines",
         )?;
         self.trampolines = Some(TrampolinePool::new(
@@ -1302,7 +1301,8 @@ impl Environment {
     }
 
     pub fn exit_requested(&self) -> bool {
-        self.exit_requested.load(std::sync::atomic::Ordering::SeqCst)
+        self.exit_requested
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     pub fn take_exit_code(&self) -> Option<i32> {
@@ -1312,7 +1312,10 @@ impl Environment {
     /// Log once that a subsystem is unavailable in this build. Used by
     /// frameworks that honestly return "unavailable" results.
     pub fn log_unavailable_once(&self, what: &str) {
-        log_once!("{} is not available in this build; returning an unavailable result", what);
+        log_once!(
+            "{} is not available in this build; returning an unavailable result",
+            what
+        );
     }
 }
 
@@ -1424,8 +1427,7 @@ mod tests {
         assert_eq!(regs.x[0], 42);
         assert!(env.perf.hle_calls[index as usize] >= 1);
         env.perf.frames = 3;
-        env.perf.window_start =
-            Some(std::time::Instant::now() - std::time::Duration::from_secs(3));
+        env.perf.window_start = Some(std::time::Instant::now() - std::time::Duration::from_secs(3));
         env.report_perf_if_due();
         assert_eq!(env.perf.frames, 0);
         assert!(env.perf.window_start.is_some());
@@ -1498,10 +1500,7 @@ mod tests {
                 let mut waited = false;
                 loop {
                     if state.owner.is_none() {
-                        if self.mode != Mode::NotifyAllFair
-                            || !state.reserved
-                            || waited
-                        {
+                        if self.mode != Mode::NotifyAllFair || !state.reserved || waited {
                             break;
                         }
                     } else if state.owner == Some(me) {

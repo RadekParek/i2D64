@@ -145,11 +145,7 @@ impl ThreadManager {
                     // SAFETY: dst is inside the fresh calloc block and
                     // the copy length was measured from the image file.
                     unsafe {
-                        std::ptr::copy_nonoverlapping(
-                            bytes.as_ptr(),
-                            dst as *mut u8,
-                            bytes.len(),
-                        );
+                        std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst as *mut u8, bytes.len());
                     }
                 }
             }
@@ -267,7 +263,12 @@ impl ThreadManager {
             0x4_0000_0000,
             "guest stack reservation",
         )?;
-        memory.map_fixed(base, stack_size as GuestUSize, PROT_READ | PROT_WRITE, "guest stack")?;
+        memory.map_fixed(
+            base,
+            stack_size as GuestUSize,
+            PROT_READ | PROT_WRITE,
+            "guest stack",
+        )?;
         Ok(base)
     }
 

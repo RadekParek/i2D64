@@ -26,7 +26,13 @@ fn s_wcscmp(_env: &mut Environment, regs: &mut Regs) {
     loop {
         let (ca, cb) = unsafe { (*(a as *const u32), *(b as *const u32)) };
         if ca != cb || ca == 0 {
-            regs.set_ret_i32(if ca == cb { 0 } else if ca < cb { -1 } else { 1 });
+            regs.set_ret_i32(if ca == cb {
+                0
+            } else if ca < cb {
+                -1
+            } else {
+                1
+            });
             return;
         }
         a += 4;
@@ -39,7 +45,13 @@ fn s_wcsncmp(_env: &mut Environment, regs: &mut Regs) {
     while n > 0 {
         let (ca, cb) = unsafe { (*(a as *const u32), *(b as *const u32)) };
         if ca != cb || ca == 0 {
-            regs.set_ret_i32(if ca == cb { 0 } else if ca < cb { -1 } else { 1 });
+            regs.set_ret_i32(if ca == cb {
+                0
+            } else if ca < cb {
+                -1
+            } else {
+                1
+            });
             return;
         }
         a += 4;
@@ -164,8 +176,9 @@ fn s_wcstol(env: &mut Environment, regs: &mut Regs) {
 // ---- ctype wide ----------------------------------------------------------
 
 fn s_iswspace(_env: &mut Environment, regs: &mut Regs) {
-    regs.set_ret_i32((regs.x[0] as u32 == ' ' as u32
-        || (9..=13).contains(&(regs.x[0] as u32))) as i32);
+    regs.set_ret_i32(
+        (regs.x[0] as u32 == ' ' as u32 || (9..=13).contains(&(regs.x[0] as u32))) as i32,
+    );
 }
 
 fn s_iswdigit(_env: &mut Environment, regs: &mut Regs) {
@@ -178,7 +191,9 @@ fn s_iswalpha(_env: &mut Environment, regs: &mut Regs) {
 
 fn s_iswalnum(_env: &mut Environment, regs: &mut Regs) {
     let c = regs.x[0] as u32;
-    regs.set_ret_i32(((c.wrapping_sub('0' as u32) <= 9) || (((c | 0x20).wrapping_sub('a' as u32)) <= 25)) as i32);
+    regs.set_ret_i32(
+        ((c.wrapping_sub('0' as u32) <= 9) || (((c | 0x20).wrapping_sub('a' as u32)) <= 25)) as i32,
+    );
 }
 
 fn s_towlower(_env: &mut Environment, regs: &mut Regs) {
@@ -194,7 +209,8 @@ fn s_towupper(_env: &mut Environment, regs: &mut Regs) {
 // ---- POSIX / 48-bit random ----------------------------------------------
 
 /// Shared 48-bit POSIX drand48 family state (X_i = (a*X + c) mod 2^48).
-static DRAND_STATE: std::sync::Mutex<u64> = std::sync::Mutex::new(0x1234_5678_9abcu64 & 0xFFFF_FFFF_FFFF);
+static DRAND_STATE: std::sync::Mutex<u64> =
+    std::sync::Mutex::new(0x1234_5678_9abcu64 & 0xFFFF_FFFF_FFFF);
 
 fn drand_next() -> u64 {
     let mut s = DRAND_STATE.lock().unwrap_or_else(|e| e.into_inner());
@@ -216,7 +232,10 @@ fn s_mrand48(_env: &mut Environment, regs: &mut Regs) {
 
 fn s_srand48(_env: &mut Environment, regs: &mut Regs) {
     let mut s = DRAND_STATE.lock().unwrap_or_else(|e| e.into_inner());
-    *s = (regs.x[0] as u64).wrapping_mul(0x5deece66d).wrapping_add(0xb) & 0xFFFF_FFFF_FFFF;
+    *s = (regs.x[0] as u64)
+        .wrapping_mul(0x5deece66d)
+        .wrapping_add(0xb)
+        & 0xFFFF_FFFF_FFFF;
 }
 
 fn s_seed48(_env: &mut Environment, regs: &mut Regs) {
@@ -748,9 +767,18 @@ pub fn register(table: &mut Vec<(&'static str, HostFn)>) {
         ("pthread_jit_write_protect_np", s_ok),
         ("pthread_set_qos_class_self_np", s_ok),
         ("pthread_attr_set_qos_class_np", s_ok),
-        ("os_unfair_lock_lock_with_flags", crate::libc::s_OSSpinLockLock),
-        ("os_unfair_recursive_lock_lock", crate::libc::s_OSSpinLockLock),
-        ("os_unfair_recursive_lock_trylock", crate::libc::s_OSSpinLockTry),
+        (
+            "os_unfair_lock_lock_with_flags",
+            crate::libc::s_OSSpinLockLock,
+        ),
+        (
+            "os_unfair_recursive_lock_lock",
+            crate::libc::s_OSSpinLockLock,
+        ),
+        (
+            "os_unfair_recursive_lock_trylock",
+            crate::libc::s_OSSpinLockTry,
+        ),
         ("os_signpost_id_generate", s_signpost_id),
         ("os_signpost_interval_begin", s_ok),
         ("os_signpost_interval_end", s_ok),
@@ -775,7 +803,10 @@ pub fn register(table: &mut Vec<(&'static str, HostFn)>) {
         ("os_workgroup_register", s_ok),
         ("os_workgroup_deregister", s_ok),
         ("dispatch_block_create", s_dispatch_block_create),
-        ("dispatch_block_create_with_qos_class", s_dispatch_block_create_qos),
+        (
+            "dispatch_block_create_with_qos_class",
+            s_dispatch_block_create_qos,
+        ),
         ("dispatch_block_perform", s_dispatch_block_perform),
         ("dispatch_block_wait", s_dispatch_block_wait),
         ("dispatch_block_notify", s_dispatch_block_notify),

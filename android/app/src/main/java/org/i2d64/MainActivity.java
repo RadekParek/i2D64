@@ -23,15 +23,15 @@ import android.widget.Toast;
 /**
  * Main host activity for the i2D64 Android frontend.
  * Provides a dark, responsive shell with 4 tabs:
- * Library, Settings, Logs, and About.
+ * Library, Settings, and Logs.
  */
 public final class MainActivity extends Activity {
     private static final int REQ_PICK_IPA = 1001;
     private static final int REQ_PICK_FOLDER = 1002;
 
     private FrameLayout contentFrame;
-    private final TextView[] tabLabels = new TextView[4];
-    private final View[] tabIndicators = new View[4];
+    private final TextView[] tabLabels = new TextView[3];
+    private final View[] tabIndicators = new View[3];
     private int activeTab = 0;
 
     @Override
@@ -44,8 +44,6 @@ public final class MainActivity extends Activity {
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(Ui.BG_PRIMARY);
-
-        root.addView(buildTopBar());
 
         contentFrame = new FrameLayout(this);
         LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
@@ -206,56 +204,6 @@ public final class MainActivity extends Activity {
         Ui.applyImmersiveFullscreen(getWindow());
     }
 
-    private View buildTopBar() {
-        LinearLayout bar = new LinearLayout(this);
-        bar.setOrientation(LinearLayout.HORIZONTAL);
-        bar.setGravity(Gravity.CENTER_VERTICAL);
-        bar.setBackgroundColor(Ui.BG_PRIMARY);
-        int hPad = Ui.dp(this, 16);
-        int vPad = Ui.dp(this, 12);
-        bar.setPadding(hPad, vPad, hPad, vPad);
-
-        TextView dot = new TextView(this);
-        dot.setText("◆");
-        dot.setTextColor(Ui.ACCENT);
-        dot.setTextSize(18f);
-        dot.setPadding(0, 0, Ui.dp(this, 10), 0);
-        bar.addView(dot);
-
-        LinearLayout titleBox = new LinearLayout(this);
-        titleBox.setOrientation(LinearLayout.VERTICAL);
-        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(
-                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
-        titleBox.setLayoutParams(tlp);
-
-        TextView name = new TextView(this);
-        name.setText("i2D64");
-        name.setTextColor(Ui.TEXT_PRIMARY);
-        name.setTextSize(19f);
-        name.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD));
-        titleBox.addView(name);
-
-        TextView tag = new TextView(this);
-        tag.setText("64-bit iOS Emulator for Android");
-        tag.setTextColor(Ui.TEXT_SECONDARY);
-        tag.setTextSize(11.5f);
-        titleBox.addView(tag);
-
-        bar.addView(titleBox);
-
-        TextView vkPill = Ui.badge(this, "METAL/VK", 0xFF143529, Ui.SUCCESS);
-        LinearLayout.LayoutParams vklp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT);
-        vklp.rightMargin = Ui.dp(this, 6);
-        bar.addView(vkPill, vklp);
-
-        TextView pill = Ui.badge(this, "ARM64 NCE", 0xFF2E1E0F, Ui.ACCENT);
-        bar.addView(pill);
-
-        return bar;
-    }
-
     private View buildBottomNav() {
         LinearLayout navWrap = new LinearLayout(this);
         navWrap.setOrientation(LinearLayout.VERTICAL);
@@ -271,7 +219,7 @@ public final class MainActivity extends Activity {
         nav.setGravity(Gravity.CENTER);
         nav.setPadding(Ui.dp(this, 6), Ui.dp(this, 6), Ui.dp(this, 6), Ui.dp(this, 8));
 
-        String[] names = new String[]{"Library", "Settings", "Logs", "About"};
+        String[] names = new String[]{"Library", "Settings", "Logs"};
         for (int i = 0; i < names.length; i++) {
             final int idx = i;
             LinearLayout cell = new LinearLayout(this);
@@ -335,11 +283,8 @@ public final class MainActivity extends Activity {
             case 1:
                 page = SettingsScreen.create(this);
                 break;
-            case 2:
-                page = LogsScreen.create(this);
-                break;
             default:
-                page = AboutScreen.create(this);
+                page = LogsScreen.create(this);
                 break;
         }
         contentFrame.addView(page, new FrameLayout.LayoutParams(

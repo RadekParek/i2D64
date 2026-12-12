@@ -213,9 +213,7 @@ impl<'a> XmlParser<'a> {
     }
 
     fn skip_ws(&mut self) {
-        while self.pos < self.text.len()
-            && self.text.as_bytes()[self.pos].is_ascii_whitespace()
-        {
+        while self.pos < self.text.len() && self.text.as_bytes()[self.pos].is_ascii_whitespace() {
             self.pos += 1;
         }
     }
@@ -302,8 +300,7 @@ impl<'a> XmlParser<'a> {
         while self.pos < self.text.len() && self.text.as_bytes()[self.pos] != b'<' {
             self.pos += 1;
         }
-        decode_entities(&self.text[start..self.pos])
-            .ok_or_else(|| self.err("bad XML entity"))
+        decode_entities(&self.text[start..self.pos]).ok_or_else(|| self.err("bad XML entity"))
     }
 
     fn expect_close(&mut self, expected: &str) -> Result<(), PlistError> {
@@ -389,7 +386,9 @@ impl<'a> XmlParser<'a> {
                         t.strip_prefix("0x")
                             .or_else(|| t.strip_prefix("0X"))
                             .ok_or(())
-                            .and_then(|h| u64::from_str_radix(h, 16).map(|u| u as i64).map_err(|_| ()))
+                            .and_then(|h| {
+                                u64::from_str_radix(h, 16).map(|u| u as i64).map_err(|_| ())
+                            })
                     });
                 parsed
                     .map(Value::Integer)
@@ -538,16 +537,15 @@ impl<'a> BinaryParser<'a> {
 
     /// Read the length encoded in the low nibble; if 0xF, the real
     /// length is in the following integer object.
-    fn read_length(
-        &self,
-        marker: u8,
-        mut pos: usize,
-    ) -> Result<(usize, usize), PlistError> {
+    fn read_length(&self, marker: u8, mut pos: usize) -> Result<(usize, usize), PlistError> {
         let low = (marker & 0x0f) as usize;
         if low != 0x0f {
             return Ok((low, pos));
         }
-        let int_marker = *self.data.get(pos).ok_or_else(|| self.err("length truncated"))?;
+        let int_marker = *self
+            .data
+            .get(pos)
+            .ok_or_else(|| self.err("length truncated"))?;
         if int_marker & 0xf0 != 0x10 {
             return Err(self.err("bad length marker"));
         }
@@ -569,7 +567,10 @@ impl<'a> BinaryParser<'a> {
             return Err(self.err("plist nesting too deep"));
         }
         let off = self.object_offset(index)?;
-        let marker = *self.data.get(off).ok_or_else(|| self.err("object truncated"))?;
+        let marker = *self
+            .data
+            .get(off)
+            .ok_or_else(|| self.err("object truncated"))?;
         let kind = marker >> 4;
         let mut pos = off + 1;
         match kind {
@@ -622,8 +623,7 @@ impl<'a> BinaryParser<'a> {
                     .get(pos..pos + 8)
                     .ok_or_else(|| self.err("date truncated"))?;
                 let bits = u64::from_be_bytes([
-                    bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6],
-                    bytes[7],
+                    bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
                 ]);
                 let secs = f64::from_bits(bits);
                 Ok(Value::Date(format_iso8601(secs)))
@@ -642,9 +642,7 @@ impl<'a> BinaryParser<'a> {
                     .data
                     .get(start..start + len)
                     .ok_or_else(|| self.err("string truncated"))?;
-                Ok(Value::String(
-                    String::from_utf8_lossy(bytes).to_string(),
-                ))
+                Ok(Value::String(String::from_utf8_lossy(bytes).to_string()))
             }
             0x6 => {
                 let (len, start) = self.read_length(marker, pos)?;
@@ -657,9 +655,7 @@ impl<'a> BinaryParser<'a> {
                         .ok_or_else(|| self.err("utf16 string truncated"))?;
                     units.push(u16::from_be_bytes([pair[0], pair[1]]));
                 }
-                Ok(Value::String(
-                    String::from_utf16_lossy(&units).to_string(),
-                ))
+                Ok(Value::String(String::from_utf16_lossy(&units).to_string()))
             }
             0x8 => {
                 let nbytes = ((marker & 0x0f) as usize) + 1;
@@ -709,7 +705,11 @@ fn format_iso8601(secs_since_2001: f64) -> String {
     let unix = secs_since_2001 + 978_307_200.0;
     let days = (unix.div_euclid(86_400.0)) as i64;
     let secs_of_day = unix.rem_euclid(86_400.0) as i64;
-    let (hour, min, sec) = (secs_of_day / 3600, (secs_of_day % 3600) / 60, secs_of_day % 60);
+    let (hour, min, sec) = (
+        secs_of_day / 3600,
+        (secs_of_day % 3600) / 60,
+        secs_of_day % 60,
+    );
     let z = days + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
     let doe = z - era * 146_097;
@@ -870,7 +870,10 @@ mod tests {
     #[test]
     fn parses_binary_plist() {
         let value = parse(BPLIST_FIXTURE).unwrap();
-        assert_eq!(value.get("CFBundleName").and_then(|v| v.as_str()), Some("TestApp"));
+        assert_eq!(
+            value.get("CFBundleName").and_then(|v| v.as_str()),
+            Some("TestApp")
+        );
         assert_eq!(
             value.get("CFBundleIdentifier").and_then(|v| v.as_str()),
             Some("com.example.test")
@@ -912,14 +915,20 @@ mod tests {
         assert_eq!(value.get("Num").and_then(|v| v.as_i64()), Some(-7));
         assert_eq!(value.get("Real").and_then(|v| v.as_f64()), Some(2.5));
         assert_eq!(value.get("On").and_then(|v| v.as_bool()), Some(true));
-        assert_eq!(value.get("Blob").and_then(|v| v.as_data()), Some(b"hello".as_slice()));
+        assert_eq!(
+            value.get("Blob").and_then(|v| v.as_data()),
+            Some(b"hello".as_slice())
+        );
     }
 
     #[test]
     fn xml_round_trip() {
         let original = Value::Dict(vec![
             ("a".to_string(), Value::String("x<y>&\"'".to_string())),
-            ("b".to_string(), Value::Array(vec![Value::Integer(1), Value::Bool(false)])),
+            (
+                "b".to_string(),
+                Value::Array(vec![Value::Integer(1), Value::Bool(false)]),
+            ),
             ("c".to_string(), Value::Data(vec![0, 1, 2, 250])),
             ("d".to_string(), Value::Real(-0.25)),
         ]);

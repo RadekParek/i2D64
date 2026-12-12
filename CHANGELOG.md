@@ -8,6 +8,18 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Settings: **Language** (device default or a forced app language that overrides
+  `NSLocale`, `+[NSLocale preferredLanguages]` and `CFBundleDevelopmentRegion`),
+  **RAM limit** (device default or a fixed ceiling, reported through
+  `sysconf(_SC_PHYS_PAGES)`, `sysctl(HW_MEMSIZE)` and `NSProcessInfo.physicalMemory`),
+  and **Graphics backend** (Vulkan / OpenGL ES 3.2 / ANGLE).
+- Device profile list extended from 10 to 23 models (iPhone 5s through 16 Pro Max,
+  iPhone X/11/13/14 Pro/15 Pro, iPad 10th gen and iPad Pro 11 inch).
+- Engine names in app details extended (Unity, Big Blue Bubble, King, ZeptoLab,
+  Madfinger, DotEmu, Vector Unit and more) and de-duplicated: the native detector
+  is the single source of truth.
+- Library scan cache keyed by file mtime/size: importing one new IPA no longer
+  reparses every file already in the library.
 - Android shell UI: Library (folder scan + `.ipa` picker via SAF), app details
   with Mach-O inspection and launch-readiness check, Settings (device model,
   auto-stub, HLE call tracing, log level) persisted to the native core,
@@ -102,6 +114,19 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   emulated `UITextField`/`UITextView` also provide `text`/`setText:`/
   `hasText` with a backing text buffer.
 
+### Changed
+
+- Logging is a single three-state option: **Off / On (HLE call trace) / Verbose**,
+  default **On**. The old Trace/Verbose switches are migrated automatically.
+- The render scale now scales the UIKit/Metal framebuffers (the EAGL drawable);
+  `UIScreen.scale` reports the device real scale again.
+- Settings screen redesigned: graphics backend above the RAM limit, no
+  self-explanatory subtitles, "ProMotion" display switch placed last, no
+  redundant save button; the app-name bar, decorative dots, METAL/VK and
+  ARM64 NCE badges and the About tab are gone.
+- CI now publishes the debug APK as a direct download on the rolling
+  `dev-latest` prerelease instead of a zip-wrapped workflow artifact.
+
 ### Fixed
 
 - `__cxa_throw` reports the real thrown type again: the Itanium `type_info`
@@ -180,11 +205,6 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The `numpunct<char>` member symbols were registered with wrong Itanium length
   prefixes (`11decimal_point`, `12thousands_sep`, `7grouping`, `8falsename`);
   they now use the correct manglings.
-
-### Changed
-
-- CI now publishes the debug APK as a direct download on the rolling
-  `dev-latest` prerelease instead of a zip-wrapped workflow artifact.
 
 ## [0.1.0] - 2026-12-06
 

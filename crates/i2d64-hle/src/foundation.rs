@@ -7,7 +7,7 @@
 //! (`Foundation.framework`) high-level emulation.
 
 use crate::objc::{msg_send_1, MethodImp};
-use crate::{guest_read_u64, guest_strdup, guest_string, guest_write_u64, guest_write_u32};
+use crate::{guest_read_u64, guest_strdup, guest_string, guest_write_u32, guest_write_u64};
 use i2d64_core::abi::{HostFn, Regs};
 use i2d64_core::env::Environment;
 use i2d64_core::mem::GuestUSize;
@@ -1104,7 +1104,11 @@ fn ensure_bundle_loaded(env: &mut Environment, recv: GuestUSize) {
                             .map(|i| i.init_functions.clone())
                             .unwrap_or_default();
                         if !inits.is_empty() {
-                            i2d64_log::log_info!("running {} initializer(s) in {}", inits.len(), candidate.display());
+                            i2d64_log::log_info!(
+                                "running {} initializer(s) in {}",
+                                inits.len(),
+                                candidate.display()
+                            );
                         }
                         for func in inits {
                             let mut iregs = Regs::new();
@@ -1144,7 +1148,12 @@ fn hm_nsbundle_load(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _s
     regs.set_ret_int(1);
 }
 
-fn hm_nsbundle_principal_class(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
+fn hm_nsbundle_principal_class(
+    env: &mut Environment,
+    regs: &mut Regs,
+    recv: GuestUSize,
+    _sel: &str,
+) {
     ensure_bundle_loaded(env, recv);
     let bpath = crate::state(env)
         .objc
@@ -1205,7 +1214,11 @@ fn hm_nsbundle_path_for_resource(
 ) {
     let name_ns = regs.x[2];
     let ext_ns = regs.x[3];
-    let subdir_ns = if sel.contains("inDirectory:") { regs.x[4] } else { 0 };
+    let subdir_ns = if sel.contains("inDirectory:") {
+        regs.x[4]
+    } else {
+        0
+    };
     let name = crate::state(env)
         .objc
         .read_nsstring(name_ns)
@@ -1215,7 +1228,10 @@ fn hm_nsbundle_path_for_resource(
         .read_nsstring(ext_ns)
         .unwrap_or_default();
     let subdir = if subdir_ns != 0 {
-        crate::state(env).objc.read_nsstring(subdir_ns).unwrap_or_default()
+        crate::state(env)
+            .objc
+            .read_nsstring(subdir_ns)
+            .unwrap_or_default()
     } else {
         String::new()
     };
@@ -1276,7 +1292,10 @@ fn hm_nsbundle_path_for_resource(
 
 fn hm_nsbundle_info_key(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
     let key_ns = regs.x[2];
-    let key = crate::state(env).objc.read_nsstring(key_ns).unwrap_or_default();
+    let key = crate::state(env)
+        .objc
+        .read_nsstring(key_ns)
+        .unwrap_or_default();
     hm_nsbundle_info_dict(env, regs, recv, "infoDictionary");
     let dict = regs.x[0];
     let val = crate::state(env)
@@ -1311,14 +1330,19 @@ fn hm_nsbundle_info_dict(env: &mut Environment, regs: &mut Regs, _recv: GuestUSi
     let id_ns = crate::state(env).objc.alloc_nsstring(&id);
     let ver_ns = crate::state(env).objc.alloc_nsstring(&ver);
     let exec_ns = crate::state(env).objc.alloc_nsstring(&exec);
+    // The forced language also overrides the bundle's development
+    // region, so a game that localizes from Info.plist agrees with
+    // what NSLocale reports.
+    let lang = app_language(env).to_string();
+    let lang_ns = crate::state(env).objc.alloc_nsstring(&lang);
     if let Some(o) = crate::state(env).objc.objects.get_mut(&d) {
-        o.dict_val
-            .insert("CFBundleIdentifier".to_string(), id_ns);
+        o.dict_val.insert("CFBundleIdentifier".to_string(), id_ns);
         o.dict_val
             .insert("CFBundleShortVersionString".to_string(), ver_ns);
         o.dict_val.insert("CFBundleVersion".to_string(), ver_ns);
+        o.dict_val.insert("CFBundleExecutable".to_string(), exec_ns);
         o.dict_val
-            .insert("CFBundleExecutable".to_string(), exec_ns);
+            .insert("CFBundleDevelopmentRegion".to_string(), lang_ns);
     }
     regs.set_ret_int(d);
 }
@@ -1361,8 +1385,14 @@ fn hm_nsfilemanager_create_dir(
 
 fn hm_nsfilemanager_copy(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
     // copyItemAtPath:toPath:error:
-    let src = crate::state(env).objc.read_nsstring(regs.x[2]).unwrap_or_default();
-    let dst = crate::state(env).objc.read_nsstring(regs.x[3]).unwrap_or_default();
+    let src = crate::state(env)
+        .objc
+        .read_nsstring(regs.x[2])
+        .unwrap_or_default();
+    let dst = crate::state(env)
+        .objc
+        .read_nsstring(regs.x[3])
+        .unwrap_or_default();
     let err_out = regs.x[4];
     if err_out >= 0x1000 {
         unsafe { guest_write_u64(err_out, 0) };
@@ -1402,8 +1432,14 @@ fn hm_nsfilemanager_copy(env: &mut Environment, regs: &mut Regs, _recv: GuestUSi
 
 fn hm_nsfilemanager_move(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
     // moveItemAtPath:toPath:error:
-    let src = crate::state(env).objc.read_nsstring(regs.x[2]).unwrap_or_default();
-    let dst = crate::state(env).objc.read_nsstring(regs.x[3]).unwrap_or_default();
+    let src = crate::state(env)
+        .objc
+        .read_nsstring(regs.x[2])
+        .unwrap_or_default();
+    let dst = crate::state(env)
+        .objc
+        .read_nsstring(regs.x[3])
+        .unwrap_or_default();
     let err_out = regs.x[4];
     if err_out >= 0x1000 {
         unsafe { guest_write_u64(err_out, 0) };
@@ -1424,7 +1460,10 @@ fn hm_nsfilemanager_move(env: &mut Environment, regs: &mut Regs, _recv: GuestUSi
 fn hm_nsfilemanager_remove(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
     // removeItemAtPath:error:  (absent paths succeed — callers treat this
     // as idempotent cleanup before re-creating the file).
-    let path = crate::state(env).objc.read_nsstring(regs.x[2]).unwrap_or_default();
+    let path = crate::state(env)
+        .objc
+        .read_nsstring(regs.x[2])
+        .unwrap_or_default();
     let err_out = regs.x[3];
     if err_out >= 0x1000 {
         unsafe { guest_write_u64(err_out, 0) };
@@ -1447,7 +1486,10 @@ fn hm_nsfilemanager_create_file(
     _sel: &str,
 ) {
     // createFileAtPath:contents:attributes:
-    let path = crate::state(env).objc.read_nsstring(regs.x[2]).unwrap_or_default();
+    let path = crate::state(env)
+        .objc
+        .read_nsstring(regs.x[2])
+        .unwrap_or_default();
     let data_obj = regs.x[3];
     let path = crate::libc::translate_guest_path(env, &path);
     let bytes: Vec<u8> = if data_obj != 0 {
@@ -1478,7 +1520,10 @@ fn hm_nsfilemanager_contents_dir(
     _sel: &str,
 ) {
     // contentsOfDirectoryAtPath:error: -> NSArray<NSString*>
-    let path = crate::state(env).objc.read_nsstring(regs.x[2]).unwrap_or_default();
+    let path = crate::state(env)
+        .objc
+        .read_nsstring(regs.x[2])
+        .unwrap_or_default();
     let err_out = regs.x[3];
     if err_out >= 0x1000 {
         unsafe { guest_write_u64(err_out, 0) };
@@ -1697,8 +1742,8 @@ fn hm_nsprocessinfo_cores(_env: &mut Environment, regs: &mut Regs, _recv: GuestU
     regs.set_ret_int(6);
 }
 
-fn hm_nsprocessinfo_mem(_env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
-    regs.set_ret_int(6 * 1024 * 1024 * 1024);
+fn hm_nsprocessinfo_mem(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
+    regs.set_ret_int(env.settings.ram_limit_mb as u64 * 1024 * 1024);
 }
 
 fn hm_nsurl_file(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
@@ -1733,9 +1778,12 @@ fn format_nslog(env: &mut Environment, regs: &Regs, fmt: &str) -> String {
     let mut out = String::with_capacity(fmt.len() + 32);
     let mut chars = fmt.chars().peekable();
     let mut slot = 0usize;
-    let stack_end = env.memory.region_containing(regs.sp)
-        .filter(|region| region.contains(regs.sp, 1)
-            && region.prot & i2d64_core::memory::PROT_READ != 0)
+    let stack_end = env
+        .memory
+        .region_containing(regs.sp)
+        .filter(|region| {
+            region.contains(regs.sp, 1) && region.prot & i2d64_core::memory::PROT_READ != 0
+        })
         .map_or(0, |region| region.end());
     let next_arg = |slot: &mut usize| -> u64 {
         let address = regs.sp.saturating_add(*slot as u64 * 8);
@@ -2085,26 +2133,44 @@ fn hm_nsstring_bool_val(env: &mut Environment, regs: &mut Regs, recv: GuestUSize
 
 fn hm_nsstring_has_prefix(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
     let other = regs.x[2];
-    let a = crate::state(env).objc.read_nsstring(recv).unwrap_or_default();
-    let b = crate::state(env).objc.read_nsstring(other).unwrap_or_default();
+    let a = crate::state(env)
+        .objc
+        .read_nsstring(recv)
+        .unwrap_or_default();
+    let b = crate::state(env)
+        .objc
+        .read_nsstring(other)
+        .unwrap_or_default();
     regs.set_ret_int((!b.is_empty() && a.starts_with(&b)) as u64);
 }
 
 fn hm_nsstring_has_suffix(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
     let other = regs.x[2];
-    let a = crate::state(env).objc.read_nsstring(recv).unwrap_or_default();
-    let b = crate::state(env).objc.read_nsstring(other).unwrap_or_default();
+    let a = crate::state(env)
+        .objc
+        .read_nsstring(recv)
+        .unwrap_or_default();
+    let b = crate::state(env)
+        .objc
+        .read_nsstring(other)
+        .unwrap_or_default();
     regs.set_ret_int((!b.is_empty() && a.ends_with(&b)) as u64);
 }
 
 fn hm_nsstring_lowercase(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
-    let a = crate::state(env).objc.read_nsstring(recv).unwrap_or_default();
+    let a = crate::state(env)
+        .objc
+        .read_nsstring(recv)
+        .unwrap_or_default();
     let ns = crate::state(env).objc.alloc_nsstring(&a.to_lowercase());
     regs.set_ret_int(ns);
 }
 
 fn hm_nsstring_uppercase(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
-    let a = crate::state(env).objc.read_nsstring(recv).unwrap_or_default();
+    let a = crate::state(env)
+        .objc
+        .read_nsstring(recv)
+        .unwrap_or_default();
     let ns = crate::state(env).objc.alloc_nsstring(&a.to_uppercase());
     regs.set_ret_int(ns);
 }
@@ -2112,9 +2178,18 @@ fn hm_nsstring_uppercase(env: &mut Environment, regs: &mut Regs, recv: GuestUSiz
 fn hm_nsstring_replace(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
     let target_ns = regs.x[2];
     let repl_ns = regs.x[3];
-    let a = crate::state(env).objc.read_nsstring(recv).unwrap_or_default();
-    let target = crate::state(env).objc.read_nsstring(target_ns).unwrap_or_default();
-    let repl = crate::state(env).objc.read_nsstring(repl_ns).unwrap_or_default();
+    let a = crate::state(env)
+        .objc
+        .read_nsstring(recv)
+        .unwrap_or_default();
+    let target = crate::state(env)
+        .objc
+        .read_nsstring(target_ns)
+        .unwrap_or_default();
+    let repl = crate::state(env)
+        .objc
+        .read_nsstring(repl_ns)
+        .unwrap_or_default();
     let out = if target.is_empty() {
         a
     } else {
@@ -2126,8 +2201,14 @@ fn hm_nsstring_replace(env: &mut Environment, regs: &mut Regs, recv: GuestUSize,
 
 fn hm_nsstring_components(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
     let sep_ns = regs.x[2];
-    let a = crate::state(env).objc.read_nsstring(recv).unwrap_or_default();
-    let sep = crate::state(env).objc.read_nsstring(sep_ns).unwrap_or_default();
+    let a = crate::state(env)
+        .objc
+        .read_nsstring(recv)
+        .unwrap_or_default();
+    let sep = crate::state(env)
+        .objc
+        .read_nsstring(sep_ns)
+        .unwrap_or_default();
     let parts: Vec<String> = if sep.is_empty() {
         vec![a]
     } else {
@@ -2143,43 +2224,87 @@ fn hm_nsstring_components(env: &mut Environment, regs: &mut Regs, recv: GuestUSi
     regs.set_ret_int(arr);
 }
 
+/// Locale identifiers the language override can produce. The country
+/// part mirrors what an actual device locale of that language reports.
+fn locale_identifier(lang: &str) -> String {
+    match lang {
+        "en" | "" => "en-US".to_string(),
+        "sk" => "sk-SK".to_string(),
+        "cs" => "cs-CZ".to_string(),
+        "pl" => "pl-PL".to_string(),
+        "hu" => "hu-HU".to_string(),
+        "de" => "de-DE".to_string(),
+        "es" => "es-ES".to_string(),
+        "fr" => "fr-FR".to_string(),
+        "it" => "it-IT".to_string(),
+        "pt" => "pt-PT".to_string(),
+        "nl" => "nl-NL".to_string(),
+        "ru" => "ru-RU".to_string(),
+        "ja" => "ja-JP".to_string(),
+        "ko" => "ko-KR".to_string(),
+        "zh" => "zh-Hans-CN".to_string(),
+        other => format!("{}-{}", other, other.to_ascii_uppercase()),
+    }
+}
+
+/// The forced language code (`Settings::language`).
+fn app_language(env: &Environment) -> &str {
+    let l = env.settings.language.as_str();
+    if l.is_empty() {
+        "en"
+    } else {
+        l
+    }
+}
+
 fn hm_nslocale_current(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
     let loc = crate::state(env).objc.alloc_object("NSLocale");
     regs.set_ret_int(loc);
 }
 
-fn hm_nslocale_preferred_langs(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
+fn hm_nslocale_preferred_langs(
+    env: &mut Environment,
+    regs: &mut Regs,
+    _recv: GuestUSize,
+    _sel: &str,
+) {
     let arr = crate::state(env).objc.alloc_object("NSMutableArray");
-    let en = crate::state(env).objc.alloc_nsstring("en-US");
+    let ident = locale_identifier(app_language(env));
+    let ns = crate::state(env).objc.alloc_nsstring(&ident);
     if let Some(o) = crate::state(env).objc.objects.get_mut(&arr) {
-        o.array_val.push(en);
+        o.array_val.push(ns);
     }
     regs.set_ret_int(arr);
 }
 
 fn hm_nslocale_id(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, sel: &str) {
+    let ident = locale_identifier(app_language(env));
     let val = if sel == "languageCode" {
-        "en"
+        app_language(env).to_string()
     } else if sel == "countryCode" {
-        "US"
+        ident.rsplit('-').next().unwrap_or("US").to_string()
     } else {
-        "en_US"
+        ident
     };
-    let ns = crate::state(env).objc.alloc_nsstring(val);
+    let ns = crate::state(env).objc.alloc_nsstring(&val);
     regs.set_ret_int(ns);
 }
 
 fn hm_nslocale_obj_for_key(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
     let key_ns = regs.x[2];
-    let key = crate::state(env).objc.read_nsstring(key_ns).unwrap_or_default();
+    let key = crate::state(env)
+        .objc
+        .read_nsstring(key_ns)
+        .unwrap_or_default();
+    let ident = locale_identifier(app_language(env));
     let val = if key.contains("Country") {
-        "US"
+        ident.rsplit('-').next().unwrap_or("US").to_string()
     } else if key.contains("Language") {
-        "en"
+        app_language(env).to_string()
     } else {
-        "en_US"
+        ident
     };
-    let ns = crate::state(env).objc.alloc_nsstring(val);
+    let ns = crate::state(env).objc.alloc_nsstring(&val);
     regs.set_ret_int(ns);
 }
 
@@ -2289,12 +2414,7 @@ fn hm_nsprocessinfo_at_least(
     regs.set_ret_int((running >= asked) as u64);
 }
 
-fn hm_nsprocessinfo_ver_str(
-    env: &mut Environment,
-    regs: &mut Regs,
-    _recv: GuestUSize,
-    _sel: &str,
-) {
+fn hm_nsprocessinfo_ver_str(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
     let text = format!(
         "Version {} (Build 21A329)",
         crate::availability::emulated_ios_version_string(env)
@@ -2303,12 +2423,7 @@ fn hm_nsprocessinfo_ver_str(
     regs.set_ret_int(ns);
 }
 
-fn hm_nsprocessinfo_uptime(
-    _env: &mut Environment,
-    regs: &mut Regs,
-    _recv: GuestUSize,
-    _sel: &str,
-) {
+fn hm_nsprocessinfo_uptime(_env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
     static START_CFA: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
     let now = current_cfa_time();
     let base = *START_CFA.get_or_init(|| now);
@@ -2416,7 +2531,10 @@ fn hm_nsstring_substring(env: &mut Environment, regs: &mut Regs, recv: GuestUSiz
 
 fn hm_nsstring_range_of(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
     let needle_ns = regs.x[2];
-    let hay = crate::state(env).objc.read_nsstring(recv).unwrap_or_default();
+    let hay = crate::state(env)
+        .objc
+        .read_nsstring(recv)
+        .unwrap_or_default();
     let needle = crate::state(env)
         .objc
         .read_nsstring(needle_ns)
@@ -2434,7 +2552,10 @@ fn hm_nsstring_range_of(env: &mut Environment, regs: &mut Regs, recv: GuestUSize
 }
 
 fn hm_nsstring_path_ext(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, sel: &str) {
-    let a = crate::state(env).objc.read_nsstring(recv).unwrap_or_default();
+    let a = crate::state(env)
+        .objc
+        .read_nsstring(recv)
+        .unwrap_or_default();
     let out = if sel == "pathExtension" {
         std::path::Path::new(&a)
             .extension()
@@ -2766,10 +2887,7 @@ pub fn s_CFStringGetBytes(env: &mut Environment, regs: &mut Regs) {
     let buf = regs.arg_int(5);
     let max_buf_len = regs.arg_int(6) as usize;
     let used_buf_len = regs.arg_int(7);
-    let s = crate::state(env)
-        .objc
-        .read_nsstring(cf)
-        .unwrap_or_default();
+    let s = crate::state(env).objc.read_nsstring(cf).unwrap_or_default();
     let bytes = s.as_bytes();
     let start = range_loc.min(bytes.len());
     let end = start.saturating_add(range_len).min(bytes.len());
@@ -2803,46 +2921,80 @@ pub fn s_SCNetworkReachabilityGetFlags(_env: &mut Environment, regs: &mut Regs) 
 // ---- Security (`SecItem*`, `SecRandomCopyBytes`, `SecTrust*`) ------------------
 
 const KEYCHAIN_IDENTITY: &[&str] = &[
-    "kSecClass", "kSecAttrAccount", "kSecAttrService", "kSecAttrAccessGroup",
-    "kSecAttrApplicationTag", "kSecAttrKeyClass", "kSecAttrKeyType", "kSecAttrLabel",
+    "kSecClass",
+    "kSecAttrAccount",
+    "kSecAttrService",
+    "kSecAttrAccessGroup",
+    "kSecAttrApplicationTag",
+    "kSecAttrKeyClass",
+    "kSecAttrKeyType",
+    "kSecAttrLabel",
 ];
 
 fn keychain_query(env: &mut Environment, object: GuestUSize) -> HashMap<String, GuestUSize> {
-    crate::state(env).objc.objects.get(&object)
-        .map(|object| object.dict_val.clone()).unwrap_or_default()
+    crate::state(env)
+        .objc
+        .objects
+        .get(&object)
+        .map(|object| object.dict_val.clone())
+        .unwrap_or_default()
 }
 
-fn matching_keychain_items(env: &mut Environment, query: &HashMap<String, GuestUSize>) -> Vec<usize> {
+fn matching_keychain_items(
+    env: &mut Environment,
+    query: &HashMap<String, GuestUSize>,
+) -> Vec<usize> {
     let state = crate::state(env);
-    state.foundation.keychain.iter().enumerate().filter_map(|(index, attrs)| {
-        KEYCHAIN_IDENTITY.iter().all(|key| {
-            let Some(want) = query.get(*key) else { return true };
-            let Some(have) = attrs.get(*key) else { return false };
-            if want == have {
-                return true;
-            }
-            if let Some(want) = state.objc.read_nsstring(*want) {
-                return state.objc.read_nsstring(*have).as_deref() == Some(&want);
-            }
-            let data = |addr| state.objc.objects.get(addr).map(|o| o.bytes_val.as_slice());
-            data(want).is_some_and(|want| data(have) == Some(want))
-        }).then_some(index)
-    }).collect()
+    state
+        .foundation
+        .keychain
+        .iter()
+        .enumerate()
+        .filter_map(|(index, attrs)| {
+            KEYCHAIN_IDENTITY
+                .iter()
+                .all(|key| {
+                    let Some(want) = query.get(*key) else {
+                        return true;
+                    };
+                    let Some(have) = attrs.get(*key) else {
+                        return false;
+                    };
+                    if want == have {
+                        return true;
+                    }
+                    if let Some(want) = state.objc.read_nsstring(*want) {
+                        return state.objc.read_nsstring(*have).as_deref() == Some(&want);
+                    }
+                    let data = |addr| state.objc.objects.get(addr).map(|o| o.bytes_val.as_slice());
+                    data(want).is_some_and(|want| data(have) == Some(want))
+                })
+                .then_some(index)
+        })
+        .collect()
 }
 
 pub fn s_SecItemCopyMatching(env: &mut Environment, regs: &mut Regs) {
     let query = keychain_query(env, regs.x[0]);
     let mut matches = matching_keychain_items(env, &query);
-    let all = query.get("kSecMatchLimit").and_then(|value| crate::state(env).objc.read_nsstring(*value))
-        .as_deref() == Some("kSecMatchLimitAll");
+    let all = query
+        .get("kSecMatchLimit")
+        .and_then(|value| crate::state(env).objc.read_nsstring(*value))
+        .as_deref()
+        == Some("kSecMatchLimitAll");
     // Xal loads its permanent device pair on a fresh install through this query.
     // Supply a session-local pair when the emulated keychain starts empty.
     if matches.is_empty()
         && all
         && query.contains_key("kSecAttrApplicationTag")
-        && query.get("kSecClass").and_then(|value| crate::state(env).objc.read_nsstring(*value))
-            .as_deref() == Some("kSecClassKey")
-        && env.symbolicate(regs.pc).is_some_and(|caller| caller.starts_with("Xal+"))
+        && query
+            .get("kSecClass")
+            .and_then(|value| crate::state(env).objc.read_nsstring(*value))
+            .as_deref()
+            == Some("kSecClassKey")
+        && env
+            .symbolicate(regs.pc)
+            .is_some_and(|caller| caller.starts_with("Xal+"))
     {
         if generate_sec_keypair(env, &query).is_some() {
             matches = matching_keychain_items(env, &query);
@@ -2880,7 +3032,10 @@ pub fn s_SecItemCopyMatching(env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_i32(if matches.is_empty() { -25300 } else { 0 });
 }
 
-fn generate_sec_keypair(env: &mut Environment, query: &HashMap<String, GuestUSize>) -> Option<[GuestUSize; 2]> {
+fn generate_sec_keypair(
+    env: &mut Environment,
+    query: &HashMap<String, GuestUSize>,
+) -> Option<[GuestUSize; 2]> {
     let mut random = std::fs::File::open("/dev/urandom").ok()?;
     let key = loop {
         let mut secret = [0; 32];
@@ -2894,13 +3049,26 @@ fn generate_sec_keypair(env: &mut Environment, query: &HashMap<String, GuestUSiz
     id[6] = (id[6] & 0x0f) | 0x40;
     id[8] = (id[8] & 0x3f) | 0x80;
     let hex: String = id.iter().map(|byte| format!("{byte:02x}")).collect();
-    let label = format!("{}-{}-{}-{}-{}", &hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..]);
+    let label = format!(
+        "{}-{}-{}-{}-{}",
+        &hex[..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..]
+    );
     let label = crate::state(env).objc.alloc_nsstring(&label);
     let mut pair = [0; 2];
-    for (index, class) in ["kSecAttrKeyClassPublic", "kSecAttrKeyClassPrivate"].into_iter().enumerate() {
+    for (index, class) in ["kSecAttrKeyClassPublic", "kSecAttrKeyClassPrivate"]
+        .into_iter()
+        .enumerate()
+    {
         let state = crate::state(env);
         let reference = state.objc.alloc_object("NSObject");
-        state.foundation.sec_keys.insert(reference, (key.clone(), index == 1));
+        state
+            .foundation
+            .sec_keys
+            .insert(reference, (key.clone(), index == 1));
         pair[index] = reference;
         let mut attrs = query.clone();
         attrs.insert("kSecAttrKeyClass".into(), state.objc.alloc_nsstring(class));
@@ -2912,13 +3080,21 @@ fn generate_sec_keypair(env: &mut Environment, query: &HashMap<String, GuestUSiz
 }
 
 fn s_SecKeyCopyExternalRepresentation(env: &mut Environment, regs: &mut Regs) {
-    let bytes = crate::state(env).foundation.sec_keys.get(&regs.x[0]).map(|(key, private)| {
-        let mut bytes = key.verifying_key().to_encoded_point(false).as_bytes().to_vec();
-        if *private {
-            bytes.extend_from_slice(&key.to_bytes());
-        }
-        bytes
-    });
+    let bytes = crate::state(env)
+        .foundation
+        .sec_keys
+        .get(&regs.x[0])
+        .map(|(key, private)| {
+            let mut bytes = key
+                .verifying_key()
+                .to_encoded_point(false)
+                .as_bytes()
+                .to_vec();
+            if *private {
+                bytes.extend_from_slice(&key.to_bytes());
+            }
+            bytes
+        });
     let result = bytes.map_or(0, |bytes| alloc_nsdata(env, &bytes));
     if regs.x[1] != 0 {
         unsafe { guest_write_u64(regs.x[1], 0) };
@@ -2979,8 +3155,14 @@ pub fn s_SecRandomCopyBytes(_env: &mut Environment, regs: &mut Regs) {
 pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
     let entries: &[(&'static str, HostFn)] = &[
         ("NSLog", s_NSLog),
-        ("NSSetUncaughtExceptionHandler", s_NSSetUncaughtExceptionHandler),
-        ("NSGetUncaughtExceptionHandler", s_NSGetUncaughtExceptionHandler),
+        (
+            "NSSetUncaughtExceptionHandler",
+            s_NSSetUncaughtExceptionHandler,
+        ),
+        (
+            "NSGetUncaughtExceptionHandler",
+            s_NSGetUncaughtExceptionHandler,
+        ),
         (
             "NSSearchPathForDirectoriesInDomains",
             s_NSSearchPathForDirectoriesInDomains,
@@ -3084,12 +3266,18 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
         ("CFDictionaryCreateMutableCopy", s_CFDictionaryCreateMutable),
         ("CFDictionaryCreate", s_CFDictionaryCreate),
         // The guest network stack has no system proxy configuration.
-        ("CFNetworkCopySystemProxySettings", s_CFDictionaryCreateMutable),
+        (
+            "CFNetworkCopySystemProxySettings",
+            s_CFDictionaryCreateMutable,
+        ),
         ("CFDictionarySetValue", s_CFDictionarySetValue),
         ("CFDictionaryAddValue", s_CFDictionarySetValue),
         ("CFDictionaryReplaceValue", s_CFDictionarySetValue),
         ("CFDictionaryGetValue", s_CFDictionaryGetValue),
-        ("CFDictionaryGetValueIfPresent", s_CFDictionaryGetValueIfPresent),
+        (
+            "CFDictionaryGetValueIfPresent",
+            s_CFDictionaryGetValueIfPresent,
+        ),
         ("CFDictionaryContainsKey", s_CFDictionaryGetValueIfPresent),
         ("CFDictionaryGetCount", s_CFDictionaryGetCount),
         ("CFDictionaryRemoveValue", s_CFRelease),
@@ -3117,7 +3305,10 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
         ("CFNumberGetValue", s_CFNumberGetValue),
         ("CFLocaleCopyCurrent", s_CFLocaleCopyCurrent),
         ("CFLocaleGetSystem", s_CFLocaleCopyCurrent),
-        ("CFLocaleCopyPreferredLanguages", s_CFLocaleCopyPreferredLanguages),
+        (
+            "CFLocaleCopyPreferredLanguages",
+            s_CFLocaleCopyPreferredLanguages,
+        ),
         ("CFLocaleGetValue", s_CFLocaleGetValue),
         ("CFLocaleGetIdentifier", s_CFLocaleGetValue),
         ("CFTimeZoneCopySystem", s_CFLocaleCopyCurrent),
@@ -3154,7 +3345,10 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
         ("SCNetworkReachabilitySetDispatchQueue", s_CFBooleanGetValue),
         // Security / Keychain
         ("SecItemCopyMatching", s_SecItemCopyMatching),
-        ("SecKeyCopyExternalRepresentation", s_SecKeyCopyExternalRepresentation),
+        (
+            "SecKeyCopyExternalRepresentation",
+            s_SecKeyCopyExternalRepresentation,
+        ),
         ("SecItemAdd", s_SecItemAdd),
         ("SecItemUpdate", s_SecItemUpdate),
         ("SecItemDelete", s_SecItemDelete),
@@ -3167,12 +3361,24 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
 
 pub fn init(env: &mut Environment) {
     for name in KEYCHAIN_IDENTITY.iter().copied().chain([
-        "kSecClassGenericPassword", "kSecClassInternetPassword", "kSecClassKey",
-        "kSecAttrAccessible", "kSecAttrAccessibleAlwaysThisDeviceOnly",
-        "kSecAttrIsPermanent", "kSecAttrKeyClassPrivate", "kSecAttrKeyClassPublic",
-        "kSecAttrKeySizeInBits", "kSecAttrKeyTypeEC", "kSecAttrSynchronizable",
-        "kSecMatchLimit", "kSecMatchLimitAll", "kSecReturnAttributes",
-        "kSecReturnData", "kSecReturnRef", "kSecValueData", "kSecValueRef",
+        "kSecClassGenericPassword",
+        "kSecClassInternetPassword",
+        "kSecClassKey",
+        "kSecAttrAccessible",
+        "kSecAttrAccessibleAlwaysThisDeviceOnly",
+        "kSecAttrIsPermanent",
+        "kSecAttrKeyClassPrivate",
+        "kSecAttrKeyClassPublic",
+        "kSecAttrKeySizeInBits",
+        "kSecAttrKeyTypeEC",
+        "kSecAttrSynchronizable",
+        "kSecMatchLimit",
+        "kSecMatchLimitAll",
+        "kSecReturnAttributes",
+        "kSecReturnData",
+        "kSecReturnRef",
+        "kSecValueData",
+        "kSecValueRef",
     ]) {
         let value = crate::state(env).objc.alloc_nsstring(name);
         let cell = guest_malloc(8).to_bits();
@@ -3216,7 +3422,9 @@ pub fn init(env: &mut Environment) {
     }
 
     // __CFConstantStringClassReference points to NSString's class record.
-    let nsstr_cls = crate::state(env).objc.ensure_class("NSString", Some("NSObject"));
+    let nsstr_cls = crate::state(env)
+        .objc
+        .ensure_class("NSString", Some("NSObject"));
     env.register_hle_variable("___CFConstantStringClassReference", nsstr_cls);
     env.register_hle_variable("__CFConstantStringClassReference", nsstr_cls);
 
@@ -3338,8 +3546,16 @@ pub fn init(env: &mut Environment) {
         objc.add_instance_method(cls, "boolValue", MethodImp::Host(hm_nsstring_bool_val));
         objc.add_instance_method(cls, "hasPrefix:", MethodImp::Host(hm_nsstring_has_prefix));
         objc.add_instance_method(cls, "hasSuffix:", MethodImp::Host(hm_nsstring_has_suffix));
-        objc.add_instance_method(cls, "lowercaseString", MethodImp::Host(hm_nsstring_lowercase));
-        objc.add_instance_method(cls, "uppercaseString", MethodImp::Host(hm_nsstring_uppercase));
+        objc.add_instance_method(
+            cls,
+            "lowercaseString",
+            MethodImp::Host(hm_nsstring_lowercase),
+        );
+        objc.add_instance_method(
+            cls,
+            "uppercaseString",
+            MethodImp::Host(hm_nsstring_uppercase),
+        );
         objc.add_instance_method(
             cls,
             "stringByReplacingOccurrencesOfString:withString:",
@@ -3410,11 +3626,7 @@ pub fn init(env: &mut Environment) {
             "substringWithRange:",
             MethodImp::Host(hm_nsstring_substring),
         );
-        objc.add_instance_method(
-            cls,
-            "rangeOfString:",
-            MethodImp::Host(hm_nsstring_range_of),
-        );
+        objc.add_instance_method(cls, "rangeOfString:", MethodImp::Host(hm_nsstring_range_of));
         objc.add_instance_method(
             cls,
             "rangeOfString:options:",
@@ -3447,16 +3659,8 @@ pub fn init(env: &mut Environment) {
             "initWithLength:",
             MethodImp::Host(hm_nsdata_with_length),
         );
-        objc.add_class_method(
-            cls,
-            "dataWithCapacity:",
-            MethodImp::Host(hm_nsdata_empty),
-        );
-        objc.add_instance_method(
-            cls,
-            "initWithCapacity:",
-            MethodImp::Host(hm_nsdata_empty),
-        );
+        objc.add_class_method(cls, "dataWithCapacity:", MethodImp::Host(hm_nsdata_empty));
+        objc.add_instance_method(cls, "initWithCapacity:", MethodImp::Host(hm_nsdata_empty));
         objc.add_class_method(
             cls,
             "dataWithBytes:length:",
@@ -3487,16 +3691,8 @@ pub fn init(env: &mut Environment) {
             "initWithBytesNoCopy:length:freeWhenDone:",
             MethodImp::Host(hm_nsdata_with_bytes),
         );
-        objc.add_class_method(
-            cls,
-            "dataWithData:",
-            MethodImp::Host(hm_nsdata_with_data),
-        );
-        objc.add_instance_method(
-            cls,
-            "initWithData:",
-            MethodImp::Host(hm_nsdata_with_data),
-        );
+        objc.add_class_method(cls, "dataWithData:", MethodImp::Host(hm_nsdata_with_data));
+        objc.add_instance_method(cls, "initWithData:", MethodImp::Host(hm_nsdata_with_data));
         for sel in [
             "dataWithContentsOfFile:",
             "dataWithContentsOfFile:options:error:",
@@ -3524,16 +3720,8 @@ pub fn init(env: &mut Environment) {
             "getBytes:length:",
             MethodImp::Host(hm_nsdata_get_bytes),
         );
-        objc.add_instance_method(
-            cls,
-            "getBytes:range:",
-            MethodImp::Host(hm_nsdata_get_bytes),
-        );
-        objc.add_instance_method(
-            cls,
-            "subdataWithRange:",
-            MethodImp::Host(hm_nsdata_subdata),
-        );
+        objc.add_instance_method(cls, "getBytes:range:", MethodImp::Host(hm_nsdata_get_bytes));
+        objc.add_instance_method(cls, "subdataWithRange:", MethodImp::Host(hm_nsdata_subdata));
         objc.add_instance_method(
             cls,
             "writeToFile:atomically:",
@@ -3625,11 +3813,7 @@ pub fn init(env: &mut Environment) {
             objc.add_instance_method(cls, sel, MethodImp::Host(hm_nsarray_with_array));
         }
         objc.add_instance_method(cls, "count", MethodImp::Host(hm_nsarray_count));
-        objc.add_instance_method(
-            cls,
-            "objectAtIndex:",
-            MethodImp::Host(hm_nsarray_object_at),
-        );
+        objc.add_instance_method(cls, "objectAtIndex:", MethodImp::Host(hm_nsarray_object_at));
         objc.add_instance_method(
             cls,
             "objectAtIndexedSubscript:",
@@ -3638,19 +3822,11 @@ pub fn init(env: &mut Environment) {
         for sel in ["firstObject", "lastObject", "anyObject"] {
             objc.add_instance_method(cls, sel, MethodImp::Host(hm_nsarray_first_last));
         }
-        objc.add_instance_method(
-            cls,
-            "allObjects",
-            MethodImp::Host(hm_nsarray_all_objects),
-        );
+        objc.add_instance_method(cls, "allObjects", MethodImp::Host(hm_nsarray_all_objects));
         for sel in ["containsObject:", "member:"] {
             objc.add_instance_method(cls, sel, MethodImp::Host(hm_nsarray_contains));
         }
-        objc.add_instance_method(
-            cls,
-            "indexOfObject:",
-            MethodImp::Host(hm_nsarray_index_of),
-        );
+        objc.add_instance_method(cls, "indexOfObject:", MethodImp::Host(hm_nsarray_index_of));
         objc.add_instance_method(cls, "addObject:", MethodImp::Host(hm_nsarray_add));
         for sel in [
             "removeObject:",
@@ -3939,7 +4115,11 @@ pub fn init(env: &mut Environment) {
         "integerForKey:",
         "boolForKey:",
     ] {
-        objc.add_instance_method("NSUserDefaults", sel, MethodImp::Host(hm_nsuserdefaults_get));
+        objc.add_instance_method(
+            "NSUserDefaults",
+            sel,
+            MethodImp::Host(hm_nsuserdefaults_get),
+        );
     }
     for sel in [
         "setObject:forKey:",
@@ -3948,7 +4128,11 @@ pub fn init(env: &mut Environment) {
         "setFloat:forKey:",
         "setDouble:forKey:",
     ] {
-        objc.add_instance_method("NSUserDefaults", sel, MethodImp::Host(hm_nsuserdefaults_set));
+        objc.add_instance_method(
+            "NSUserDefaults",
+            sel,
+            MethodImp::Host(hm_nsuserdefaults_set),
+        );
     }
     objc.add_instance_method(
         "NSUserDefaults",
@@ -3962,7 +4146,11 @@ pub fn init(env: &mut Environment) {
         "defaultCenter",
         MethodImp::Host(hm_nsnotif_default),
     );
-    objc.add_class_method("NSRunLoop", "mainRunLoop", MethodImp::Host(hm_nsrunloop_main));
+    objc.add_class_method(
+        "NSRunLoop",
+        "mainRunLoop",
+        MethodImp::Host(hm_nsrunloop_main),
+    );
     objc.add_class_method(
         "NSRunLoop",
         "currentRunLoop",
@@ -4006,16 +4194,8 @@ pub fn init(env: &mut Environment) {
         "invalidate",
         MethodImp::Host(hm_nstimer_invalidate),
     );
-    objc.add_instance_method(
-        "NSTimer",
-        "isValid",
-        MethodImp::Host(hm_nstimer_is_valid),
-    );
-    objc.add_instance_method(
-        "NSTimer",
-        "fire",
-        MethodImp::Host(hm_nstimer_fire),
-    );
+    objc.add_instance_method("NSTimer", "isValid", MethodImp::Host(hm_nstimer_is_valid));
+    objc.add_instance_method("NSTimer", "fire", MethodImp::Host(hm_nstimer_fire));
     objc.add_class_method("NSThread", "mainThread", MethodImp::Host(hm_nsthread_main));
     objc.add_class_method(
         "NSThread",
@@ -4166,4 +4346,18 @@ pub fn init(env: &mut Environment) {
     f.main_run_loop = rl;
     f.process_info = pi;
     f.main_thread = mt;
+}
+
+#[cfg(test)]
+mod locale_tests {
+    use super::*;
+
+    #[test]
+    fn locale_identifier_maps_languages() {
+        assert_eq!(locale_identifier("en"), "en-US");
+        assert_eq!(locale_identifier(""), "en-US");
+        assert_eq!(locale_identifier("sk"), "sk-SK");
+        assert_eq!(locale_identifier("ja"), "ja-JP");
+        assert_eq!(locale_identifier("xx"), "xx-XX");
+    }
 }

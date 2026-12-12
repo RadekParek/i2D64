@@ -24,29 +24,34 @@
 ## What is i2D64?
 
 i2D64 loads iOS **Mach-O** binaries directly on ARM64 Android and satisfies their
-calls to iOS system libraries with host implementations written in Rust — Because both sides are ARM64, guest code runs at native speed;
-the emulator's job is loading, relocation and library behaviour, not instruction translation.
+calls to iOS system libraries with host implementations written in Rust. Both sides
+are ARM64, so guest code runs at native speed — the emulator's job is loading,
+relocation and library behaviour, not instruction translation.
 
-The project is in early development. The loading/inspection pipeline is functional today;
-full guest execution with on-screen rendering (UIKit) is the current frontier — see
-[Status & limitations](#status--limitations) for the honest list.
+Games run today: imported `.ipa` apps launch, render and take touch input. See
+[Status & limitations](#status--limitations) for what works and what does not.
 
 ## Features
 
 - **Mach-O loader** — thin & fat binaries, arm64 slice selection, segments/sections,
-  dyld info, exports trie, symtab, encryption detection, `LC_MAIN`/`LC_UNIXTHREAD` entry points.
+  dyld info, exports trie, symtab, encryption detection, `LC_MAIN`/`LC_UNIXTHREAD`.
 - **dyld fixup engines** — classic rebase/bind opcodes plus chained fixups
   (dyld3 formats incl. threaded binds).
-- **Metal-to-Vulkan Bridge (`MetalVkBridge`) & OpenGL ES / UIKit Renderer** — probes the Android Vulkan 1.1 hardware driver (`libvulkan.so`), implements `MTLCreateSystemDefaultDevice`, `MTLDevice`, `MTLCommandQueue`, `MTLCommandBuffer`, `MTLRenderCommandEncoder`, `MTLBuffer`, `MTLTexture`, `MTLLibrary`, `CAMetalLayer`, `MTKView`, OpenGL ES (`EAGLContext`/`CAEAGLLayer`), CoreGraphics, and UIKit (`UIApplicationMain`, `UIWindow`, `UIView`, `UITouch`, `CADisplayLink`) with a 60 FPS OpenGL ES 2.0 framebuffer blitter, HUD, and virtual gamepad.
-- **Objective-C, Blocks/GCD, Foundation & HLE libc** — `libobjc.A.dylib` (`__objc_classlist` Mach-O metadata loader, `objc_msgSend`, ARC), `libdispatch` / `libsystem_blocks`, `CoreFoundation` / `Foundation` (`NSBundle`, `NSString`, `NSDictionary`, `NSArray`, `NSData`, `NSUserDefaults`, `NSFileManager`), and 282 `libSystem.B.dylib` C functions.
-- **Auto-stub mode** — optionally fake a return of `0` for unimplemented symbols so a run
-  can continue past the first missing API. Every faked call is logged, counted and
-  surfaced in crash reports; off by default.
+- **Graphics** — Metal bridge over the Android Vulkan/GLES driver, OpenGL ES
+  (`EAGLContext`/`CAEAGLLayer`), CoreGraphics and UIKit (`UIApplicationMain`,
+  `UIWindow`, `UIView`, `UITouch`, `CADisplayLink`) presented through a GL
+  framebuffer with an in-game HUD.
+- **Objective-C, Blocks/GCD, Foundation & HLE libc** — `objc_msgSend` with ARC,
+  libdispatch, CoreFoundation/Foundation collections and file APIs, and the
+  libSystem C surface games call.
+- **Auto-stub mode** — optionally fake a return of `0` for unimplemented symbols so a
+  run can continue past the first missing API. Every faked call is logged, counted
+  and surfaced in crash reports; off by default.
 - **IPA / .app tooling** — std-only scanner (own ZIP/DEFLATE, plist, PNG/CgBI and
   baseline JPEG decoders): bundle metadata, app icons, architecture badges,
   encryption and Swift detection.
-- **Android shell app** — library browser (scan folders, open `.ipa` files), app
-  inspection and launch-readiness checks, device-model/debug settings, live log viewer.
+- **Android shell app** — library browser, app details with engine detection,
+  launch-readiness checks, device/language/RAM/graphics settings and a live log viewer.
 - **CLI inspector** — `i2d64-inspect` prints the same Mach-O/`.ipa` analysis in a terminal.
 
 ## Download
@@ -54,7 +59,7 @@ full guest execution with on-screen rendering (UIKit) is the current frontier �
 Grab the current dev build — a single APK, no zip:
 
 **[`i2d64-debug.apk`](https://github.com/RadekParek/i2D64/releases/download/dev-latest/i2d64-debug.apk)**
-(from the [`dev-latest`](https://github.com/RadekParek/i2D64/releases/tag/dev-latest) latest release)
+(from the [`dev-latest`](https://github.com/RadekParek/i2D64/releases/tag/dev-latest) release)
 
 1. Install the APK on an **ARM64** Android device (allow installs from your browser/files app).
 2. Open i2D64 → **Library** → **Open .ipa…** and pick an `.ipa`, or copy `.ipa` files into
@@ -112,17 +117,16 @@ cargo run -p i2d64-inspect -- path/to/app.ipa
 | `i2d64-log` | Structured logging, call tracing, crash reports (ring-buffered for the UI) |
 | `i2d64-android` | JNI bridge between the Java shell and the Rust core |
 | `tools/i2d64-inspect` | Terminal inspector for `.ipa`/`.app`/Mach-O files |
-| `android/` | Java shell app: Library, Settings, Logs, About |
+| `android/` | Java shell app: Library, Settings, Logs |
 
 ## Status & limitations
 
-Implemented and working: Mach-O loading & parsing, classic + chained fixups, symbol
-resolution against the HLE registry, the HLE libc surface, IPA scanning/inspection,
-and the Android shell (library, settings, logs).
+Working: Mach-O loading, classic + chained fixups, the HLE libc and Foundation
+surface, UIKit/OpenGLES rendering with touch input, IPA scanning and inspection,
+and the Android shell. Games run — performance tuning is active work.
 
-Not yet: UIKit/QuartzCore rendering (apps run until they draw), pthread registration
-for guest threads, async signal delivery, and a few libc corners. The full, honest
-list lives in **[LIMITATIONS.md](LIMITATIONS.md)**.
+Not yet: some Metal features, async signal delivery and a few libc corners. The
+full, honest list lives in **[LIMITATIONS.md](LIMITATIONS.md)**.
 
 ## Contributing
 

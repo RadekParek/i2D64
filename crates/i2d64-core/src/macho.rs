@@ -79,7 +79,11 @@ pub enum MachOError {
     Truncated(&'static str),
     BadMagic(u32),
     /// A load command extends past the end of the header area.
-    BadLoadCommand { index: usize, cmd: u32, cmdsize: u32 },
+    BadLoadCommand {
+        index: usize,
+        cmd: u32,
+        cmdsize: u32,
+    },
     /// 32-bit Mach-O: detected and reported, not parsed.
     ThirtyTwoBit,
     /// A string offset points outside the file.
@@ -110,25 +114,19 @@ impl fmt::Display for MachOError {
 impl std::error::Error for MachOError {}
 
 fn u32le(data: &[u8], off: usize) -> Result<u32, MachOError> {
-    let bytes = data
-        .get(off..off + 4)
-        .ok_or(MachOError::Truncated("u32"))?;
+    let bytes = data.get(off..off + 4).ok_or(MachOError::Truncated("u32"))?;
     Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
 }
 
 fn u64le(data: &[u8], off: usize) -> Result<u64, MachOError> {
-    let bytes = data
-        .get(off..off + 8)
-        .ok_or(MachOError::Truncated("u64"))?;
+    let bytes = data.get(off..off + 8).ok_or(MachOError::Truncated("u64"))?;
     Ok(u64::from_le_bytes([
         bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
     ]))
 }
 
 fn cstr(data: &[u8], off: usize) -> Result<String, MachOError> {
-    let bytes = data
-        .get(off..)
-        .ok_or(MachOError::StringOutOfRange(off))?;
+    let bytes = data.get(off..).ok_or(MachOError::StringOutOfRange(off))?;
     let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
     Ok(String::from_utf8_lossy(&bytes[..end]).into_owned())
 }
@@ -612,21 +610,13 @@ impl MachO {
                 }
                 LC_VERSION_MIN_IPHONEOS => {
                     let v = u32le(data, off + 8)?;
-                    macho.minos = Some((
-                        (v >> 16) & 0xffff,
-                        (v >> 8) & 0xff,
-                        v & 0xff,
-                    ));
+                    macho.minos = Some(((v >> 16) & 0xffff, (v >> 8) & 0xff, v & 0xff));
                 }
                 LC_BUILD_VERSION => {
                     // platform u32, minos u32, sdk u32, ntools u32, ...
                     let v = u32le(data, off + 12)?;
                     if macho.minos.is_none() {
-                        macho.minos = Some((
-                            (v >> 16) & 0xffff,
-                            (v >> 8) & 0xff,
-                            v & 0xff,
-                        ));
+                        macho.minos = Some(((v >> 16) & 0xffff, (v >> 8) & 0xff, v & 0xff));
                     }
                 }
                 LC_UUID => {
@@ -797,8 +787,7 @@ impl MachO {
             let count = section.size / stub_size.max(1);
             for i in 0..count {
                 let indirect_index = section.reserved1 as u64 + i;
-                let entry_off =
-                    dysym.indirect_symoff as usize + (indirect_index as usize) * 4;
+                let entry_off = dysym.indirect_symoff as usize + (indirect_index as usize) * 4;
                 let Ok(sym_index) = u32le(data, entry_off) else {
                     break;
                 };

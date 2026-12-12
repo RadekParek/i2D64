@@ -42,9 +42,49 @@ pub const DEVICE_MODELS: &[DeviceModel] = &[
         native_pixels: (1179, 2556),
     },
     DeviceModel {
+        id: "iphone16promax",
+        marketing_name: "iPhone 16 Pro Max",
+        model_identifier: "iPhone17,2",
+        screen_points: (440.0, 956.0),
+        scale: 3.0,
+        native_pixels: (1320, 2868),
+    },
+    DeviceModel {
+        id: "iphone16pro",
+        marketing_name: "iPhone 16 Pro",
+        model_identifier: "iPhone17,1",
+        screen_points: (402.0, 874.0),
+        scale: 3.0,
+        native_pixels: (1206, 2622),
+    },
+    DeviceModel {
+        id: "iphone16",
+        marketing_name: "iPhone 16",
+        model_identifier: "iPhone17,3",
+        screen_points: (393.0, 852.0),
+        scale: 3.0,
+        native_pixels: (1179, 2556),
+    },
+    DeviceModel {
+        id: "iphone15pro",
+        marketing_name: "iPhone 15 Pro",
+        model_identifier: "iPhone16,1",
+        screen_points: (393.0, 852.0),
+        scale: 3.0,
+        native_pixels: (1179, 2556),
+    },
+    DeviceModel {
         id: "iphone15",
         marketing_name: "iPhone 15",
         model_identifier: "iPhone15,4",
+        screen_points: (393.0, 852.0),
+        scale: 3.0,
+        native_pixels: (1179, 2556),
+    },
+    DeviceModel {
+        id: "iphone14pro",
+        marketing_name: "iPhone 14 Pro",
+        model_identifier: "iPhone15,2",
         screen_points: (393.0, 852.0),
         scale: 3.0,
         native_pixels: (1179, 2556),
@@ -58,6 +98,14 @@ pub const DEVICE_MODELS: &[DeviceModel] = &[
         native_pixels: (1170, 2532),
     },
     DeviceModel {
+        id: "iphone13",
+        marketing_name: "iPhone 13",
+        model_identifier: "iPhone14,5",
+        screen_points: (390.0, 844.0),
+        scale: 3.0,
+        native_pixels: (1170, 2532),
+    },
+    DeviceModel {
         id: "iphone12",
         marketing_name: "iPhone 12",
         model_identifier: "iPhone13,2",
@@ -66,9 +114,49 @@ pub const DEVICE_MODELS: &[DeviceModel] = &[
         native_pixels: (1170, 2532),
     },
     DeviceModel {
+        id: "iphone11",
+        marketing_name: "iPhone 11",
+        model_identifier: "iPhone12,1",
+        screen_points: (414.0, 896.0),
+        scale: 2.0,
+        native_pixels: (828, 1792),
+    },
+    DeviceModel {
+        id: "iphonex",
+        marketing_name: "iPhone X",
+        model_identifier: "iPhone10,6",
+        screen_points: (375.0, 812.0),
+        scale: 3.0,
+        native_pixels: (1125, 2436),
+    },
+    DeviceModel {
         id: "iphone8",
         marketing_name: "iPhone 8",
         model_identifier: "iPhone10,1",
+        screen_points: (375.0, 667.0),
+        scale: 2.0,
+        native_pixels: (750, 1334),
+    },
+    DeviceModel {
+        id: "iphone7",
+        marketing_name: "iPhone 7",
+        model_identifier: "iPhone9,1",
+        screen_points: (375.0, 667.0),
+        scale: 2.0,
+        native_pixels: (750, 1334),
+    },
+    DeviceModel {
+        id: "iphone6s",
+        marketing_name: "iPhone 6s",
+        model_identifier: "iPhone8,1",
+        screen_points: (375.0, 667.0),
+        scale: 2.0,
+        native_pixels: (750, 1334),
+    },
+    DeviceModel {
+        id: "iphone6",
+        marketing_name: "iPhone 6",
+        model_identifier: "iPhone7,2",
         screen_points: (375.0, 667.0),
         scale: 2.0,
         native_pixels: (750, 1334),
@@ -98,9 +186,25 @@ pub const DEVICE_MODELS: &[DeviceModel] = &[
         native_pixels: (2048, 2732),
     },
     DeviceModel {
+        id: "ipadpro11",
+        marketing_name: "iPad Pro 11\"",
+        model_identifier: "iPad14,3",
+        screen_points: (834.0, 1194.0),
+        scale: 2.0,
+        native_pixels: (1668, 2388),
+    },
+    DeviceModel {
         id: "ipadair",
         marketing_name: "iPad Air",
         model_identifier: "iPad13,1",
+        screen_points: (820.0, 1180.0),
+        scale: 2.0,
+        native_pixels: (1640, 2360),
+    },
+    DeviceModel {
+        id: "ipad10",
+        marketing_name: "iPad (10th generation)",
+        model_identifier: "iPad13,18",
         screen_points: (820.0, 1180.0),
         scale: 2.0,
         native_pixels: (1640, 2360),
@@ -189,8 +293,10 @@ pub struct Settings {
     /// Custom render resolution; 0 means "use the device's native size".
     pub render_width: u32,
     pub render_height: u32,
-    /// Internal render scale ("scalehack"): the EAGL drawable is sized
-    /// `resolution * render_scale`, clamped to sane bounds.
+    /// Internal render scale: the EAGL/UIKit/Metal framebuffers are
+    /// sized `base_resolution * render_scale` (clamped to sane bounds)
+    /// and scaled to the display at present time. `UIScreen.scale`
+    /// keeps reporting the device's real scale.
     pub render_scale: f64,
     pub output_scaling: OutputScaling,
     /// Performance overlay in the run screen.
@@ -232,6 +338,16 @@ pub struct Settings {
     pub target_refresh_rate: u32,
     /// Reported iOS version (`UIDevice.systemVersion`).
     pub ios_version: String,
+    /// Effective app language: forces `NSLocale`,
+    /// `+[NSLocale preferredLanguages]` and the bundle's
+    /// `CFBundleDevelopmentRegion` to this code (e.g. `en`, `sk`).
+    pub language: String,
+    /// RAM ceiling the run may use, in MiB. Reported through
+    /// `sysconf(_SC_PHYS_PAGES)`, `sysctl(HW_MEMSIZE)` and
+    /// `NSProcessInfo.physicalMemory` so guests size their pools to it.
+    pub ram_limit_mb: u32,
+    /// Host graphics backend: `vulkan` (default), `gles` or `angle`.
+    pub graphics_backend: String,
 }
 
 impl Default for Settings {
@@ -256,6 +372,9 @@ impl Default for Settings {
             uncapped_fps: false,
             target_refresh_rate: 120,
             ios_version: "17.0".to_string(),
+            language: "en".to_string(),
+            ram_limit_mb: 12 * 1024,
+            graphics_backend: "vulkan".to_string(),
         }
     }
 }
@@ -344,6 +463,27 @@ impl fmt::Display for OutputScaling {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn device_models_are_consistent() {
+        use std::collections::HashSet;
+        let mut ids = HashSet::new();
+        for m in DEVICE_MODELS {
+            assert!(ids.insert(m.id), "duplicate device id {}", m.id);
+            assert!(!m.marketing_name.is_empty());
+            assert!(!m.model_identifier.is_empty());
+            // Native pixels are exactly the point size times the scale.
+            assert_eq!(
+                (
+                    (m.screen_points.0 * m.scale).round() as u32,
+                    (m.screen_points.1 * m.scale).round() as u32
+                ),
+                m.native_pixels,
+                "{} has inconsistent pixels",
+                m.id
+            );
+        }
+    }
 
     #[test]
     fn default_model_is_first() {

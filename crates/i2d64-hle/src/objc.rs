@@ -315,7 +315,8 @@ impl ObjCState {
         // Android Scudo `0xb4` top-byte tag) before dereferencing it.
         let top_byte = ptr >> 56;
         let untagged = ptr & 0x00ff_ffff_ffff_ffff;
-        if (top_byte != 0 && top_byte != 0xb4) || untagged >= (1u64 << 48) || (untagged & 0x7) != 0 {
+        if (top_byte != 0 && top_byte != 0xb4) || untagged >= (1u64 << 48) || (untagged & 0x7) != 0
+        {
             return None;
         }
         // Check if `ptr` is an inline Darwin CFConstantString struct:
@@ -425,7 +426,9 @@ pub fn resolve_dynamic_hle_variable(env: &mut Environment, symbol: &str) -> Opti
         if cls_name.is_empty() {
             return None;
         }
-        let cls_ptr = crate::state(env).objc.ensure_class(cls_name, Some("NSObject"));
+        let cls_ptr = crate::state(env)
+            .objc
+            .ensure_class(cls_name, Some("NSObject"));
         let meta_ptr = crate::state(env)
             .objc
             .classes
@@ -446,8 +449,13 @@ pub fn resolve_dynamic_hle_variable(env: &mut Environment, symbol: &str) -> Opti
         env.hle_variables.insert(format!("_{clean}"), slot);
         return Some(slot);
     }
-    if symbol == crate::dispatch_pthread::future::VTABLE || clean == &crate::dispatch_pthread::future::VTABLE[1..] {
-        return Some(crate::dispatch_pthread::future::vtable(env, &mut Regs::new()));
+    if symbol == crate::dispatch_pthread::future::VTABLE
+        || clean == &crate::dispatch_pthread::future::VTABLE[1..]
+    {
+        return Some(crate::dispatch_pthread::future::vtable(
+            env,
+            &mut Regs::new(),
+        ));
     }
     // Itanium C++ ABI vtables (`__ZTV*` / `_ZTV*`).
     // Guest code adds `+16` to point past `[offset_to_top, rtti_ptr]` and then
@@ -704,7 +712,11 @@ pub fn on_image_loaded(env: &mut Environment, image_index: usize) {
                     if let Some((cls_name, _)) =
                         crate::state(env).objc.ptr_to_class.get(&cls_ptr).cloned()
                     {
-                        if !crate::state(env).objc.pending_load_classes.contains(&cls_name) {
+                        if !crate::state(env)
+                            .objc
+                            .pending_load_classes
+                            .contains(&cls_name)
+                        {
                             crate::state(env).objc.pending_load_classes.push(cls_name);
                         }
                     }
@@ -854,7 +866,10 @@ fn register_guest_objc_class(env: &mut Environment, cls_ptr: GuestUSize, slide: 
     // Recursively register superclass first if it is an unregistered guest class.
     if super_ptr >= 0x10000
         && !crate::state(env).objc.ptr_to_class.contains_key(&super_ptr)
-        && !crate::state(env).objc.ptr_to_class.contains_key(&raw_super_ptr)
+        && !crate::state(env)
+            .objc
+            .ptr_to_class
+            .contains_key(&raw_super_ptr)
         && env.host_stub_index(super_ptr).is_none()
     {
         register_guest_objc_class(env, super_ptr, slide);
@@ -919,18 +934,21 @@ fn register_guest_objc_class(env: &mut Environment, cls_ptr: GuestUSize, slide: 
             objc.ptr_to_class
                 .insert(meta_ptr, (class_name.clone(), true));
         }
-        let entry = objc.classes.entry(class_name.clone()).or_insert_with(|| ClassInfo {
-            name: class_name.clone(),
-            class_ptr: cls_ptr,
-            metaclass_ptr: meta_ptr,
-            superclass: super_name.clone(),
-            instance_size: computed_instance_size,
-            instance_methods: HashMap::new(),
-            class_methods: HashMap::new(),
-            protocols: protocols.clone(),
-            protocol_addrs: protocol_addrs.clone(),
-            from_guest_image: true,
-        });
+        let entry = objc
+            .classes
+            .entry(class_name.clone())
+            .or_insert_with(|| ClassInfo {
+                name: class_name.clone(),
+                class_ptr: cls_ptr,
+                metaclass_ptr: meta_ptr,
+                superclass: super_name.clone(),
+                instance_size: computed_instance_size,
+                instance_methods: HashMap::new(),
+                class_methods: HashMap::new(),
+                protocols: protocols.clone(),
+                protocol_addrs: protocol_addrs.clone(),
+                from_guest_image: true,
+            });
         entry.protocols = protocols;
         entry.protocol_addrs = protocol_addrs;
         entry.from_guest_image = true;
@@ -979,7 +997,8 @@ fn parse_guest_method_list(
     }
     let is_relative = (entsize_and_flags & 0x8000_0000) != 0;
     let is_direct_sel = (entsize_and_flags & 0x4000_0000) != 0;
-    let entsize = (entsize_and_flags & 0x0000_fffc).max(if is_relative { 12 } else { 24 }) as GuestUSize;
+    let entsize =
+        (entsize_and_flags & 0x0000_fffc).max(if is_relative { 12 } else { 24 }) as GuestUSize;
     for i in 0..count as GuestUSize {
         let entry = list_ptr + 8 + i * entsize;
         if !env.memory.is_mapped(entry, entsize) {
@@ -1044,12 +1063,7 @@ pub fn msg_send_0(env: &mut Environment, receiver: GuestUSize, sel_name: &str) -
     regs.x[0]
 }
 
-pub fn msg_send_1(
-    env: &mut Environment,
-    receiver: GuestUSize,
-    sel_name: &str,
-    arg0: u64,
-) -> u64 {
+pub fn msg_send_1(env: &mut Environment, receiver: GuestUSize, sel_name: &str, arg0: u64) -> u64 {
     let mut regs = Regs::new();
     regs.x[0] = receiver;
     regs.x[1] = crate::state(env).objc.intern_sel(sel_name);
@@ -1138,7 +1152,9 @@ pub fn s_objc_allocateClassPair(env: &mut Environment, regs: &mut Regs) {
         .get(&super_ptr)
         .map(|(n, _)| n.clone())
         .unwrap_or_else(|| "NSObject".to_string());
-    let cls = crate::state(env).objc.ensure_class(&name, Some(&super_name));
+    let cls = crate::state(env)
+        .objc
+        .ensure_class(&name, Some(&super_name));
     regs.set_ret_int(cls);
 }
 
@@ -1164,7 +1180,11 @@ fn s_host_imp_trampoline(env: &mut Environment, regs: &mut Regs) {
     {
         func(env, regs, receiver, &sel_name);
     } else {
-        regs.set_ret_int(if sel_name.starts_with("init") { receiver } else { 0 });
+        regs.set_ret_int(if sel_name.starts_with("init") {
+            receiver
+        } else {
+            0
+        });
     }
 }
 
@@ -1183,10 +1203,17 @@ fn ensure_callable_imp(
             MethodImp::Host(_) => {}
         }
     }
-    let sym = format!("__objc_host_imp_{}_{}_{}", class_name, sel_name, is_class_method as u8);
+    let sym = format!(
+        "__objc_host_imp_{}_{}_{}",
+        class_name, sel_name, is_class_method as u8
+    );
     crate::state(env).objc.host_imp_stubs.insert(
         sym.clone(),
-        (class_name.to_string(), sel_name.to_string(), is_class_method),
+        (
+            class_name.to_string(),
+            sel_name.to_string(),
+            is_class_method,
+        ),
     );
     let idx = env.dyld.register(&sym, s_host_imp_trampoline);
     env.host_stub_for_index(idx).unwrap_or(0)
@@ -1201,8 +1228,7 @@ pub fn s_class_addMethod(env: &mut Environment, regs: &mut Regs) {
         regs.set_ret_int(0);
         return;
     }
-    if let Some((class_name, is_meta)) =
-        crate::state(env).objc.ptr_to_class.get(&cls_ptr).cloned()
+    if let Some((class_name, is_meta)) = crate::state(env).objc.ptr_to_class.get(&cls_ptr).cloned()
     {
         let already_exists = crate::state(env)
             .objc
@@ -1225,9 +1251,11 @@ pub fn s_class_addMethod(env: &mut Environment, regs: &mut Regs) {
                 .objc
                 .add_class_method(&class_name, &sel, MethodImp::Guest(imp_ptr));
         } else {
-            crate::state(env)
-                .objc
-                .add_instance_method(&class_name, &sel, MethodImp::Guest(imp_ptr));
+            crate::state(env).objc.add_instance_method(
+                &class_name,
+                &sel,
+                MethodImp::Guest(imp_ptr),
+            );
         }
         regs.set_ret_int(1);
         return;
@@ -1244,19 +1272,22 @@ pub fn s_class_replaceMethod(env: &mut Environment, regs: &mut Regs) {
         regs.set_ret_int(0);
         return;
     }
-    if let Some((class_name, is_meta)) =
-        crate::state(env).objc.ptr_to_class.get(&cls_ptr).cloned()
+    if let Some((class_name, is_meta)) = crate::state(env).objc.ptr_to_class.get(&cls_ptr).cloned()
     {
         let prev_imp = ensure_callable_imp(env, &class_name, &sel, is_meta);
         if imp_ptr != 0 {
             if is_meta {
-                crate::state(env)
-                    .objc
-                    .add_class_method(&class_name, &sel, MethodImp::Guest(imp_ptr));
+                crate::state(env).objc.add_class_method(
+                    &class_name,
+                    &sel,
+                    MethodImp::Guest(imp_ptr),
+                );
             } else {
-                crate::state(env)
-                    .objc
-                    .add_instance_method(&class_name, &sel, MethodImp::Guest(imp_ptr));
+                crate::state(env).objc.add_instance_method(
+                    &class_name,
+                    &sel,
+                    MethodImp::Guest(imp_ptr),
+                );
             }
         }
         regs.set_ret_int(prev_imp);
@@ -1353,13 +1384,17 @@ pub fn s_method_setImplementation(env: &mut Environment, regs: &mut Regs) {
         unsafe { guest_write_u64(m + 16, new_imp) };
         if new_imp != 0 {
             if h.is_class_method {
-                crate::state(env)
-                    .objc
-                    .add_class_method(&h.class_name, &h.sel_name, MethodImp::Guest(new_imp));
+                crate::state(env).objc.add_class_method(
+                    &h.class_name,
+                    &h.sel_name,
+                    MethodImp::Guest(new_imp),
+                );
             } else {
-                crate::state(env)
-                    .objc
-                    .add_instance_method(&h.class_name, &h.sel_name, MethodImp::Guest(new_imp));
+                crate::state(env).objc.add_instance_method(
+                    &h.class_name,
+                    &h.sel_name,
+                    MethodImp::Guest(new_imp),
+                );
             }
         }
         regs.set_ret_int(old);
@@ -1377,7 +1412,10 @@ pub fn s_method_exchangeImplementations(env: &mut Environment, regs: &mut Regs) 
     }
     let (h1_opt, h2_opt) = {
         let objc = &crate::state(env).objc;
-        (objc.methods.get(&m1).cloned(), objc.methods.get(&m2).cloned())
+        (
+            objc.methods.get(&m1).cloned(),
+            objc.methods.get(&m2).cloned(),
+        )
     };
     if let (Some(h1), Some(h2)) = (h1_opt, h2_opt) {
         let objc = &mut crate::state(env).objc;
@@ -1395,14 +1433,22 @@ pub fn s_method_exchangeImplementations(env: &mut Environment, regs: &mut Regs) 
             if h1.is_class_method {
                 objc.add_class_method(&h1.class_name, &h1.sel_name, MethodImp::Guest(h2.imp_addr));
             } else {
-                objc.add_instance_method(&h1.class_name, &h1.sel_name, MethodImp::Guest(h2.imp_addr));
+                objc.add_instance_method(
+                    &h1.class_name,
+                    &h1.sel_name,
+                    MethodImp::Guest(h2.imp_addr),
+                );
             }
         }
         if h1.imp_addr != 0 {
             if h2.is_class_method {
                 objc.add_class_method(&h2.class_name, &h2.sel_name, MethodImp::Guest(h1.imp_addr));
             } else {
-                objc.add_instance_method(&h2.class_name, &h2.sel_name, MethodImp::Guest(h1.imp_addr));
+                objc.add_instance_method(
+                    &h2.class_name,
+                    &h2.sel_name,
+                    MethodImp::Guest(h1.imp_addr),
+                );
             }
         }
     }
@@ -1533,7 +1579,10 @@ pub(crate) fn alloc_constructed_object(env: &mut Environment, class_name: &str) 
             };
             constructors.push((*construct, destruct));
         }
-        current = class.superclass.as_ref().and_then(|name| objc.classes.get(name));
+        current = class
+            .superclass
+            .as_ref()
+            .and_then(|name| objc.classes.get(name));
     }
     if constructors.is_empty() {
         return object;
@@ -1550,7 +1599,10 @@ pub(crate) fn alloc_constructed_object(env: &mut Environment, class_name: &str) 
                 initialized.extend(destruct);
                 continue;
             }
-            Err(error) => env.stop_with_report(&format!("-[{class_name} .cxx_construct] failed: {error}"), &call),
+            Err(error) => env.stop_with_report(
+                &format!("-[{class_name} .cxx_construct] failed: {error}"),
+                &call,
+            ),
             Ok(_) => {}
         }
         for destruct in initialized.into_iter().rev() {
@@ -1897,7 +1949,10 @@ pub fn s_objc_msgSendSuper(env: &mut Environment, regs: &mut Regs) {
     let sel_name = crate::state(env).objc.sel_name(sel_ptr);
     if cls_ptr >= 0x10000
         && !crate::state(env).objc.ptr_to_class.contains_key(&cls_ptr)
-        && !crate::state(env).objc.ptr_to_class.contains_key(&raw_cls_ptr)
+        && !crate::state(env)
+            .objc
+            .ptr_to_class
+            .contains_key(&raw_cls_ptr)
     {
         register_guest_objc_class(env, cls_ptr, 0);
     }
@@ -1910,7 +1965,14 @@ pub fn s_objc_msgSendSuper(env: &mut Environment, regs: &mut Regs) {
             .cloned()
             .unwrap_or_else(|| ("NSObject".to_string(), recv_is_class))
     };
-    dispatch_method(env, regs, receiver, &super_name, &sel_name, is_meta || recv_is_class);
+    dispatch_method(
+        env,
+        regs,
+        receiver,
+        &super_name,
+        &sel_name,
+        is_meta || recv_is_class,
+    );
 }
 
 /// `objc_msgSendSuper2(objc_super *super, SEL _cmd, ...)` — `super->super_class`
@@ -1936,7 +1998,10 @@ pub fn s_objc_msgSendSuper2(env: &mut Environment, regs: &mut Regs) {
     let sel_name = crate::state(env).objc.sel_name(sel_ptr);
     if cls_ptr >= 0x10000
         && !crate::state(env).objc.ptr_to_class.contains_key(&cls_ptr)
-        && !crate::state(env).objc.ptr_to_class.contains_key(&raw_cls_ptr)
+        && !crate::state(env)
+            .objc
+            .ptr_to_class
+            .contains_key(&raw_cls_ptr)
     {
         register_guest_objc_class(env, cls_ptr, 0);
     }
@@ -1958,19 +2023,36 @@ pub fn s_objc_msgSendSuper2(env: &mut Environment, regs: &mut Regs) {
     if parent_name == cur_name && cur_name != "NSObject" {
         parent_name = "NSObject".to_string();
     }
-    dispatch_method(env, regs, receiver, &parent_name, &sel_name, is_meta || recv_is_class);
+    dispatch_method(
+        env,
+        regs,
+        receiver,
+        &parent_name,
+        &sel_name,
+        is_meta || recv_is_class,
+    );
 }
 
 fn resolve_receiver_class(env: &mut Environment, receiver: GuestUSize) -> (String, bool) {
     let objc = &mut crate::state(env).objc;
     let clean_recv = strip_pac_preserve_scudo(receiver);
-    if let Some((name, is_meta)) = objc.ptr_to_class.get(&receiver).or_else(|| objc.ptr_to_class.get(&clean_recv)) {
+    if let Some((name, is_meta)) = objc
+        .ptr_to_class
+        .get(&receiver)
+        .or_else(|| objc.ptr_to_class.get(&clean_recv))
+    {
         return (name.clone(), !*is_meta || true);
     }
-    if let Some(obj) = objc.objects.get(&receiver).or_else(|| objc.objects.get(&clean_recv)) {
+    if let Some(obj) = objc
+        .objects
+        .get(&receiver)
+        .or_else(|| objc.objects.get(&clean_recv))
+    {
         return (obj.class_name.clone(), false);
     }
-    if objc.cf_constant_strings.contains_key(&receiver) || objc.cf_constant_strings.contains_key(&clean_recv) {
+    if objc.cf_constant_strings.contains_key(&receiver)
+        || objc.cf_constant_strings.contains_key(&clean_recv)
+    {
         return ("NSString".to_string(), false);
     }
     // Inspect isa pointer at offset 0 of the guest object.
@@ -1983,7 +2065,11 @@ fn resolve_receiver_class(env: &mut Environment, receiver: GuestUSize) -> (Strin
     {
         let raw_isa = unsafe { guest_read_u64(receiver) };
         let isa = strip_pac_preserve_scudo(raw_isa) & !7;
-        if let Some((name, is_meta)) = objc.ptr_to_class.get(&isa).or_else(|| objc.ptr_to_class.get(&raw_isa)) {
+        if let Some((name, is_meta)) = objc
+            .ptr_to_class
+            .get(&isa)
+            .or_else(|| objc.ptr_to_class.get(&raw_isa))
+        {
             return (name.clone(), *is_meta);
         }
     }
@@ -1991,7 +2077,12 @@ fn resolve_receiver_class(env: &mut Environment, receiver: GuestUSize) -> (Strin
 }
 
 fn ensure_class_initialized(env: &mut Environment, class_name: &str) {
-    if class_name.is_empty() || crate::state(env).objc.initialized_classes.contains(class_name) {
+    if class_name.is_empty()
+        || crate::state(env)
+            .objc
+            .initialized_classes
+            .contains(class_name)
+    {
         return;
     }
     crate::state(env)
@@ -2049,7 +2140,11 @@ fn dispatch_method(
                 .filter(|&&(r, a)| r == receiver && a == addr)
                 .count();
             if depth >= 6 {
-                regs.x[0] = if sel_name.starts_with("init") { receiver } else { 0 };
+                regs.x[0] = if sel_name.starts_with("init") {
+                    receiver
+                } else {
+                    0
+                };
                 return;
             }
             crate::state(env)
@@ -2066,11 +2161,7 @@ fn dispatch_method(
             if let Some(rest) = sel_name.strip_prefix("set") {
                 if let Some(prop) = rest.strip_suffix(':') {
                     if !prop.is_empty() && !prop.contains(':') {
-                        let key = format!(
-                            "{}{}",
-                            prop[..1].to_ascii_lowercase(),
-                            &prop[1..]
-                        );
+                        let key = format!("{}{}", prop[..1].to_ascii_lowercase(), &prop[1..]);
                         let val = regs.x[2];
                         if let Some(obj) = crate::state(env).objc.objects.get_mut(&receiver) {
                             obj.props.insert(key, val);
@@ -2095,7 +2186,12 @@ fn dispatch_method(
                 regs.x[0] = receiver;
                 return;
             }
-            if is_class_method && (sel_name.starts_with("shared") || sel_name.starts_with("default") || sel_name.starts_with("current") || sel_name.starts_with("main")) {
+            if is_class_method
+                && (sel_name.starts_with("shared")
+                    || sel_name.starts_with("default")
+                    || sel_name.starts_with("current")
+                    || sel_name.starts_with("main"))
+            {
                 let singleton = crate::state(env).objc.get_or_alloc_singleton(class_name);
                 regs.x[0] = singleton;
                 return;
@@ -2192,7 +2288,12 @@ fn invoke_block_with_arg(env: &mut Environment, block: GuestUSize, arg: GuestUSi
     }
 }
 
-fn hm_notif_default_center(env: &mut Environment, regs: &mut Regs, _receiver: GuestUSize, _sel: &str) {
+fn hm_notif_default_center(
+    env: &mut Environment,
+    regs: &mut Regs,
+    _receiver: GuestUSize,
+    _sel: &str,
+) {
     let center = {
         let objc = &mut crate::state(env).objc;
         if objc.notif_center == 0 {
@@ -2203,7 +2304,12 @@ fn hm_notif_default_center(env: &mut Environment, regs: &mut Regs, _receiver: Gu
     regs.set_ret_int(center);
 }
 
-fn hm_notif_add_observer(env: &mut Environment, regs: &mut Regs, _receiver: GuestUSize, _sel: &str) {
+fn hm_notif_add_observer(
+    env: &mut Environment,
+    regs: &mut Regs,
+    _receiver: GuestUSize,
+    _sel: &str,
+) {
     let (observer, sel_ptr, name_ptr, object) = (regs.x[2], regs.x[3], regs.x[4], regs.x[5]);
     let selector = crate::state(env).objc.sel_name(sel_ptr);
     let name = if name_ptr != 0 {
@@ -2211,16 +2317,13 @@ fn hm_notif_add_observer(env: &mut Environment, regs: &mut Regs, _receiver: Gues
     } else {
         None
     };
-    crate::state(env)
-        .objc
-        .notif_observers
-        .push(NotifObserver {
-            observer,
-            selector,
-            block: 0,
-            name,
-            object: if object != 0 { Some(object) } else { None },
-        });
+    crate::state(env).objc.notif_observers.push(NotifObserver {
+        observer,
+        selector,
+        block: 0,
+        name,
+        object: if object != 0 { Some(object) } else { None },
+    });
     regs.set_ret_int(0);
 }
 
@@ -2239,20 +2342,22 @@ fn hm_notif_add_observer_block(
         None
     };
     let token = crate::state(env).objc.alloc_object("NSObject");
-    crate::state(env)
-        .objc
-        .notif_observers
-        .push(NotifObserver {
-            observer: token,
-            selector: String::new(),
-            block,
-            name,
-            object: if object != 0 { Some(object) } else { None },
-        });
+    crate::state(env).objc.notif_observers.push(NotifObserver {
+        observer: token,
+        selector: String::new(),
+        block,
+        name,
+        object: if object != 0 { Some(object) } else { None },
+    });
     regs.set_ret_int(token);
 }
 
-fn hm_notif_remove_observer(env: &mut Environment, regs: &mut Regs, _receiver: GuestUSize, sel: &str) {
+fn hm_notif_remove_observer(
+    env: &mut Environment,
+    regs: &mut Regs,
+    _receiver: GuestUSize,
+    sel: &str,
+) {
     let observer = regs.x[2];
     let (name, object) = if sel.starts_with("removeObserver:name:object:") {
         let n = if regs.x[3] != 0 {
@@ -2260,7 +2365,14 @@ fn hm_notif_remove_observer(env: &mut Environment, regs: &mut Regs, _receiver: G
         } else {
             None
         };
-        (n, if regs.x[4] != 0 { Some(regs.x[4]) } else { None })
+        (
+            n,
+            if regs.x[4] != 0 {
+                Some(regs.x[4])
+            } else {
+                None
+            },
+        )
     } else {
         (None, None)
     };
@@ -2284,7 +2396,10 @@ fn hm_notif_post(env: &mut Environment, regs: &mut Regs, _receiver: GuestUSize, 
         return;
     }
     let name = if regs.x[2] != 0 {
-        crate::state(env).objc.read_nsstring(regs.x[2]).unwrap_or_default()
+        crate::state(env)
+            .objc
+            .read_nsstring(regs.x[2])
+            .unwrap_or_default()
     } else {
         String::new()
     };
@@ -2368,10 +2483,18 @@ fn hm_nsobject_class(env: &mut Environment, regs: &mut Regs, receiver: GuestUSiz
     s_object_getClass(env, regs);
 }
 
-fn hm_nsobject_is_kind_of_class(env: &mut Environment, regs: &mut Regs, receiver: GuestUSize, _sel: &str) {
+fn hm_nsobject_is_kind_of_class(
+    env: &mut Environment,
+    regs: &mut Regs,
+    receiver: GuestUSize,
+    _sel: &str,
+) {
     let (class, _) = resolve_receiver_class(env, receiver);
     let objc = &crate::state(env).objc;
-    let expected = objc.ptr_to_class.get(&regs.x[2]).map(|(name, _)| name.as_str());
+    let expected = objc
+        .ptr_to_class
+        .get(&regs.x[2])
+        .map(|(name, _)| name.as_str());
     let mut current = Some(class.as_str());
     for _ in 0..64 {
         let Some(name) = current else { break };
@@ -2379,7 +2502,10 @@ fn hm_nsobject_is_kind_of_class(env: &mut Environment, regs: &mut Regs, receiver
             regs.set_ret_bool(true);
             return;
         }
-        current = objc.classes.get(name).and_then(|cls| cls.superclass.as_deref());
+        current = objc
+            .classes
+            .get(name)
+            .and_then(|cls| cls.superclass.as_deref());
     }
     regs.set_ret_bool(false);
 }
@@ -2587,8 +2713,7 @@ fn hm_nsexception_raise_format(
     _receiver: GuestUSize,
     _sel: &str,
 ) {
-    let name = nsstring_or_cstring(env, regs.x[2])
-        .unwrap_or_else(|| "NSException".to_string());
+    let name = nsstring_or_cstring(env, regs.x[2]).unwrap_or_else(|| "NSException".to_string());
     let reason = format_guest_message(env, regs, regs.x[3], 0);
     log_warn!("[objc] guest raised {name}: {reason} (no unwinder; returning to the caller)");
     regs.set_ret_int(0);
@@ -2602,8 +2727,7 @@ fn hm_nsexception_raise_format_arguments(
     _receiver: GuestUSize,
     _sel: &str,
 ) {
-    let name = nsstring_or_cstring(env, regs.x[2])
-        .unwrap_or_else(|| "NSException".to_string());
+    let name = nsstring_or_cstring(env, regs.x[2]).unwrap_or_else(|| "NSException".to_string());
     let fmt = nsstring_or_cstring(env, regs.x[3]).unwrap_or_default();
     let mut va = i2d64_core::abi::VariadicArgs::from_pointer(regs.x[4]);
     let bytes = crate::libc::format_bytes(fmt.as_bytes(), &mut va);
@@ -2630,12 +2754,7 @@ fn hm_nsexception_exception_with_name(
 }
 
 /// `-[NSException raise]`: same one-way report as the class method.
-fn hm_nsexception_raise(
-    env: &mut Environment,
-    regs: &mut Regs,
-    receiver: GuestUSize,
-    _sel: &str,
-) {
+fn hm_nsexception_raise(env: &mut Environment, regs: &mut Regs, receiver: GuestUSize, _sel: &str) {
     let is_exception = crate::state(env)
         .objc
         .objects
@@ -2732,12 +2851,7 @@ fn hm_nsobject_perform_selector(
     }
 }
 
-fn hm_nsobject_kvc_get(
-    env: &mut Environment,
-    regs: &mut Regs,
-    receiver: GuestUSize,
-    _sel: &str,
-) {
+fn hm_nsobject_kvc_get(env: &mut Environment, regs: &mut Regs, receiver: GuestUSize, _sel: &str) {
     let key_ns = regs.x[2];
     let key = crate::state(env)
         .objc
@@ -2752,12 +2866,7 @@ fn hm_nsobject_kvc_get(
     regs.set_ret_int(val);
 }
 
-fn hm_nsobject_kvc_set(
-    env: &mut Environment,
-    regs: &mut Regs,
-    receiver: GuestUSize,
-    _sel: &str,
-) {
+fn hm_nsobject_kvc_set(env: &mut Environment, regs: &mut Regs, receiver: GuestUSize, _sel: &str) {
     let val = regs.x[2];
     let key_ns = regs.x[3];
     let key = crate::state(env)
@@ -2781,9 +2890,11 @@ fn property_has_backing_storage(
     // Objective-C instances are allocated on the guest heap. They are
     // tracked by ObjCState rather than the Mach-O/mmap memory index.
     env.memory.is_mapped(slot, 8)
-        || crate::state(env).objc.objects.get(&object).is_some_and(|entry| {
-            offset + 8 <= entry.allocation_size as GuestUSize
-        })
+        || crate::state(env)
+            .objc
+            .objects
+            .get(&object)
+            .is_some_and(|entry| offset + 8 <= entry.allocation_size as GuestUSize)
 }
 
 pub fn s_objc_getProperty(env: &mut Environment, regs: &mut Regs) {
@@ -3017,15 +3128,24 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
         ("class_getInstanceVariable", s_objc_destroyWeak),
         ("class_getClassVariable", s_objc_destroyWeak),
         ("class_getProperty", s_objc_destroyWeak),
-        ("class_getMethodImplementation", s_class_getMethodImplementation),
-        ("class_getMethodImplementation_stret", s_class_getMethodImplementation),
+        (
+            "class_getMethodImplementation",
+            s_class_getMethodImplementation,
+        ),
+        (
+            "class_getMethodImplementation_stret",
+            s_class_getMethodImplementation,
+        ),
         ("class_copyMethodList", s_objc_copyListEmpty),
         ("class_copyPropertyList", s_objc_copyListEmpty),
         ("class_copyIvarList", s_objc_copyListEmpty),
         ("class_copyProtocolList", s_objc_copyListEmpty),
         ("objc_copyClassList", s_objc_copyListEmpty),
         ("objc_getClassList", s_objc_destroyWeak),
-        ("method_exchangeImplementations", s_method_exchangeImplementations),
+        (
+            "method_exchangeImplementations",
+            s_method_exchangeImplementations,
+        ),
         ("method_getImplementation", s_method_getImplementation),
         ("method_setImplementation", s_method_setImplementation),
         ("method_getName", s_method_getName),
@@ -3055,7 +3175,10 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
         ("objc_autorelease", s_objc_autorelease),
         ("objc_autoreleaseReturnValue", s_objc_autorelease),
         ("objc_retainAutoreleasedReturnValue", s_objc_retain),
-        ("objc_unsafeClaimAutoreleasedReturnValue", s_objc_autorelease),
+        (
+            "objc_unsafeClaimAutoreleasedReturnValue",
+            s_objc_autorelease,
+        ),
         ("objc_retainAutorelease", s_objc_retain),
         ("objc_retainAutoreleaseReturnValue", s_objc_retain),
         ("objc_retainBlock", s_objc_retain),
@@ -3073,7 +3196,10 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
         ("objc_sync_exit", s_objc_sync_exit),
         ("objc_setAssociatedObject", s_objc_setAssociatedObject),
         ("objc_getAssociatedObject", s_objc_getAssociatedObject),
-        ("objc_removeAssociatedObjects", s_objc_removeAssociatedObjects),
+        (
+            "objc_removeAssociatedObjects",
+            s_objc_removeAssociatedObjects,
+        ),
         ("objc_enumerationMutation", s_objc_enumerationMutation),
         ("objc_exception_throw", s_objc_destroyWeak),
         ("objc_begin_catch", s_objc_opt_self),
@@ -3081,9 +3207,15 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
         ("objc_terminate", s_objc_destroyWeak),
         ("objc_setProperty", s_objc_setProperty),
         ("objc_setProperty_nonatomic", s_objc_setProperty_specialized),
-        ("objc_setProperty_nonatomic_copy", s_objc_setProperty_specialized),
+        (
+            "objc_setProperty_nonatomic_copy",
+            s_objc_setProperty_specialized,
+        ),
         ("objc_setProperty_atomic", s_objc_setProperty_specialized),
-        ("objc_setProperty_atomic_copy", s_objc_setProperty_specialized),
+        (
+            "objc_setProperty_atomic_copy",
+            s_objc_setProperty_specialized,
+        ),
         ("objc_getProperty", s_objc_getProperty),
         ("objc_copyStruct", s_objc_copyStruct),
         ("imp_implementationWithBlock", s_imp_implementationWithBlock),
@@ -3162,7 +3294,11 @@ pub fn init(env: &mut Environment) {
     objc.add_instance_method("NSObject", "init", MethodImp::Host(hm_nsobject_init));
     objc.add_instance_method("NSObject", "self", MethodImp::Host(hm_nsobject_self));
     objc.add_instance_method("NSObject", "class", MethodImp::Host(hm_nsobject_class));
-    objc.add_instance_method("NSObject", "isKindOfClass:", MethodImp::Host(hm_nsobject_is_kind_of_class));
+    objc.add_instance_method(
+        "NSObject",
+        "isKindOfClass:",
+        MethodImp::Host(hm_nsobject_is_kind_of_class),
+    );
     objc.add_instance_method("NSObject", "retain", MethodImp::Host(hm_nsobject_self));
     objc.add_instance_method("NSObject", "release", MethodImp::Host(hm_nsobject_self));
     objc.add_instance_method("NSObject", "autorelease", MethodImp::Host(hm_nsobject_self));
@@ -3198,11 +3334,19 @@ pub fn init(env: &mut Environment) {
         "exceptionWithName:reason:userInfo:",
         MethodImp::Host(hm_nsexception_exception_with_name),
     );
-    objc.add_instance_method("NSException", "raise", MethodImp::Host(hm_nsexception_raise));
+    objc.add_instance_method(
+        "NSException",
+        "raise",
+        MethodImp::Host(hm_nsexception_raise),
+    );
     for sel in ["name", "reason", "userInfo"] {
         objc.add_instance_method("NSException", sel, MethodImp::Host(hm_nsexception_property));
     }
-    objc.add_instance_method("NSObject", "isEqual:", MethodImp::Host(hm_nsobject_is_equal));
+    objc.add_instance_method(
+        "NSObject",
+        "isEqual:",
+        MethodImp::Host(hm_nsobject_is_equal),
+    );
     objc.add_instance_method("NSObject", "hash", MethodImp::Host(hm_nsobject_hash));
     objc.add_instance_method(
         "NSObject",
@@ -3220,14 +3364,42 @@ pub fn init(env: &mut Environment) {
         "performSelector:withObject:afterDelay:",
         "performSelector:withObject:afterDelay:inModes:",
     ] {
-        objc.add_instance_method("NSObject", sel, MethodImp::Host(hm_nsobject_perform_selector));
-        objc.add_class_method("NSObject", sel, MethodImp::Host(hm_nsobject_perform_selector));
+        objc.add_instance_method(
+            "NSObject",
+            sel,
+            MethodImp::Host(hm_nsobject_perform_selector),
+        );
+        objc.add_class_method(
+            "NSObject",
+            sel,
+            MethodImp::Host(hm_nsobject_perform_selector),
+        );
     }
-    objc.add_instance_method("NSObject", "valueForKey:", MethodImp::Host(hm_nsobject_kvc_get));
-    objc.add_instance_method("NSObject", "valueForKeyPath:", MethodImp::Host(hm_nsobject_kvc_get));
-    objc.add_instance_method("NSObject", "valueForUndefinedKey:", MethodImp::Host(hm_nsobject_kvc_get));
-    objc.add_instance_method("NSObject", "setValue:forKey:", MethodImp::Host(hm_nsobject_kvc_set));
-    objc.add_instance_method("NSObject", "setValue:forKeyPath:", MethodImp::Host(hm_nsobject_kvc_set));
+    objc.add_instance_method(
+        "NSObject",
+        "valueForKey:",
+        MethodImp::Host(hm_nsobject_kvc_get),
+    );
+    objc.add_instance_method(
+        "NSObject",
+        "valueForKeyPath:",
+        MethodImp::Host(hm_nsobject_kvc_get),
+    );
+    objc.add_instance_method(
+        "NSObject",
+        "valueForUndefinedKey:",
+        MethodImp::Host(hm_nsobject_kvc_get),
+    );
+    objc.add_instance_method(
+        "NSObject",
+        "setValue:forKey:",
+        MethodImp::Host(hm_nsobject_kvc_set),
+    );
+    objc.add_instance_method(
+        "NSObject",
+        "setValue:forKeyPath:",
+        MethodImp::Host(hm_nsobject_kvc_set),
+    );
     objc.add_class_method(
         "NSObject",
         "cancelPreviousPerformRequestsWithTarget:",
@@ -3315,7 +3487,10 @@ mod protocol_tests {
         let mut regs = Regs::new();
         regs.x[2] = protocol;
         hm_nsobject_conforms_to_protocol(&mut env, &mut regs, instance, "conformsToProtocol:");
-        assert_eq!(regs.x[0], 1, "FIRExperimentController conforms to FIRLibrary");
+        assert_eq!(
+            regs.x[0], 1,
+            "FIRExperimentController conforms to FIRLibrary"
+        );
 
         regs.x[2] = other;
         hm_nsobject_conforms_to_protocol(&mut env, &mut regs, instance, "conformsToProtocol:");
@@ -3365,7 +3540,12 @@ mod notif_tests {
     static SEEN_NAME_A: AtomicU32 = AtomicU32::new(0);
     static PINGED_B: AtomicU32 = AtomicU32::new(0);
 
-    fn ping_into(counter: &AtomicU32, seen: Option<&AtomicU32>, env: &mut Environment, regs: &Regs) {
+    fn ping_into(
+        counter: &AtomicU32,
+        seen: Option<&AtomicU32>,
+        env: &mut Environment,
+        regs: &Regs,
+    ) {
         let note = regs.x[2];
         let name = crate::state(env)
             .objc
@@ -3403,9 +3583,11 @@ mod notif_tests {
         SEEN_NAME_A.store(0, Ordering::SeqCst);
 
         // Observer target with a host "ping:" method.
-        crate::state(&mut env)
-            .objc
-            .add_instance_method("TestTarget", "ping:", MethodImp::Host(hm_test_ping_a));
+        crate::state(&mut env).objc.add_instance_method(
+            "TestTarget",
+            "ping:",
+            MethodImp::Host(hm_test_ping_a),
+        );
         let target = crate::state(&mut env).objc.alloc_object("TestTarget");
 
         // addObserver:selector:name:object: through the real handler.
@@ -3422,7 +3604,12 @@ mod notif_tests {
         assert_eq!(crate::state(&mut env).objc.notif_observers.len(), 1);
 
         // A different notification must NOT reach this observer.
-        post_local_notification(&mut env, "UIApplicationDidEnterBackgroundNotification", 0, 0);
+        post_local_notification(
+            &mut env,
+            "UIApplicationDidEnterBackgroundNotification",
+            0,
+            0,
+        );
         assert_eq!(PINGED_A.load(Ordering::SeqCst), 0);
 
         // The observed notification must.
@@ -3454,9 +3641,11 @@ mod notif_tests {
 
         // postNotificationName:object: through the handler drives observers.
         PINGED_B.store(0, Ordering::SeqCst);
-        crate::state(&mut env)
-            .objc
-            .add_instance_method("TestTarget", "ping:", MethodImp::Host(hm_test_ping_b));
+        crate::state(&mut env).objc.add_instance_method(
+            "TestTarget",
+            "ping:",
+            MethodImp::Host(hm_test_ping_b),
+        );
         let target = crate::state(&mut env).objc.alloc_object("TestTarget");
         let sel_ptr = crate::state(&mut env).objc.intern_sel("ping:");
         let mut regs = Regs::new();
@@ -3473,7 +3662,12 @@ mod notif_tests {
         regs.x[2] = name;
         regs.x[3] = 0;
         regs.x[4] = 0;
-        hm_notif_post(&mut env, &mut regs, center_a, "postNotificationName:object:");
+        hm_notif_post(
+            &mut env,
+            &mut regs,
+            center_a,
+            "postNotificationName:object:",
+        );
         assert_eq!(PINGED_B.load(Ordering::SeqCst), 1);
     }
 }

@@ -221,17 +221,15 @@ static TRACE_HLE_CALLS: std::sync::atomic::AtomicBool =
 pub fn init(config: Config) {
     let trace_hle_calls = config.trace_hle_calls;
     let trace_any = config.trace_hle_calls || config.trace_transitions;
-    let debug_any = config
-        .level
-        .map(|min| Level::Debug <= min)
-        .unwrap_or(false)
+    let debug_any = config.level.map(|min| Level::Debug <= min).unwrap_or(false)
         || !config.debug_modules.is_empty();
     let mut guard = LOGGER.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(existing) = guard.as_mut() {
         if config.log_file != existing.config.log_file {
-            existing.file = config.log_file.as_ref().and_then(|path| {
-                std::fs::File::create(path).ok()
-            });
+            existing.file = config
+                .log_file
+                .as_ref()
+                .and_then(|path| std::fs::File::create(path).ok());
         }
         existing.config = config;
     } else {
@@ -292,8 +290,15 @@ fn trace_is_noise(sym: &str) -> bool {
         return true;
     }
     const NOISE: &[&str] = &[
-        "malloc", "calloc", "_Znwm", "_ZdlPv", "_ZdaPv", "memset", "bzero",
-        "__cxa_atexit", "__shared_weak_count",
+        "malloc",
+        "calloc",
+        "_Znwm",
+        "_ZdlPv",
+        "_ZdaPv",
+        "memset",
+        "bzero",
+        "__cxa_atexit",
+        "__shared_weak_count",
     ];
     if NOISE.iter().any(|n| sym.contains(n)) {
         return true;
@@ -521,7 +526,10 @@ impl CrashReport {
                 // Zero callee-saved registers carry no information - skip
                 // them to keep the report readable (core regs always print).
                 if *value == 0
-                    && !matches!(name.as_str(), "x0" | "x1" | "x2" | "x3" | "fp" | "lr" | "sp")
+                    && !matches!(
+                        name.as_str(),
+                        "x0" | "x1" | "x2" | "x3" | "fp" | "lr" | "sp"
+                    )
                 {
                     continue;
                 }
@@ -535,15 +543,11 @@ impl CrashReport {
             }
         }
         if !self.auto_stubbed.is_empty() {
-            out.push_str(
-                "\nunimplemented symbols faked with return 0 (auto-stub):\n",
-            );
+            out.push_str("\nunimplemented symbols faked with return 0 (auto-stub):\n");
             for symbol in &self.auto_stubbed {
                 out.push_str(&format!("  {symbol}\n"));
             }
-            out.push_str(
-                "  (implement these in crates/i2d64-hle to remove them from this list)\n",
-            );
+            out.push_str("  (implement these in crates/i2d64-hle to remove them from this list)\n");
         }
         if !self.memory_map.is_empty() {
             out.push_str("\nmemory map:\n");

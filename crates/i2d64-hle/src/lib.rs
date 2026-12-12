@@ -33,16 +33,16 @@ use i2d64_core::env::Environment;
 use i2d64_core::mem::{ConstVoidPtr, GuestUSize, MutVoidPtr, MAX_C_STRING};
 use i2d64_core::memory::DARWIN_EINVAL;
 
+#[cfg(target_os = "android")]
+mod android_gles;
 pub mod availability;
-mod darwin_math;
 pub mod crypto;
+mod darwin_math;
 pub mod dispatch_pthread;
 pub mod extra_apis;
 pub mod foundation;
-pub mod libc;
 mod legacy_nib;
-#[cfg(target_os = "android")]
-mod android_gles;
+pub mod libc;
 pub mod metal_vk;
 pub mod objc;
 pub mod swift;
@@ -536,7 +536,9 @@ mod tests {
         assert_eq!(regs.x[0], 1);
 
         // Verify +[NSBundle bundleWithIdentifier:] returns mainBundle
-        let cls_bundle = state(&mut env).objc.ensure_class("NSBundle", Some("NSObject"));
+        let cls_bundle = state(&mut env)
+            .objc
+            .ensure_class("NSBundle", Some("NSObject"));
         let sel_bwi = state(&mut env).objc.intern_sel("bundleWithIdentifier:");
         let ident = state(&mut env).objc.alloc_nsstring("com.unity3d.framework");
         let mut regs = Regs::new();

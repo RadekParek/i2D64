@@ -294,8 +294,14 @@ mod tests {
         // SAFETY: backing is 32 writable bytes.
         unsafe {
             assert!(write_c_string(ptr.cast_void(), b"hello"));
-            assert_eq!(read_c_string(ptr.cast_const().cast_void(), 32).unwrap(), b"hello");
-            assert_eq!(read_string(ptr.cast_const().cast_void(), 32).unwrap(), "hello");
+            assert_eq!(
+                read_c_string(ptr.cast_const().cast_void(), 32).unwrap(),
+                b"hello"
+            );
+            assert_eq!(
+                read_string(ptr.cast_const().cast_void(), 32).unwrap(),
+                "hello"
+            );
             assert!(read_c_string(ConstVoidPtr::null(), 32).is_none());
         }
     }

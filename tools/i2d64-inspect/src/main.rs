@@ -97,27 +97,35 @@ fn print_macho(path: &Path, data: &[u8], show_all_symbols: bool) -> Result<(), S
     );
     println!(
         "swift:      {}",
-        if macho.looks_like_swift(slice) { "yes" } else { "no" }
+        if macho.looks_like_swift(slice) {
+            "yes"
+        } else {
+            "no"
+        }
     );
 
     let undef = macho.undefined_symbols(slice);
-    let shown = if show_all_symbols { undef.len() } else { undef.len().min(50) };
+    let shown = if show_all_symbols {
+        undef.len()
+    } else {
+        undef.len().min(50)
+    };
     println!("undefined symbols: {} (showing {shown})", undef.len());
     for sym in undef.iter().take(shown) {
         println!("  {} (lib {})", sym.name, sym.lib_ordinal);
     }
     if undef.len() > shown {
-        println!("  ... ({} more; pass --symbols to list all)", undef.len() - shown);
+        println!(
+            "  ... ({} more; pass --symbols to list all)",
+            undef.len() - shown
+        );
     }
     Ok(())
 }
 
 fn run(path: &Path, show_all_symbols: bool) -> Result<(), String> {
     if path.is_dir() {
-        let looks_like_app = path
-            .extension()
-            .map(|e| e == "app")
-            .unwrap_or(false)
+        let looks_like_app = path.extension().map(|e| e == "app").unwrap_or(false)
             || path.join("Info.plist").exists();
         if looks_like_app {
             let info = scan_app_dir(path).map_err(|e| format!("scan failed: {e}"))?;

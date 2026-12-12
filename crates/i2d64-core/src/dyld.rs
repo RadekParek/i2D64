@@ -302,10 +302,7 @@ pub fn is_hle_library(install_name: &str) -> bool {
     if HLE_LIBRARIES.contains(&base) {
         return true;
     }
-    if HLE_LIBRARIES
-        .iter()
-        .any(|lib| install_name.contains(lib))
-    {
+    if HLE_LIBRARIES.iter().any(|lib| install_name.contains(lib)) {
         return true;
     }
     // Swift runtime libraries are handled before this (clear error),
@@ -351,7 +348,9 @@ mod tests {
             "/System/Library/Frameworks/UIKit.framework/UIKit"
         ));
         assert!(is_hle_library("@rpath/Foundation.framework/Foundation"));
-        assert!(!is_hle_library("@rpath/UnityFramework.framework/UnityFramework"));
+        assert!(!is_hle_library(
+            "@rpath/UnityFramework.framework/UnityFramework"
+        ));
         assert!(!is_hle_library("/usr/lib/libswiftCore.dylib"));
         assert!(is_swift_library("@rpath/libswiftCore.dylib"));
     }

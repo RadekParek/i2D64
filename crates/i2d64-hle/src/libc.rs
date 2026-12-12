@@ -15,23 +15,26 @@
 //! (signal delivery, `ptrace`-style calls) the function returns the
 //! same errno a sandboxed iOS app would get.
 
-use crate::{fail, fail_ptr, guest_read, guest_strdup, guest_string, guest_write, guest_write_string, set_errno, state};
+use crate::{
+    fail, fail_ptr, guest_read, guest_strdup, guest_string, guest_write, guest_write_string,
+    set_errno, state,
+};
 use i2d64_core::abi::{set_patch_error, HostFn, Regs};
 use i2d64_core::env::Environment;
 use i2d64_core::mem::{GuestUSize, MutPtr};
 use i2d64_core::memory::{
-    guest_aligned_alloc, guest_calloc, guest_free, guest_malloc, guest_realloc,
-    translate_errno, DARWIN_EACCES, DARWIN_EBADF, DARWIN_EINTR, DARWIN_EINVAL, DARWIN_ENOENT, DARWIN_ENOSYS,
+    guest_aligned_alloc, guest_calloc, guest_free, guest_malloc, guest_realloc, translate_errno,
+    DARWIN_EACCES, DARWIN_EBADF, DARWIN_EINTR, DARWIN_EINVAL, DARWIN_ENOENT, DARWIN_ENOSYS,
 };
 use i2d64_log::{log_error, log_info, log_once, log_warn};
 use std::collections::HashMap;
 use std::ffi::CString;
 
-#[path = "network.rs"]
-mod network;
 #[cfg(any(target_os = "android", target_os = "linux"))]
 #[path = "kqueue.rs"]
 mod kqueue;
+#[path = "network.rs"]
+mod network;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
@@ -127,9 +130,18 @@ impl StdioFile {
         let mut txt = String::new();
         for b in self.sample.iter().take(32) {
             hex.push_str(&format!("{:02x}", b));
-            txt.push(if b.is_ascii_graphic() || *b == b' ' { *b as char } else { '.' });
+            txt.push(if b.is_ascii_graphic() || *b == b' ' {
+                *b as char
+            } else {
+                '.'
+            });
         }
-        format!(", head[{}] = '{}' ({})", self.sample.len().min(32), txt, hex)
+        format!(
+            ", head[{}] = '{}' ({})",
+            self.sample.len().min(32),
+            txt,
+            hex
+        )
     }
 
     fn new(guest_fd: i32) -> StdioFile {
@@ -304,7 +316,12 @@ impl LibcState {
 
     /// Resolve a guest path to a host path under the sandbox.
     pub fn resolve_path(&self, sandbox: &Path, guest_path: &str) -> PathBuf {
-        resolve_guest_path_with_bundle(sandbox, &self.cwd_guest, guest_path, self.bundle_path.as_deref())
+        resolve_guest_path_with_bundle(
+            sandbox,
+            &self.cwd_guest,
+            guest_path,
+            self.bundle_path.as_deref(),
+        )
     }
 
     /// Rebuild the guest `environ` array from env_vars.
@@ -373,12 +390,7 @@ fn find_case_insensitive_in_dir(base: &Path, rel: &str) -> Option<PathBuf> {
         let mut matched = None;
         if let Ok(rd) = std::fs::read_dir(&cur) {
             for entry in rd.flatten() {
-                if entry
-                    .file_name()
-                    .to_string_lossy()
-                    .to_ascii_lowercase()
-                    == target_lower
-                {
+                if entry.file_name().to_string_lossy().to_ascii_lowercase() == target_lower {
                     matched = Some(entry.path());
                     break;
                 }
@@ -427,7 +439,10 @@ pub fn resolve_guest_path(sandbox: &Path, guest_cwd: &str, guest_path: &str) -> 
 }
 
 fn resolve_guest_path_with_bundle(
-    sandbox: &Path, guest_cwd: &str, guest_path: &str, bundle: Option<&Path>,
+    sandbox: &Path,
+    guest_cwd: &str,
+    guest_path: &str,
+    bundle: Option<&Path>,
 ) -> PathBuf {
     let gp = Path::new(guest_path);
     if let Some(bundle) = bundle {
@@ -606,9 +621,12 @@ fn host_errno_darwin() -> i32 {
 /// Layout verified against Darwin headers (see project notes).
 fn write_darwin_stat(dst: GuestUSize, md: &std::fs::Metadata) {
     let mut buf = [0u8; 144];
-    let put16 = |buf: &mut [u8], off: usize, v: u16| buf[off..off + 2].copy_from_slice(&v.to_le_bytes());
-    let put32 = |buf: &mut [u8], off: usize, v: u32| buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
-    let put64 = |buf: &mut [u8], off: usize, v: u64| buf[off..off + 8].copy_from_slice(&v.to_le_bytes());
+    let put16 =
+        |buf: &mut [u8], off: usize, v: u16| buf[off..off + 2].copy_from_slice(&v.to_le_bytes());
+    let put32 =
+        |buf: &mut [u8], off: usize, v: u32| buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    let put64 =
+        |buf: &mut [u8], off: usize, v: u64| buf[off..off + 8].copy_from_slice(&v.to_le_bytes());
     put32(&mut buf, 0, md.dev() as u32);
     put16(&mut buf, 4, md.mode() as u16);
     put16(&mut buf, 6, md.nlink() as u16);
@@ -671,7 +689,7 @@ pub struct TmParts {
     pub min: i32,
     pub hour: i32,
     pub mday: i32,
-    pub mon: i32, // 0-based
+    pub mon: i32,  // 0-based
     pub year: i32, // years since 1900
     pub wday: i32,
     pub yday: i32,
@@ -695,7 +713,20 @@ fn tm_from_unix(secs: i64, offset_secs: i64, isdst: i32) -> TmParts {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = if m <= 2 { y + 1 } else { y };
     let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
-    let mdays = [31, if leap { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    let mdays = [
+        31,
+        if leap { 29 } else { 28 },
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ];
     let mut yday = d as i32 - 1;
     for i in 0..(m as usize - 1) {
         yday += mdays[i];
@@ -783,7 +814,10 @@ fn now_unix() -> (i64, i64) {
         Ok(d) => (d.as_secs() as i64, d.subsec_nanos() as i64),
         Err(e) => {
             let d = e.duration();
-            (-(d.as_secs() as i64) - 1, 1_000_000_000 - d.subsec_nanos() as i64)
+            (
+                -(d.as_secs() as i64) - 1,
+                1_000_000_000 - d.subsec_nanos() as i64,
+            )
         }
     }
 }
@@ -844,7 +878,10 @@ fn checked_memory_op(env: &mut Environment, regs: &mut Regs, operation: &str, fu
     let len = regs.arg_int(2);
     let capacity = regs.arg_int(3);
     if len > capacity {
-        env.stop_with_report(&format!("{operation}: {len} bytes exceed destination capacity {capacity}"), regs);
+        env.stop_with_report(
+            &format!("{operation}: {len} bytes exceed destination capacity {capacity}"),
+            regs,
+        );
     }
     func(env, regs);
 }
@@ -936,7 +973,11 @@ fn s_strncpy_chk(env: &mut Environment, regs: &mut Regs) {
 }
 
 fn s_memset(_env: &mut Environment, regs: &mut Regs) {
-    let (dst, val, n) = (regs.arg_int(0), regs.arg_int(1) as u8, regs.arg_int(2) as usize);
+    let (dst, val, n) = (
+        regs.arg_int(0),
+        regs.arg_int(1) as u8,
+        regs.arg_int(2) as usize,
+    );
     if dst != 0 && n > 0 {
         // SAFETY: memset contract.
         unsafe { std::ptr::write_bytes(dst as *mut u8, val, n) };
@@ -945,7 +986,11 @@ fn s_memset(_env: &mut Environment, regs: &mut Regs) {
 }
 
 fn s_memchr(_env: &mut Environment, regs: &mut Regs) {
-    let (ptr, val, n) = (regs.arg_int(0), regs.arg_int(1) as u8, regs.arg_int(2) as usize);
+    let (ptr, val, n) = (
+        regs.arg_int(0),
+        regs.arg_int(1) as u8,
+        regs.arg_int(2) as usize,
+    );
     let found = if n != 0 && i2d64_core::mem::is_valid_guest_ptr(ptr) {
         // SAFETY: the caller provides n readable bytes.
         unsafe { libc::memchr(ptr as *const libc::c_void, val.into(), n) as GuestUSize }
@@ -1026,12 +1071,18 @@ fn s_strncmp(_env: &mut Environment, regs: &mut Regs) {
     let a = read_cstr_arg(regs, 0).unwrap_or_default();
     let b = read_cstr_arg(regs, 1).unwrap_or_default();
     let n = regs.arg_int(2) as usize;
-    regs.set_ret_i32(c_str_cmp(&a.as_bytes()[..a.len().min(n)], &b.as_bytes()[..b.len().min(n)]));
+    regs.set_ret_i32(c_str_cmp(
+        &a.as_bytes()[..a.len().min(n)],
+        &b.as_bytes()[..b.len().min(n)],
+    ));
 }
 
 fn c_str_cmp(a: &[u8], b: &[u8]) -> i32 {
     for i in 0..a.len().max(b.len()) {
-        let (x, y) = (a.get(i).copied().unwrap_or(0), b.get(i).copied().unwrap_or(0));
+        let (x, y) = (
+            a.get(i).copied().unwrap_or(0),
+            b.get(i).copied().unwrap_or(0),
+        );
         if x != y {
             return x as i32 - y as i32;
         }
@@ -1043,8 +1094,12 @@ fn c_str_cmp(a: &[u8], b: &[u8]) -> i32 {
 }
 
 fn s_strcasecmp(_env: &mut Environment, regs: &mut Regs) {
-    let a = read_cstr_arg(regs, 0).unwrap_or_default().to_ascii_lowercase();
-    let b = read_cstr_arg(regs, 1).unwrap_or_default().to_ascii_lowercase();
+    let a = read_cstr_arg(regs, 0)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let b = read_cstr_arg(regs, 1)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
     regs.set_ret_i32(c_str_cmp(a.as_bytes(), b.as_bytes()));
 }
 
@@ -1146,7 +1201,10 @@ fn s_strtok_r(env: &mut Environment, regs: &mut Regs) {
     let tok_addr = start_addr + tok_start as u64;
     // SAFETY: saveptr cell; token NUL is written at the delimiter.
     unsafe {
-        crate::guest_write_u64(save_ptr, start_addr + i as u64 + if i < bytes.len() { 1 } else { 0 });
+        crate::guest_write_u64(
+            save_ptr,
+            start_addr + i as u64 + if i < bytes.len() { 1 } else { 0 },
+        );
         if i < bytes.len() {
             crate::guest_write(start_addr + i as u64, &[0]);
         }
@@ -1174,7 +1232,10 @@ fn s_strerror_r(env: &mut Environment, regs: &mut Regs) {
     if bytes.len() + 1 > n {
         if n > 0 {
             // SAFETY: caller buffer of n bytes.
-            unsafe { guest_write(buf, &bytes[..n - 1]); guest_write(buf + (n - 1) as u64, &[0]) };
+            unsafe {
+                guest_write(buf, &bytes[..n - 1]);
+                guest_write(buf + (n - 1) as u64, &[0])
+            };
         }
         set_errno(env, DERANGE);
         regs.set_ret_i64(-1);
@@ -1542,7 +1603,8 @@ fn parse_long(text: &str, base: u32, bits: u32) -> (i128, usize, bool) {
     }
     let mut radix = base;
     if radix == 0 {
-        if i + 1 < bytes.len() && bytes[i] == b'0' && (bytes[i + 1] == b'x' || bytes[i + 1] == b'X') {
+        if i + 1 < bytes.len() && bytes[i] == b'0' && (bytes[i + 1] == b'x' || bytes[i + 1] == b'X')
+        {
             radix = 16;
             i += 2;
         } else if i < bytes.len() && bytes[i] == b'0' {
@@ -1550,7 +1612,11 @@ fn parse_long(text: &str, base: u32, bits: u32) -> (i128, usize, bool) {
         } else {
             radix = 10;
         }
-    } else if radix == 16 && i + 1 < bytes.len() && bytes[i] == b'0' && (bytes[i + 1] == b'x' || bytes[i + 1] == b'X') {
+    } else if radix == 16
+        && i + 1 < bytes.len()
+        && bytes[i] == b'0'
+        && (bytes[i + 1] == b'x' || bytes[i + 1] == b'X')
+    {
         i += 2;
     }
     if !(2..=36).contains(&radix) {
@@ -2027,15 +2093,44 @@ impl BsdRand {
         let mut state = [0i32; 32];
         state[0] = 3; // TYPE_3
         state[1..32].copy_from_slice(&[
-            -1726662223, 379960547, 1735697613, 1040273694, 1313901226,
-            1627687941, -179304937, -2073333483, 1780058412, -1989503057,
-            -615974602, 344556628, 939512070, -1249116260, 1507946756,
-            -812545463, 154635395, 1388815473, -1926676823, 525320961,
-            -1009028674, 968117788, -123449607, 1284210865, 435012392,
-            -2017506339, -911064859, -370259173, 1132637927, 1398500161,
+            -1726662223,
+            379960547,
+            1735697613,
+            1040273694,
+            1313901226,
+            1627687941,
+            -179304937,
+            -2073333483,
+            1780058412,
+            -1989503057,
+            -615974602,
+            344556628,
+            939512070,
+            -1249116260,
+            1507946756,
+            -812545463,
+            154635395,
+            1388815473,
+            -1926676823,
+            525320961,
+            -1009028674,
+            968117788,
+            -123449607,
+            1284210865,
+            435012392,
+            -2017506339,
+            -911064859,
+            -370259173,
+            1132637927,
+            1398500161,
             -205601318,
         ]);
-        Self { state, fptr: 1 + RAND_SEP, rptr: 1, guest_buf: 0 }
+        Self {
+            state,
+            fptr: 1 + RAND_SEP,
+            rptr: 1,
+            guest_buf: 0,
+        }
     }
 
     fn step(&mut self) -> i32 {
@@ -2278,7 +2373,10 @@ fn s_abort(env: &mut Environment, regs: &mut Regs) {
     // leftover argument registers hold the assertion text / operands
     // (MC 1.17.0: x1 = static format string, x22 = pid). Dump whatever
     // x0..x3 point at so the report states what actually failed.
-    for (i, v) in [regs.x[0], regs.x[1], regs.x[2], regs.x[3]].iter().enumerate() {
+    for (i, v) in [regs.x[0], regs.x[1], regs.x[2], regs.x[3]]
+        .iter()
+        .enumerate()
+    {
         if let Some(s) = probe_guest_cstr(*v) {
             log_error!("abort arg x{i} = {v:#x}: \"{s}\"");
         } else if *v != 0 {
@@ -2391,7 +2489,11 @@ fn s_system(env: &mut Environment, regs: &mut Regs) {
         }
         Err(_) => {
             // Try the Android shell location.
-            match std::process::Command::new("/system/bin/sh").arg("-c").arg(&cmd).status() {
+            match std::process::Command::new("/system/bin/sh")
+                .arg("-c")
+                .arg(&cmd)
+                .status()
+            {
                 Ok(status) => {
                     let code = status.code().unwrap_or(1);
                     regs.set_ret_i64(((code & 0xff) << 8) as i64);
@@ -2542,7 +2644,11 @@ fn s_clock_gettime_nsec_np(_env: &mut Environment, regs: &mut Regs) {
     // SAFETY: host clock_gettime.
     let (sec, nsec) = unsafe {
         let mut ts: libc::timespec = std::mem::zeroed();
-        let host_clk = if clk == 0 { libc::CLOCK_REALTIME } else { libc::CLOCK_MONOTONIC };
+        let host_clk = if clk == 0 {
+            libc::CLOCK_REALTIME
+        } else {
+            libc::CLOCK_MONOTONIC
+        };
         if libc::clock_gettime(host_clk, &mut ts) != 0 {
             regs.set_ret_int(0);
             return;
@@ -2600,7 +2706,11 @@ fn s_localtime_r(env: &mut Environment, regs: &mut Regs) {
 fn s_localtime(env: &mut Environment, regs: &mut Regs) {
     // localtime(time_t*) — pointer argument, static result.
     let t_ptr = regs.arg_int(0);
-    let t = if t_ptr == 0 { 0 } else { unsafe { crate::guest_read_u64(t_ptr) as i64 } };
+    let t = if t_ptr == 0 {
+        0
+    } else {
+        unsafe { crate::guest_read_u64(t_ptr) as i64 }
+    };
     let offset = state(env).libc.tz_offset_secs;
     let tm = tm_from_unix(t, offset, -1);
     let buf = static_tm_buffer();
@@ -2623,7 +2733,11 @@ fn s_gmtime_r(env: &mut Environment, regs: &mut Regs) {
 }
 fn s_gmtime(env: &mut Environment, regs: &mut Regs) {
     let t_ptr = regs.arg_int(0);
-    let t = if t_ptr == 0 { 0 } else { unsafe { crate::guest_read_u64(t_ptr) as i64 } };
+    let t = if t_ptr == 0 {
+        0
+    } else {
+        unsafe { crate::guest_read_u64(t_ptr) as i64 }
+    };
     let tm = tm_from_unix(t, 0, 0);
     let buf = static_tm_buffer();
     write_tm(buf, &tm, static_zone_string());
@@ -2644,14 +2758,30 @@ fn s_difftime(_env: &mut Environment, regs: &mut Regs) {
 }
 
 const MONTHS_FULL: [&str; 12] = [
-    "January", "February", "March", "April", "May", "June", "July", "August", "September",
-    "October", "November", "December",
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
 ];
 const MONTHS_ABBR: [&str; 12] = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
 ];
 const DAYS_FULL: [&str; 7] = [
-    "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday",
+    "Sunday",
+    "Monday",
+    "Tuesday",
+    "Wednesday",
+    "Thursday",
+    "Friday",
+    "Saturday",
 ];
 const DAYS_ABBR: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 
@@ -2752,7 +2882,12 @@ fn format_tm(fmt: &str, tm: &TmParts, tz_name: &str, gmtoff: i64) -> String {
                 let t = unix_from_tm(tm, gmtoff);
                 out.push_str(&t.to_string());
             }
-            'F' => out.push_str(&format!("{}-{:02}-{:02}", tm.year + 1900, tm.mon + 1, tm.mday)),
+            'F' => out.push_str(&format!(
+                "{}-{:02}-{:02}",
+                tm.year + 1900,
+                tm.mon + 1,
+                tm.mday
+            )),
             'T' => out.push_str(&format!("{:02}:{:02}:{:02}", tm.hour, tm.min, tm.sec)),
             'R' => out.push_str(&format!("{:02}:{:02}", tm.hour, tm.min)),
             'r' => {
@@ -2765,14 +2900,7 @@ fn format_tm(fmt: &str, tm: &TmParts, tz_name: &str, gmtoff: i64) -> String {
                     if tm.hour < 12 { "AM" } else { "PM" }
                 ));
             }
-            'c' => {
-                out.push_str(&format_tm(
-                    "%a %b %e %H:%M:%S %Y",
-                    tm,
-                    tz_name,
-                    gmtoff,
-                ))
-            }
+            'c' => out.push_str(&format_tm("%a %b %e %H:%M:%S %Y", tm, tz_name, gmtoff)),
             'x' => out.push_str(&format_tm("%m/%d/%y", tm, tz_name, gmtoff)),
             'X' => out.push_str(&format_tm("%H:%M:%S", tm, tz_name, gmtoff)),
             'D' => out.push_str(&format_tm("%m/%d/%y", tm, tz_name, gmtoff)),
@@ -2874,7 +3002,11 @@ fn s_sleep(env: &mut Environment, regs: &mut Regs) {
 fn s_usleep(env: &mut Environment, regs: &mut Regs) {
     let microseconds = regs.arg_u32(0);
     let error = sleep_unlocked(env, || unsafe {
-        if libc::usleep(microseconds) == 0 { 0 } else { host_errno_darwin() }
+        if libc::usleep(microseconds) == 0 {
+            0
+        } else {
+            host_errno_darwin()
+        }
     });
     if error != 0 {
         fail(env, regs, error);
@@ -2900,7 +3032,11 @@ fn s_nanosleep(env: &mut Environment, regs: &mut Regs) {
     };
     let mut rem: libc::timespec = unsafe { std::mem::zeroed() };
     let error = sleep_unlocked(env, || unsafe {
-        if libc::nanosleep(&duration, &mut rem) == 0 { 0 } else { host_errno_darwin() }
+        if libc::nanosleep(&duration, &mut rem) == 0 {
+            0
+        } else {
+            host_errno_darwin()
+        }
     });
     if error != 0 {
         if error == DARWIN_EINTR && remaining != 0 {
@@ -3096,7 +3232,12 @@ fn flush_stdio_file(st: &mut LibcState, file_ptr: GuestUSize) -> Result<(), i32>
             Some(&h) => h,
             None => return Err(DARWIN_EBADF),
         };
-        (host_fd, f.guest_fd, f.append, std::mem::take(&mut f.write_buf))
+        (
+            host_fd,
+            f.guest_fd,
+            f.append,
+            std::mem::take(&mut f.write_buf),
+        )
     };
     if guest_fd == 2 {
         log_guest_stderr(&data);
@@ -3309,12 +3450,24 @@ fn s_fopen(env: &mut Environment, regs: &mut Regs) {
 }
 
 /// Register an opened host file as a guest stdio FILE object.
-fn finish_fopen(env: &mut Environment, regs: &mut Regs, file: std::fs::File, mode: &OpenMode, path: &str) {
+fn finish_fopen(
+    env: &mut Environment,
+    regs: &mut Regs,
+    file: std::fs::File,
+    mode: &OpenMode,
+    path: &str,
+) {
     let host_fd = file.into_raw_fd();
     let s = state(env);
     let guest_fd = s.libc.alloc_guest_fd(host_fd);
-    let file_ptr =
-        make_stdio_file(&mut s.libc, guest_fd, mode.readable, mode.writable, mode.append, path);
+    let file_ptr = make_stdio_file(
+        &mut s.libc,
+        guest_fd,
+        mode.readable,
+        mode.writable,
+        mode.append,
+        path,
+    );
     if file_ptr == 0 {
         host_close_fd(host_fd);
         s.libc.remove_guest_fd(guest_fd);
@@ -3451,7 +3604,8 @@ fn s_fread(env: &mut Environment, regs: &mut Regs) {
     if let Some(f) = s.libc.stdio_files.get_mut(&file_ptr) {
         f.bytes_read += n as u64;
         if f.sample.len() < 400 && i2d64_log::debug_enabled(module_path!()) {
-            f.sample.extend_from_slice(&data[..n.min(400 - f.sample.len())]);
+            f.sample
+                .extend_from_slice(&data[..n.min(400 - f.sample.len())]);
         }
     }
     // SAFETY: fread contract (dst holds size*nmemb bytes).
@@ -3482,7 +3636,8 @@ fn s_fwrite(env: &mut Environment, regs: &mut Regs) {
     if let Some(f) = s.libc.stdio_files.get_mut(&file_ptr) {
         f.bytes_written += n as u64;
         if f.sample.len() < 400 && i2d64_log::debug_enabled(module_path!()) {
-            f.sample.extend_from_slice(&data[..n.min(400 - f.sample.len())]);
+            f.sample
+                .extend_from_slice(&data[..n.min(400 - f.sample.len())]);
         }
     }
     regs.set_ret_int((n / size.max(1)) as u64);
@@ -3543,7 +3698,12 @@ fn s_gets(env: &mut Environment, regs: &mut Regs) {
         }
     }
     if out.is_empty() {
-        let eof = s.libc.stdio_files.get(&stdin).map(|f| f.eof).unwrap_or(false);
+        let eof = s
+            .libc
+            .stdio_files
+            .get(&stdin)
+            .map(|f| f.eof)
+            .unwrap_or(false);
         if eof {
             regs.set_ret_int(0);
             return;
@@ -3614,7 +3774,12 @@ fn s_fgetc(env: &mut Environment, regs: &mut Regs) {
     match stdio_getc_byte(&mut s.libc, file_ptr) {
         Some(b) => regs.set_ret_int(b as u64),
         None => {
-            let is_err = s.libc.stdio_files.get(&file_ptr).map(|f| f.error).unwrap_or(false);
+            let is_err = s
+                .libc
+                .stdio_files
+                .get(&file_ptr)
+                .map(|f| f.error)
+                .unwrap_or(false);
             if is_err {
                 fail(env, regs, DEIO);
             } else {
@@ -3651,14 +3816,24 @@ fn s_ungetc(env: &mut Environment, regs: &mut Regs) {
 fn s_feof(env: &mut Environment, regs: &mut Regs) {
     let file_ptr = regs.arg_int(0);
     let s = state(env);
-    let v = s.libc.stdio_files.get(&file_ptr).map(|f| f.eof).unwrap_or(false);
+    let v = s
+        .libc
+        .stdio_files
+        .get(&file_ptr)
+        .map(|f| f.eof)
+        .unwrap_or(false);
     regs.set_ret_i64(if v { 1 } else { 0 });
 }
 
 fn s_ferror(env: &mut Environment, regs: &mut Regs) {
     let file_ptr = regs.arg_int(0);
     let s = state(env);
-    let v = s.libc.stdio_files.get(&file_ptr).map(|f| f.error).unwrap_or(false);
+    let v = s
+        .libc
+        .stdio_files
+        .get(&file_ptr)
+        .map(|f| f.error)
+        .unwrap_or(false);
     regs.set_ret_i64(if v { 1 } else { 0 });
 }
 
@@ -3792,8 +3967,14 @@ fn s_fdopen(env: &mut Environment, regs: &mut Regs) {
         fail_ptr(env, regs, DARWIN_EBADF);
         return;
     }
-    let file_ptr = make_stdio_file(&mut s.libc, guest_fd, mode.readable, mode.writable, mode.append,
-        &format!("<fdopen:{guest_fd}>"));
+    let file_ptr = make_stdio_file(
+        &mut s.libc,
+        guest_fd,
+        mode.readable,
+        mode.writable,
+        mode.append,
+        &format!("<fdopen:{guest_fd}>"),
+    );
     if file_ptr == 0 {
         fail_ptr(env, regs, DENOMEM);
         return;
@@ -4223,7 +4404,11 @@ fn fmt_hex_float(spec: &FmtSpec, conv: u8, v: f64) -> Vec<u8> {
         .map(|i| digit(((frac >> (48 - 4 * i)) & 0xf) as u32))
         .collect();
     let mut lead: u8 = if exp_bits == 0 { b'0' } else { b'1' };
-    let mut exp2: i32 = if exp_bits == 0 { -1022 } else { exp_bits - 1023 };
+    let mut exp2: i32 = if exp_bits == 0 {
+        -1022
+    } else {
+        exp_bits - 1023
+    };
     match spec.prec {
         None => {
             while frac_digits.last() == Some(&b'0') {
@@ -4237,8 +4422,7 @@ fn fmt_hex_float(spec: &FmtSpec, conv: u8, v: f64) -> Vec<u8> {
                 let rest_nonzero = frac_digits[p + 1..].iter().any(|d| *d != b'0');
                 let last_kept = if p == 0 { lead } else { frac_digits[p - 1] };
                 let round_up = first_dropped > 8
-                    || (first_dropped == 8
-                        && (rest_nonzero || hex_digit_val(last_kept) % 2 == 1));
+                    || (first_dropped == 8 && (rest_nonzero || hex_digit_val(last_kept) % 2 == 1));
                 frac_digits.truncate(p);
                 if round_up {
                     let mut idx = frac_digits.len();
@@ -4608,14 +4792,23 @@ fn s_snprintf(env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_i64(out.len() as i64);
 }
 
-fn checked_format(env: &mut Environment, regs: &mut Regs, operation: &str, bounded: bool, va_list: bool) {
+fn checked_format(
+    env: &mut Environment,
+    regs: &mut Regs,
+    operation: &str,
+    bounded: bool,
+    va_list: bool,
+) {
     // *_sprintf_chk(dst, flag, capacity, format, ...)
     // *_snprintf_chk(dst, limit, flag, capacity, format, ...)
     let capacity_slot = 2 + usize::from(bounded);
     let capacity = regs.arg_int(capacity_slot) as usize;
     let limit = bounded.then(|| regs.arg_int(1) as usize);
     if limit.is_some_and(|size| size > capacity) {
-        env.stop_with_report(&format!("{operation}: size limit exceeds destination capacity {capacity}"), regs);
+        env.stop_with_report(
+            &format!("{operation}: size limit exceeds destination capacity {capacity}"),
+            regs,
+        );
     }
     let format_slot = capacity_slot + 1;
     let fmt = read_cstr_arg(regs, format_slot).unwrap_or_default();
@@ -4626,7 +4819,10 @@ fn checked_format(env: &mut Environment, regs: &mut Regs, operation: &str, bound
     };
     let out = format_bytes(fmt.as_bytes(), &mut args);
     if limit.is_none() && out.len() >= capacity {
-        env.stop_with_report(&format!("{operation}: formatted output exceeds destination capacity {capacity}"), regs);
+        env.stop_with_report(
+            &format!("{operation}: formatted output exceeds destination capacity {capacity}"),
+            regs,
+        );
     }
     if limit != Some(0) {
         let bytes = limit.map_or(out.len(), |size| out.len().min(size - 1));
@@ -4751,8 +4947,14 @@ fn s_vdprintf(env: &mut Environment, regs: &mut Regs) {
 // ---- scanf ----------------------------------------------------------------------------
 
 enum ScanSource {
-    Memory { data: Vec<u8>, pos: usize },
-    File { file_ptr: GuestUSize, peeked: Option<u8> },
+    Memory {
+        data: Vec<u8>,
+        pos: usize,
+    },
+    File {
+        file_ptr: GuestUSize,
+        peeked: Option<u8>,
+    },
 }
 
 struct Scanner {
@@ -4941,7 +5143,12 @@ fn scan_float_token(
 
 /// Run one scanf conversion scan. Returns assignments made, or -1 on
 /// input failure before the first assignment (EOF semantics).
-fn do_scan(fmt: &[u8], scanner: &mut Scanner, env: &mut Environment, args: &mut VariadicArgs) -> i32 {
+fn do_scan(
+    fmt: &[u8],
+    scanner: &mut Scanner,
+    env: &mut Environment,
+    args: &mut VariadicArgs,
+) -> i32 {
     let mut assigned: i32 = 0;
     let input_failure = |assigned: i32| -> i32 {
         if assigned == 0 {
@@ -5199,7 +5406,9 @@ fn do_scan(fmt: &[u8], scanner: &mut Scanner, env: &mut Environment, args: &mut 
 
 fn memory_scanner(text_ptr: GuestUSize) -> Scanner {
     // SAFETY: NUL-terminated scanf input string.
-    let data = unsafe { guest_string(text_ptr) }.unwrap_or_default().into_bytes();
+    let data = unsafe { guest_string(text_ptr) }
+        .unwrap_or_default()
+        .into_bytes();
     Scanner {
         src: ScanSource::Memory { data, pos: 0 },
         consumed: 0,
@@ -5293,8 +5502,6 @@ const DO_DIRECTORY: i32 = 0x0010_0000;
 const DO_CLOEXEC: i32 = 0x0100_0000;
 const DO_EXEC: i32 = 0x4000_0000;
 
-
-
 fn resolve_guest(env: &mut Environment, path: &str) -> PathBuf {
     let sandbox = env.sandbox_root.clone();
     state(env).libc.resolve_path(&sandbox, path)
@@ -5339,7 +5546,13 @@ fn metadata_for_host_fd(host_fd: i32) -> Option<std::fs::Metadata> {
     f.metadata().ok()
 }
 
-fn open_guest_path(env: &mut Environment, regs: &mut Regs, guest_path: &str, flags: i32, mode: u32) {
+fn open_guest_path(
+    env: &mut Environment,
+    regs: &mut Regs,
+    guest_path: &str,
+    flags: i32,
+    mode: u32,
+) {
     use std::os::unix::fs::OpenOptionsExt;
     use std::os::unix::io::IntoRawFd;
     let host_path = if matches!(guest_path, "/dev/urandom" | "/dev/random")
@@ -5480,7 +5693,12 @@ fn s_pread(env: &mut Environment, regs: &mut Regs) {
     };
     // SAFETY: the kernel validates the guest buffer and file offset.
     let result = unsafe {
-        libc::pread(fd, regs.x[1] as *mut _, regs.x[2] as usize, regs.arg_i64(3) as libc::off_t)
+        libc::pread(
+            fd,
+            regs.x[1] as *mut _,
+            regs.x[2] as usize,
+            regs.arg_i64(3) as libc::off_t,
+        )
     };
     if result < 0 {
         fail(env, regs, host_errno_darwin());
@@ -6171,13 +6389,10 @@ fn s_opendir(env: &mut Environment, regs: &mut Regs) {
                 return;
             }
             let addr = ptr.to_bits();
-            state(env).libc.dir_streams.insert(
-                addr,
-                Box::new(DirStream {
-                    entries,
-                    pos: 0,
-                }),
-            );
+            state(env)
+                .libc
+                .dir_streams
+                .insert(addr, Box::new(DirStream { entries, pos: 0 }));
             regs.set_ret_int(addr);
         }
         Err(e) => fail_ptr(env, regs, translate_errno(e.raw_os_error().unwrap_or(5))),
@@ -6199,13 +6414,10 @@ fn s_fdopendir(env: &mut Environment, regs: &mut Regs) {
                 return;
             }
             let addr = ptr.to_bits();
-            state(env).libc.dir_streams.insert(
-                addr,
-                Box::new(DirStream {
-                    entries,
-                    pos: 0,
-                }),
-            );
+            state(env)
+                .libc
+                .dir_streams
+                .insert(addr, Box::new(DirStream { entries, pos: 0 }));
             regs.set_ret_int(addr);
         }
         Err(e) => fail_ptr(env, regs, translate_errno(e.raw_os_error().unwrap_or(5))),
@@ -6340,7 +6552,8 @@ fn s_scandir(env: &mut Environment, regs: &mut Regs) {
     // Sort the pointer array with the guest comparator (it receives
     // pointers to the array elements, i.e. char**).
     if compar != 0 && n > 1 {
-        let mut elem_addrs: Vec<GuestUSize> = (0..n).map(|i| arr_addr + (i as GuestUSize) * 8).collect();
+        let mut elem_addrs: Vec<GuestUSize> =
+            (0..n).map(|i| arr_addr + (i as GuestUSize) * 8).collect();
         // Write initial pointers first so the comparator can read them.
         let bytes: Vec<u8> = ptrs.iter().flat_map(|p| p.to_le_bytes()).collect();
         // SAFETY: arr is n*8+8 bytes.
@@ -6695,10 +6908,11 @@ fn s_setlocale(_env: &mut Environment, regs: &mut Regs) {
     let category = regs.arg_i32(0);
     let locale = regs.x[1];
     let supported = (0..=6).contains(&category)
-        && (locale == 0 || matches!(
-            unsafe { guest_string(locale) }.as_deref(),
-            Some("" | "C" | "POSIX")
-        ));
+        && (locale == 0
+            || matches!(
+                unsafe { guest_string(locale) }.as_deref(),
+                Some("" | "C" | "POSIX")
+            ));
     // The libc++ character facets and Darwin ctype tables use the C locale.
     regs.set_ret_int(if supported { c"C".as_ptr() as u64 } else { 0 });
 }
@@ -6741,14 +6955,25 @@ fn s_newlocale(env: &mut Environment, regs: &mut Regs) {
 
     let mut host_mask = 0;
     for (bit, category) in [
-        libc::LC_COLLATE_MASK, libc::LC_CTYPE_MASK, libc::LC_MONETARY_MASK,
-        libc::LC_NUMERIC_MASK, libc::LC_TIME_MASK, libc::LC_MESSAGES_MASK,
-    ].into_iter().enumerate() {
+        libc::LC_COLLATE_MASK,
+        libc::LC_CTYPE_MASK,
+        libc::LC_MONETARY_MASK,
+        libc::LC_NUMERIC_MASK,
+        libc::LC_TIME_MASK,
+        libc::LC_MESSAGES_MASK,
+    ]
+    .into_iter()
+    .enumerate()
+    {
         if darwin_mask & (1 << bit) != 0 {
             host_mask |= category;
         }
     }
-    let handle = if base == 0 { guest_malloc(8).to_bits() } else { base };
+    let handle = if base == 0 {
+        guest_malloc(8).to_bits()
+    } else {
+        base
+    };
     if handle == 0 {
         fail_ptr(env, regs, DENOMEM);
         return;
@@ -6957,24 +7182,26 @@ fn s_getdtablesize(_env: &mut Environment, regs: &mut Regs) {
 }
 
 fn host_ncpu() -> u64 {
-    std::thread::available_parallelism().map(|n| n.get() as u64).unwrap_or(4)
+    std::thread::available_parallelism()
+        .map(|n| n.get() as u64)
+        .unwrap_or(4)
 }
 
 fn s_sysconf(env: &mut Environment, regs: &mut Regs) {
     // Darwin _SC_* numbers (unistd.h).
     let name = regs.arg_int(0);
     let v: Option<i64> = match name {
-        1 => Some(1_048_576),                     // _SC_ARG_MAX
-        3 => Some(100),                           // _SC_CLK_TCK
-        5 => Some(1024),                          // _SC_OPEN_MAX
+        1 => Some(1_048_576), // _SC_ARG_MAX
+        3 => Some(100),       // _SC_CLK_TCK
+        5 => Some(1024),      // _SC_OPEN_MAX
         // Darwin (not Linux!) unistd.h numbering: _SC_PAGESIZE is 29 with
         // 30 as the legacy _SC_PAGE_SIZE alias, and the page-count queries
         // live at 200/201 — NOT 59/60. Wrong constants answered EINVAL to
         // every memory-size probe and aborted allocators that require one.
-        29 | 30 => Some(16_384),                  // _SC_PAGESIZE (arm64 iOS)
-        57 | 58 => Some(host_ncpu() as i64),      // _SC_NPROCESSORS_CONF/ONLN
-        200 | 59 => Some((12u64 * 1024 * 1024 * 1024 / 16384) as i64), // _SC_PHYS_PAGES
-        201 | 60 => Some((6u64 * 1024 * 1024 * 1024 / 16384) as i64),  // _SC_AVPHYS_PAGES
+        29 | 30 => Some(16_384),             // _SC_PAGESIZE (arm64 iOS)
+        57 | 58 => Some(host_ncpu() as i64), // _SC_NPROCESSORS_CONF/ONLN
+        200 | 59 => Some((sysctl_memsize(env) / 16384) as i64), // _SC_PHYS_PAGES
+        201 | 60 => Some((sysctl_memsize(env) / 2 / 16384) as i64), // _SC_AVPHYS_PAGES
         _ => None,
     };
     match v {
@@ -7083,7 +7310,11 @@ fn s_ioctl(env: &mut Environment, regs: &mut Regs) {
                 fail(env, regs, host_errno_darwin());
                 return;
             }
-            let newfl = if on { fl | libc::O_NONBLOCK } else { fl & !libc::O_NONBLOCK };
+            let newfl = if on {
+                fl | libc::O_NONBLOCK
+            } else {
+                fl & !libc::O_NONBLOCK
+            };
             // SAFETY: host_fd is ours.
             let r = unsafe { libc::fcntl(host_fd, libc::F_SETFL, newfl) };
             if r < 0 {
@@ -7222,9 +7453,21 @@ fn s_select(env: &mut Environment, regs: &mut Regs) {
     } else {
         std::ptr::null_mut()
     };
-    let rp: *mut libc::fd_set = if readfds != 0 { &mut host_r } else { std::ptr::null_mut() };
-    let wp: *mut libc::fd_set = if writefds != 0 { &mut host_w } else { std::ptr::null_mut() };
-    let ep: *mut libc::fd_set = if exceptfds != 0 { &mut host_e } else { std::ptr::null_mut() };
+    let rp: *mut libc::fd_set = if readfds != 0 {
+        &mut host_r
+    } else {
+        std::ptr::null_mut()
+    };
+    let wp: *mut libc::fd_set = if writefds != 0 {
+        &mut host_w
+    } else {
+        std::ptr::null_mut()
+    };
+    let ep: *mut libc::fd_set = if exceptfds != 0 {
+        &mut host_e
+    } else {
+        std::ptr::null_mut()
+    };
     let r = unsafe { libc::select(maxhost, rp, wp, ep, tv_ptr) };
     if r < 0 {
         fail(env, regs, host_errno_darwin());
@@ -7291,7 +7534,11 @@ fn s_poll(env: &mut Environment, regs: &mut Regs) {
     }
     let r = unsafe {
         libc::poll(
-            if nfds > 0 { pfds.as_mut_ptr() } else { std::ptr::null_mut() },
+            if nfds > 0 {
+                pfds.as_mut_ptr()
+            } else {
+                std::ptr::null_mut()
+            },
             nfds as libc::nfds_t,
             timeout,
         )
@@ -7326,7 +7573,13 @@ fn s_uname(env: &mut Environment, regs: &mut Regs) {
     let release = sysctl_darwin_release(env);
     let version = sysctl_darwin_version(env).replace('\0', "");
     let machine = env.settings.device_model().model_identifier.to_string();
-    let fields = ["Darwin".to_string(), "localhost".to_string(), release, version, machine];
+    let fields = [
+        "Darwin".to_string(),
+        "localhost".to_string(),
+        release,
+        version,
+        machine,
+    ];
     for (i, f) in fields.iter().enumerate() {
         let base = buf + (i as GuestUSize) * 256;
         // SAFETY: guest utsname buffer per contract.
@@ -7340,10 +7593,15 @@ fn s_uname(env: &mut Environment, regs: &mut Regs) {
 fn read_guest_timevals(ptr: GuestUSize) -> [libc::timeval; 2] {
     // SAFETY: guest timeval[2] per contract.
     let bytes = unsafe { guest_read(ptr, 32) };
-    let mut out = [libc::timeval { tv_sec: 0, tv_usec: 0 }; 2];
+    let mut out = [libc::timeval {
+        tv_sec: 0,
+        tv_usec: 0,
+    }; 2];
     for i in 0..2 {
-        out[i].tv_sec = i64::from_le_bytes(bytes[i * 16..i * 16 + 8].try_into().unwrap()) as libc::time_t;
-        out[i].tv_usec = i64::from_le_bytes(bytes[i * 16 + 8..i * 16 + 16].try_into().unwrap()) as libc::suseconds_t;
+        out[i].tv_sec =
+            i64::from_le_bytes(bytes[i * 16..i * 16 + 8].try_into().unwrap()) as libc::time_t;
+        out[i].tv_usec = i64::from_le_bytes(bytes[i * 16 + 8..i * 16 + 16].try_into().unwrap())
+            as libc::suseconds_t;
     }
     out
 }
@@ -7382,7 +7640,10 @@ fn s_utime(env: &mut Environment, regs: &mut Regs) {
     let r = if times != 0 {
         // struct utimbuf { time_t actime, modtime } (two i64 seconds).
         let bytes = unsafe { guest_read(times, 16) };
-        let mut tv = [libc::timeval { tv_sec: 0, tv_usec: 0 }; 2];
+        let mut tv = [libc::timeval {
+            tv_sec: 0,
+            tv_usec: 0,
+        }; 2];
         tv[0].tv_sec = i64::from_le_bytes(bytes[0..8].try_into().unwrap()) as libc::time_t;
         tv[1].tv_sec = i64::from_le_bytes(bytes[8..16].try_into().unwrap()) as libc::time_t;
         unsafe { libc::utimes(c.as_ptr(), tv.as_ptr()) }
@@ -7408,14 +7669,23 @@ fn s_utimensat(env: &mut Environment, regs: &mut Regs) {
     let host_path = resolve_guest(env, &guest_path);
     let c = host_cstring(&host_path);
     // Translate AT_SYMLINK_NOFOLLOW (Darwin 0x200 -> Linux 0x100).
-    let host_flags = if flags & 0x200 != 0 { libc::AT_SYMLINK_NOFOLLOW } else { 0 };
+    let host_flags = if flags & 0x200 != 0 {
+        libc::AT_SYMLINK_NOFOLLOW
+    } else {
+        0
+    };
     // SAFETY: c valid; ts valid or null (null = now).
     let r = if times != 0 {
         let bytes = unsafe { guest_read(times, 32) };
-        let mut ts = [libc::timespec { tv_sec: 0, tv_nsec: 0 }; 2];
+        let mut ts = [libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        }; 2];
         for i in 0..2 {
-            ts[i].tv_sec = i64::from_le_bytes(bytes[i * 16..i * 16 + 8].try_into().unwrap()) as libc::time_t;
-            ts[i].tv_nsec = i64::from_le_bytes(bytes[i * 16 + 8..i * 16 + 16].try_into().unwrap()) as libc::c_long;
+            ts[i].tv_sec =
+                i64::from_le_bytes(bytes[i * 16..i * 16 + 8].try_into().unwrap()) as libc::time_t;
+            ts[i].tv_nsec = i64::from_le_bytes(bytes[i * 16 + 8..i * 16 + 16].try_into().unwrap())
+                as libc::c_long;
         }
         unsafe { libc::utimensat(libc::AT_FDCWD, c.as_ptr(), ts.as_ptr(), host_flags) }
     } else {
@@ -7438,10 +7708,15 @@ fn s_futimens(env: &mut Environment, regs: &mut Regs) {
     // SAFETY: host_fd ours; ts valid or null.
     let r = if times != 0 {
         let bytes = unsafe { guest_read(times, 32) };
-        let mut ts = [libc::timespec { tv_sec: 0, tv_nsec: 0 }; 2];
+        let mut ts = [libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        }; 2];
         for i in 0..2 {
-            ts[i].tv_sec = i64::from_le_bytes(bytes[i * 16..i * 16 + 8].try_into().unwrap()) as libc::time_t;
-            ts[i].tv_nsec = i64::from_le_bytes(bytes[i * 16 + 8..i * 16 + 16].try_into().unwrap()) as libc::c_long;
+            ts[i].tv_sec =
+                i64::from_le_bytes(bytes[i * 16..i * 16 + 8].try_into().unwrap()) as libc::time_t;
+            ts[i].tv_nsec = i64::from_le_bytes(bytes[i * 16 + 8..i * 16 + 16].try_into().unwrap())
+                as libc::c_long;
         }
         unsafe { libc::futimens(host_fd, ts.as_ptr()) }
     } else {
@@ -7462,7 +7737,10 @@ fn s_futimes(env: &mut Environment, regs: &mut Regs) {
         return;
     };
     // Convert timeval[2] to timespec[2] for futimens.
-    let mut ts = [libc::timespec { tv_sec: 0, tv_nsec: 0 }; 2];
+    let mut ts = [libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    }; 2];
     let tsp: *const libc::timespec = if times != 0 {
         let tv = read_guest_timevals(times);
         for i in 0..2 {
@@ -7701,7 +7979,16 @@ fn getopt_run(
                                     getopt_error(env, &format!("{prog}: option '--{name_part}' doesn't allow an argument\n"));
                                 }
                                 st.optopt = 0;
-                                getopt_finish(env, regs, &st, if silent_errors { ':' as i64 } else { '?' as i64 });
+                                getopt_finish(
+                                    env,
+                                    regs,
+                                    &st,
+                                    if silent_errors {
+                                        ':' as i64
+                                    } else {
+                                        '?' as i64
+                                    },
+                                );
                             } else {
                                 st.optarg = value_ptr(0);
                                 finish_long(env, regs, &st);
@@ -7713,16 +8000,31 @@ fn getopt_run(
                                 let off = (elem.len() - v.len()) as GuestUSize;
                                 st.optarg = argv[idx] + off;
                                 finish_long(env, regs, &st);
-                            } else if (st.optind as usize) < elems.len() && (idx + 1) < elems.len() {
+                            } else if (st.optind as usize) < elems.len() && (idx + 1) < elems.len()
+                            {
                                 st.optarg = argv[idx + 1];
                                 st.optind += 1;
                                 finish_long(env, regs, &st);
                             } else {
                                 if st.opterr != 0 && !silent_errors {
-                                    getopt_error(env, &format!("{prog}: option '--{name_part}' requires an argument\n"));
+                                    getopt_error(
+                                        env,
+                                        &format!(
+                                            "{prog}: option '--{name_part}' requires an argument\n"
+                                        ),
+                                    );
                                 }
                                 st.optopt = val;
-                                getopt_finish(env, regs, &st, if silent_errors { ':' as i64 } else { '?' as i64 });
+                                getopt_finish(
+                                    env,
+                                    regs,
+                                    &st,
+                                    if silent_errors {
+                                        ':' as i64
+                                    } else {
+                                        '?' as i64
+                                    },
+                                );
                             }
                         }
                         _ => {
@@ -7744,9 +8046,15 @@ fn getopt_run(
                     } else {
                         if st.opterr != 0 && !silent_errors {
                             if ambiguous {
-                                getopt_error(env, &format!("{prog}: option '--{name_part}' is ambiguous\n"));
+                                getopt_error(
+                                    env,
+                                    &format!("{prog}: option '--{name_part}' is ambiguous\n"),
+                                );
                             } else {
-                                getopt_error(env, &format!("{prog}: illegal option -- {name_part}\n"));
+                                getopt_error(
+                                    env,
+                                    &format!("{prog}: illegal option -- {name_part}\n"),
+                                );
                             }
                         }
                         st.optopt = 0;
@@ -7844,11 +8152,23 @@ fn getopt_run(
             } else {
                 st.optopt = c as i32;
                 if st.opterr != 0 && !silent_errors {
-                    getopt_error(env, &format!("{prog}: option requires an argument -- {c}\n"));
+                    getopt_error(
+                        env,
+                        &format!("{prog}: option requires an argument -- {c}\n"),
+                    );
                 }
                 st.optind += 1;
                 st.optpos = 1;
-                getopt_finish(env, regs, &st, if silent_errors { ':' as i64 } else { '?' as i64 });
+                getopt_finish(
+                    env,
+                    regs,
+                    &st,
+                    if silent_errors {
+                        ':' as i64
+                    } else {
+                        '?' as i64
+                    },
+                );
             }
             return;
         } else {
@@ -7876,7 +8196,16 @@ fn s_getopt_long(env: &mut Environment, regs: &mut Regs) {
     let optstring = read_cstr_arg(regs, 2).unwrap_or_default();
     let longopts = regs.arg_int(3);
     let longindex = regs.arg_int(4);
-    getopt_run(env, regs, argc, argv_ptr, &optstring, Some(longopts), longindex, false);
+    getopt_run(
+        env,
+        regs,
+        argc,
+        argv_ptr,
+        &optstring,
+        Some(longopts),
+        longindex,
+        false,
+    );
 }
 
 fn s_getopt_long_only(env: &mut Environment, regs: &mut Regs) {
@@ -7885,7 +8214,16 @@ fn s_getopt_long_only(env: &mut Environment, regs: &mut Regs) {
     let optstring = read_cstr_arg(regs, 2).unwrap_or_default();
     let longopts = regs.arg_int(3);
     let longindex = regs.arg_int(4);
-    getopt_run(env, regs, argc, argv_ptr, &optstring, Some(longopts), longindex, true);
+    getopt_run(
+        env,
+        regs,
+        argc,
+        argv_ptr,
+        &optstring,
+        Some(longopts),
+        longindex,
+        true,
+    );
 }
 
 // =====================================================================
@@ -7901,7 +8239,12 @@ const SIG_IGN: GuestUSize = 1;
 const SIG_DFL: GuestUSize = 0;
 
 fn signal_handler_of(env: &mut Environment, sig: i32) -> GuestUSize {
-    state(env).libc.signal_handlers.get(&sig).copied().unwrap_or(SIG_DFL)
+    state(env)
+        .libc
+        .signal_handlers
+        .get(&sig)
+        .copied()
+        .unwrap_or(SIG_DFL)
 }
 
 /// Shared kill()/raise() semantics for a signal targeting ourselves.
@@ -8064,9 +8407,9 @@ fn s_sigprocmask(env: &mut Environment, regs: &mut Regs) {
     if set != 0 {
         let new_mask = unsafe { crate::guest_read_u32(set) };
         s.libc.signal_mask = match how {
-            0 => new_mask,                    // SIG_BLOCK
-            1 => old & !new_mask,             // SIG_UNBLOCK
-            2 => new_mask,                    // SIG_SETMASK
+            0 => new_mask,        // SIG_BLOCK
+            1 => old & !new_mask, // SIG_UNBLOCK
+            2 => new_mask,        // SIG_SETMASK
             _ => {
                 regs.set_ret_i64(-1);
                 set_errno(env, DARWIN_EINVAL);
@@ -8235,7 +8578,11 @@ fn board_id(model: &str) -> &'static str {
 // (os build + kernel banner now derive from the emulated iOS version)
 const SYSCTL_OSTYPE: &[u8] = b"Darwin\0";
 
-const SYSCTL_MEMSIZE: u64 = 12 * 1024 * 1024 * 1024;
+/// RAM ceiling in bytes the guest may size pools to: the configured
+/// [i2d64_core::settings::Settings::ram_limit_mb].
+fn sysctl_memsize(env: &Environment) -> u64 {
+    env.settings.ram_limit_mb as u64 * 1024 * 1024
+}
 const SYSCTL_PAGE_SIZE: i32 = 16384;
 
 /// Compute the value bytes for a sysctl mib, or None for ENOENT.
@@ -8245,13 +8592,13 @@ fn sysctl_lookup(env: &mut Environment, mib: &[i32]) -> Option<Vec<u8>> {
     let ncpu = host_ncpu() as i32;
     let mut out: Vec<u8> = Vec::new();
     match mib {
-        [1, 1] => out.extend_from_slice(SYSCTL_OSTYPE),          // KERN_OSTYPE
+        [1, 1] => out.extend_from_slice(SYSCTL_OSTYPE), // KERN_OSTYPE
         [1, 2] => out.extend_from_slice(sysctl_darwin_release(env).as_bytes()), // KERN_OSRELEASE
         [1, 2, 0] => out.extend_from_slice(sysctl_darwin_release(env).as_bytes()),
-        [1, 3] => out.extend_from_slice(&0i32.to_le_bytes()),    // KERN_OSREV
+        [1, 3] => out.extend_from_slice(&0i32.to_le_bytes()), // KERN_OSREV
         [1, 4] => out.extend_from_slice(sysctl_darwin_version(env).as_bytes()), // KERN_VERSION
         [1, 8] => out.extend_from_slice(&1_048_576i32.to_le_bytes()), // KERN_ARGMAX
-        [1, 10] => out.extend_from_slice(b"localhost\0"),        // KERN_HOSTNAME
+        [1, 10] => out.extend_from_slice(b"localhost\0"),     // KERN_HOSTNAME
         [1, 14, ..] => {
             // CTL_KERN (1), KERN_PROC (14): struct kinfo_proc, 648 bytes on
             // LP64 Darwin. Layout verified field-by-field against XNU
@@ -8276,16 +8623,16 @@ fn sysctl_lookup(env: &mut Environment, mib: &[i32]) -> Option<Vec<u8>> {
                 .unwrap_or(1_730_000_000);
             // --- extern_proc ---
             kp[0..8].copy_from_slice(&now.to_le_bytes()); // p_starttime.tv_sec
-            // p_flag: P_LP64 (0x4); P_TRACED (0x800) must stay clear.
+                                                          // p_flag: P_LP64 (0x4); P_TRACED (0x800) must stay clear.
             kp[32..36].copy_from_slice(&0x0000_0004u32.to_le_bytes());
             kp[36] = 2; // p_stat = SRUN
             kp[40..44].copy_from_slice(&GUEST_PID.to_le_bytes()); // p_pid
             kp[240] = 47; // p_priority (PRI_USER)
             kp[241] = 47; // p_usrpri
-            // p_comm = basename of the exec'd binary (set at exec, NOT
-            // changed by setprogname) - engines compare it against the
-            // dyld image name. MC saw comm='Minecraft' (the bundle name
-            // the game set via setprogname) vs the binary 'minecraftpe'.
+                          // p_comm = basename of the exec'd binary (set at exec, NOT
+                          // changed by setprogname) - engines compare it against the
+                          // dyld image name. MC saw comm='Minecraft' (the bundle name
+                          // the game set via setprogname) vs the binary 'minecraftpe'.
             let exec_name = env
                 .images
                 .iter()
@@ -8302,23 +8649,23 @@ fn sysctl_lookup(env: &mut Environment, mib: &[i32]) -> Option<Vec<u8>> {
             let comm = prog.as_bytes();
             let take = comm.len().min(16);
             kp[243..243 + take].copy_from_slice(&comm[..take]); // p_comm[17]
-            // --- eproc ---
-            // Stable opaque kernel pointers: checks test for non-NULL.
+                                                                // --- eproc ---
+                                                                // Stable opaque kernel pointers: checks test for non-NULL.
             kp[296..304].copy_from_slice(&0x0000_0002_0000_0001u64.to_le_bytes()); // e_paddr
             kp[304..312].copy_from_slice(&0x0000_0002_0000_0002u64.to_le_bytes()); // e_sess
-            // _pcred
+                                                                                   // _pcred
             kp[384..392].copy_from_slice(&0x0000_0002_0000_0003u64.to_le_bytes()); // pc_ucred
             kp[392..396].copy_from_slice(&GUEST_UID.to_le_bytes()); // p_ruid
             kp[396..400].copy_from_slice(&GUEST_UID.to_le_bytes()); // p_svuid
             kp[400..404].copy_from_slice(&GUEST_GID.to_le_bytes()); // p_rgid
             kp[404..408].copy_from_slice(&GUEST_GID.to_le_bytes()); // p_svgid
             kp[408..412].copy_from_slice(&1i32.to_le_bytes()); // p_refcnt
-            // _ucred
+                                                               // _ucred
             kp[416..420].copy_from_slice(&1i32.to_le_bytes()); // cr_ref
             kp[420..424].copy_from_slice(&GUEST_UID.to_le_bytes()); // cr_uid
             kp[424..426].copy_from_slice(&1i16.to_le_bytes()); // cr_ngroups
             kp[428..432].copy_from_slice(&GUEST_GID.to_le_bytes()); // cr_groups[0]
-            // eproc tail
+                                                                    // eproc tail
             kp[560..564].copy_from_slice(&1i32.to_le_bytes()); // e_ppid = getppid()
             kp[564..568].copy_from_slice(&GUEST_PID.to_le_bytes()); // e_pgid = getpgrp()
             kp[568..570].copy_from_slice(&0i16.to_le_bytes()); // e_jobc
@@ -8336,12 +8683,12 @@ fn sysctl_lookup(env: &mut Environment, mib: &[i32]) -> Option<Vec<u8>> {
             );
             out.extend_from_slice(&kp);
         }
-        [1, 5] => out.extend_from_slice(&100_000i32.to_le_bytes()),   // KERN_MAXVNODES
-        [1, 6] => out.extend_from_slice(&2048i32.to_le_bytes()),      // KERN_MAXPROC
-        [1, 7] => out.extend_from_slice(&10_240i32.to_le_bytes()),    // KERN_MAXFILES
-        [1, 12] => out.extend_from_slice(&100i32.to_le_bytes()),      // KERN_CLOCKRATE (Hz)
-        [1, 17] => out.extend_from_slice(&200112i32.to_le_bytes()),   // KERN_POSIX1
-        [1, 18] => out.extend_from_slice(&1i32.to_le_bytes()),   // KERN_NGROUPS
+        [1, 5] => out.extend_from_slice(&100_000i32.to_le_bytes()), // KERN_MAXVNODES
+        [1, 6] => out.extend_from_slice(&2048i32.to_le_bytes()),    // KERN_MAXPROC
+        [1, 7] => out.extend_from_slice(&10_240i32.to_le_bytes()),  // KERN_MAXFILES
+        [1, 12] => out.extend_from_slice(&100i32.to_le_bytes()),    // KERN_CLOCKRATE (Hz)
+        [1, 17] => out.extend_from_slice(&200112i32.to_le_bytes()), // KERN_POSIX1
+        [1, 18] => out.extend_from_slice(&1i32.to_le_bytes()),      // KERN_NGROUPS
         [1, 21] => {
             // KERN_BOOTTIME: timeval one day ago.
             let now = SystemTime::now()
@@ -8373,7 +8720,7 @@ fn sysctl_lookup(env: &mut Environment, mib: &[i32]) -> Option<Vec<u8>> {
             out.extend_from_slice(prog.as_bytes());
             out.push(0);
         }
-        [1, 65] => out.extend_from_slice(sysctl_os_build(env).as_bytes()),   // KERN_OSVERSION
+        [1, 65] => out.extend_from_slice(sysctl_os_build(env).as_bytes()), // KERN_OSVERSION
         [4, 17, ..] => {
             // CTL_NET (4), PF_ROUTE (17), 0, AF_LINK (18), NET_RT_IFLIST (3), if_index
             // Used by `-[ADCDevice collectMACAddress:]` in AdColony / AngryBirdsStarWarsII
@@ -8412,24 +8759,24 @@ fn sysctl_lookup(env: &mut Environment, mib: &[i32]) -> Option<Vec<u8>> {
             out.push(0);
         }
         [6, 2] => out.extend_from_slice(board_id(model).as_bytes()), // HW_MODEL (board config)
-        [6, 3] => out.extend_from_slice(&ncpu.to_le_bytes()),    // HW_NCPU
+        [6, 3] => out.extend_from_slice(&ncpu.to_le_bytes()),        // HW_NCPU
         [6, 4] => out.extend_from_slice(&0x1234_5678i32.to_le_bytes()), // HW_BYTEORDER
-        [6, 5] => out.extend_from_slice(&i32::MAX.to_le_bytes()), // HW_PHYSMEM
-        [6, 6] => out.extend_from_slice(&(SYSCTL_MEMSIZE / 2).to_le_bytes()), // HW_USERMEM
+        [6, 5] => out.extend_from_slice(&i32::MAX.to_le_bytes()),    // HW_PHYSMEM
+        [6, 6] => out.extend_from_slice(&(sysctl_memsize(env) / 2).to_le_bytes()), // HW_USERMEM
         [6, 7] => out.extend_from_slice(&SYSCTL_PAGE_SIZE.to_le_bytes()), // HW_PAGESIZE
-        [6, 12] => out.extend_from_slice(b"arm64\0"),            // HW_MACHINE_ARCH
+        [6, 12] => out.extend_from_slice(b"arm64\0"),                // HW_MACHINE_ARCH
         [6, 15] => out.extend_from_slice(&3_400_000_000i64.to_le_bytes()), // HW_CPU_FREQ
-        [6, 16] => out.extend_from_slice(&128i32.to_le_bytes()), // HW_CACHELINE
-        [6, 17] => out.extend_from_slice(&32_768i64.to_le_bytes()), // HW_L1ICACHESIZE
-        [6, 18] => out.extend_from_slice(&48_128i64.to_le_bytes()), // HW_L1DCACHESIZE
+        [6, 16] => out.extend_from_slice(&128i32.to_le_bytes()),     // HW_CACHELINE
+        [6, 17] => out.extend_from_slice(&32_768i64.to_le_bytes()),  // HW_L1ICACHESIZE
+        [6, 18] => out.extend_from_slice(&48_128i64.to_le_bytes()),  // HW_L1DCACHESIZE
         [6, 20] => out.extend_from_slice(&(16 * 1024 * 1024i64).to_le_bytes()), // HW_L2CACHESIZE
-        [6, 24] => out.extend_from_slice(&SYSCTL_MEMSIZE.to_le_bytes()), // HW_MEMSIZE
-        [6, 25] => out.extend_from_slice(&ncpu.to_le_bytes()),   // HW_AVAILCPU
+        [6, 24] => out.extend_from_slice(&sysctl_memsize(env).to_le_bytes()), // HW_MEMSIZE
+        [6, 25] => out.extend_from_slice(&ncpu.to_le_bytes()),       // HW_AVAILCPU
         [6, 26] | [6, 27] => {
             out.extend_from_slice(model.as_bytes());
             out.push(0);
         } // HW_TARGET / HW_PRODUCT
-        [8, 2] => out.extend_from_slice(&255i32.to_le_bytes()),  // USER_BC_BASE_MAX
+        [8, 2] => out.extend_from_slice(&255i32.to_le_bytes()),      // USER_BC_BASE_MAX
         _ => return None,
     }
     Some(out)
@@ -8437,7 +8784,13 @@ fn sysctl_lookup(env: &mut Environment, mib: &[i32]) -> Option<Vec<u8>> {
 
 /// Copy sysctl value bytes to the guest oldp/oldlenp out-params
 /// following Darwin semantics (size query when oldp is NULL).
-fn sysctl_deliver(env: &mut Environment, regs: &mut Regs, oldp: GuestUSize, oldlenp: GuestUSize, value: &[u8]) {
+fn sysctl_deliver(
+    env: &mut Environment,
+    regs: &mut Regs,
+    oldp: GuestUSize,
+    oldlenp: GuestUSize,
+    value: &[u8],
+) {
     let needed = value.len() as u64;
     if oldlenp != 0 {
         let avail = unsafe { crate::guest_read_u64(oldlenp) };
@@ -8635,7 +8988,7 @@ fn jmp_save(env: &mut Environment, regs: &mut Regs) {
     put(&mut data, 88, regs.guest_lr); // lr
     put(&mut data, 96, regs.sp); // sp
     put(&mut data, 104, regs.guest_lr); // pc = return address
-    // SAFETY: guest jmp_buf of JMP_BUF_SIZE bytes per contract.
+                                        // SAFETY: guest jmp_buf of JMP_BUF_SIZE bytes per contract.
     unsafe { guest_write(buf, &data) };
     regs.set_ret_i64(0);
     let _ = env;
@@ -8901,7 +9254,9 @@ fn s_madvise(env: &mut Environment, regs: &mut Regs) {
             return;
         }
     };
-    if len == 0 || unsafe { libc::madvise(address as *mut libc::c_void, len as usize, host_advice) } == 0 {
+    if len == 0
+        || unsafe { libc::madvise(address as *mut libc::c_void, len as usize, host_advice) } == 0
+    {
         regs.set_ret_i32(0);
     } else {
         fail(env, regs, host_errno_darwin());
@@ -8984,10 +9339,15 @@ fn s_getsectiondata(env: &mut Environment, regs: &mut Regs) {
     let segment = unsafe { guest_string(regs.arg_int(1)) };
     let section = unsafe { guest_string(regs.arg_int(2)) };
     let section_info = segment.zip(section).and_then(|(segment, section)| {
-        let image = env.images.iter().find(|image| image.runtime_base == header)?;
+        let image = env
+            .images
+            .iter()
+            .find(|image| image.runtime_base == header)?;
         let info = image.macho.section(&segment, &section)?;
         let address = info.addr.wrapping_add(image.slide as GuestUSize);
-        env.memory.is_mapped(address, info.size).then_some((address, info.size))
+        env.memory
+            .is_mapped(address, info.size)
+            .then_some((address, info.size))
     });
     let (address, len) = section_info.unwrap_or((0, 0));
     let out_len = regs.arg_int(3);
@@ -9066,10 +9426,7 @@ fn s_strtok(env: &mut Environment, regs: &mut Regs) {
         return;
     }
     let text = unsafe { guest_string(s_ptr) }.unwrap_or_default();
-    let delims: Vec<char> = read_cstr_arg(regs, 1)
-        .unwrap_or_default()
-        .chars()
-        .collect();
+    let delims: Vec<char> = read_cstr_arg(regs, 1).unwrap_or_default().chars().collect();
     let bytes = text.as_bytes();
     let mut start = 0usize;
     while start < bytes.len() && delims.iter().any(|d| text[start..].starts_with(*d)) {
@@ -9499,13 +9856,7 @@ pub fn init(env: &mut Environment) {
     env.register_hle_variable("_environ", environ_cell);
 
     // getopt variables (optind starts at 1, opterr at 1).
-    let opt_cells = [
-        mkcell(1),
-        mkcell(0),
-        mkcell(0),
-        mkcell(1),
-        mkcell(0),
-    ];
+    let opt_cells = [mkcell(1), mkcell(0), mkcell(0), mkcell(1), mkcell(0)];
     state(env).libc.opt_cells = opt_cells;
     env.register_hle_variable("optind", opt_cells[0]);
     env.register_hle_variable("optarg", opt_cells[1]);
@@ -10187,7 +10538,10 @@ fn s_host_statistics(_env: &mut Environment, regs: &mut Regs) {
                 }
             }
             _ => {
-                log_once!("host_statistics flavor {} unhandled; returning zeros", flavor);
+                log_once!(
+                    "host_statistics flavor {} unhandled; returning zeros",
+                    flavor
+                );
             }
         }
     }
@@ -10616,11 +10970,17 @@ fn s_semaphore_create(env: &mut Environment, regs: &mut Regs) {
         return;
     }
     let port = next_mach_port_name();
-    let value = MachSemaphoreValue { count: count as u64, ..Default::default() };
-    state(env).libc.mach_semaphores.insert(port, Arc::new(MachSemaphore {
-        value: Mutex::new(value),
-        ready: Condvar::new(),
-    }));
+    let value = MachSemaphoreValue {
+        count: count as u64,
+        ..Default::default()
+    };
+    state(env).libc.mach_semaphores.insert(
+        port,
+        Arc::new(MachSemaphore {
+            value: Mutex::new(value),
+            ready: Condvar::new(),
+        }),
+    );
     unsafe { crate::guest_write_u32(output, port) };
     regs.set_ret_int(0);
 }
@@ -10630,7 +10990,11 @@ fn s_semaphore_destroy(env: &mut Environment, regs: &mut Regs) {
         regs.set_ret_int(KERN_INVALID_ARGUMENT);
         return;
     };
-    semaphore.value.lock().unwrap_or_else(|e| e.into_inner()).destroyed = true;
+    semaphore
+        .value
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .destroyed = true;
     semaphore.ready.notify_all();
     regs.set_ret_int(0);
 }
@@ -10680,11 +11044,16 @@ fn mach_semaphore_wait(env: &mut Environment, port: u32, deadline: Option<Instan
             break 0;
         }
         let poll = Duration::from_millis(100);
-        let interval = deadline.map_or(poll, |end| end.saturating_duration_since(Instant::now()).min(poll));
+        let interval = deadline.map_or(poll, |end| {
+            end.saturating_duration_since(Instant::now()).min(poll)
+        });
         if interval.is_zero() {
             break KERN_OPERATION_TIMED_OUT;
         }
-        (value, _) = semaphore.ready.wait_timeout(value, interval).unwrap_or_else(|e| e.into_inner());
+        (value, _) = semaphore
+            .ready
+            .wait_timeout(value, interval)
+            .unwrap_or_else(|e| e.into_inner());
     };
     drop(value);
     lock.reacquire(depth);
@@ -10714,7 +11083,11 @@ fn s_semaphore_wait_signal(env: &mut Environment, regs: &mut Regs) {
         return;
     }
     let signaled = mach_semaphore_signal(env, regs.arg_u32(1), false);
-    let result = if signaled == 0 { mach_semaphore_wait(env, wait_port, None) } else { signaled };
+    let result = if signaled == 0 {
+        mach_semaphore_wait(env, wait_port, None)
+    } else {
+        signaled
+    };
     regs.set_ret_int(result);
 }
 
@@ -10760,8 +11133,7 @@ fn s_mach_msg(env: &mut Environment, regs: &mut Regs) {
     if options & SEND_MSG != 0 {
         let size = regs.arg_u32(2) as usize;
         let readable = env.memory.region_containing(buffer).is_some_and(|region| {
-            region.prot & i2d64_core::memory::PROT_READ != 0
-                && region.contains(buffer, size as u64)
+            region.prot & i2d64_core::memory::PROT_READ != 0 && region.contains(buffer, size as u64)
         });
         if !(HEADER..=1024 * 1024).contains(&size) || !readable {
             regs.set_ret_u32(SEND_INVALID_DATA);
@@ -10781,8 +11153,7 @@ fn s_mach_msg(env: &mut Environment, regs: &mut Regs) {
             21 => 18u32,
             other => other,
         };
-        let receive_bits =
-            (bits & !0xffff) | received_type(reply) | (received_type(sent_to) << 8);
+        let receive_bits = (bits & !0xffff) | received_type(reply) | (received_type(sent_to) << 8);
         message[..4].copy_from_slice(&receive_bits.to_le_bytes());
         message[4..8].copy_from_slice(&(size as u32).to_le_bytes());
         let reply_name: [u8; 4] = message[12..16].try_into().unwrap();
@@ -10797,9 +11168,8 @@ fn s_mach_msg(env: &mut Environment, regs: &mut Regs) {
 
     let name = regs.arg_u32(4);
     let limit = regs.arg_u32(3) as usize;
-    let deadline = (options & RCV_TIMEOUT != 0).then(|| {
-        std::time::Instant::now() + Duration::from_millis(regs.arg_u32(5) as u64)
-    });
+    let deadline = (options & RCV_TIMEOUT != 0)
+        .then(|| std::time::Instant::now() + Duration::from_millis(regs.arg_u32(5) as u64));
     loop {
         let Some(queue) = state(env).libc.mach_ports.get_mut(&name) else {
             regs.set_ret_u32(RCV_INVALID_NAME);
@@ -10827,7 +11197,8 @@ fn s_mach_msg(env: &mut Environment, regs: &mut Regs) {
         }
         let poll = Duration::from_millis(5);
         let wait = deadline.map_or(poll, |end| {
-            end.saturating_duration_since(std::time::Instant::now()).min(poll)
+            end.saturating_duration_since(std::time::Instant::now())
+                .min(poll)
         });
         if wait.is_zero() {
             regs.set_ret_u32(RCV_TIMED_OUT);
@@ -10975,7 +11346,11 @@ fn s_gethostname(_env: &mut Environment, regs: &mut Regs) {
 
 fn s_unavailable_socket(env: &mut Environment, regs: &mut Regs) {
     // Darwin ENOTSUP, or ENETUNREACH for an offline guest.
-    fail(env, regs, if env.settings.network_enabled { 45 } else { 51 });
+    fail(
+        env,
+        regs,
+        if env.settings.network_enabled { 45 } else { 51 },
+    );
 }
 
 fn s_getnameinfo(_env: &mut Environment, regs: &mut Regs) {
@@ -11352,20 +11727,21 @@ fn s_zlib_version(_env: &mut Environment, regs: &mut Regs) {
 /// OpenUDID, Unity asset hashes, etc.).
 fn compute_md5(data: &[u8]) -> [u8; 16] {
     const S: [u32; 64] = [
-        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
-        5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
-        4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
-        6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5,
+        9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10,
+        15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
     ];
     const K: [u32; 64] = [
-        0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
-        0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
-        0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
-        0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
-        0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
-        0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
-        0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
-        0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391,
+        0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613,
+        0xfd469501, 0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193,
+        0xa679438e, 0x49b40821, 0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d,
+        0x02441453, 0xd8a1e681, 0xe7d3fbc8, 0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed,
+        0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a, 0xfffa3942, 0x8771f681, 0x6d9d6122,
+        0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70, 0x289b7ec6, 0xeaa127fa,
+        0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665, 0xf4292244,
+        0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+        0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb,
+        0xeb86d391,
     ];
     let mut a0: u32 = 0x67452301;
     let mut b0: u32 = 0xefcdab89;
@@ -11549,7 +11925,10 @@ fn s_chkstk_darwin(env: &mut Environment, regs: &mut Regs) {
     let requested = regs.x[9];
     let within_stack = env.threads.current().is_some_and(|thread| {
         regs.sp <= thread.stack_top
-            && regs.sp.checked_sub(requested).is_some_and(|bottom| bottom >= thread.stack_base)
+            && regs
+                .sp
+                .checked_sub(requested)
+                .is_some_and(|bottom| bottom >= thread.stack_base)
     });
     // The thread manager maps the entire guest stack read/write at registration.
     if !within_stack {
@@ -11605,8 +11984,7 @@ fn find_section_ptr(
         if cmdsize < 8 || !env.memory.is_mapped(cmd, cmdsize) {
             return None;
         }
-        if cmd_type == LC_SEGMENT_64 && cmdsize >= 72 && read_fixed_name(env, cmd + 8) == segname
-        {
+        if cmd_type == LC_SEGMENT_64 && cmdsize >= 72 && read_fixed_name(env, cmd + 8) == segname {
             let nsects = unsafe { crate::guest_read_u32(cmd + 64) } as GuestUSize;
             let mut sect = cmd + 72;
             for _ in 0..nsects.min(255) {
@@ -11724,7 +12102,10 @@ fn read_guest_prefix(env: &Environment, ptr: GuestUSize, limit: usize) -> Vec<u8
         if !env.memory.is_mapped(addr, 1) && !i2d64_core::mem::is_valid_guest_ptr(addr) {
             break;
         }
-        let byte = unsafe { crate::guest_read(addr, 1) }.first().copied().unwrap_or(0);
+        let byte = unsafe { crate::guest_read(addr, 1) }
+            .first()
+            .copied()
+            .unwrap_or(0);
         out.push(byte);
         if byte == 0 {
             break;
@@ -12244,7 +12625,10 @@ pub fn register(table: &mut Vec<(&'static str, HostFn)>) {
     table.push(("os_unfair_lock_unlock", s_OSSpinLockUnlock));
     table.push(("os_unfair_lock_assert_owner", s_asl_noop));
     table.push(("os_unfair_lock_assert_not_owner", s_asl_noop));
-    table.push(("os_unfair_recursive_lock_lock_with_options", s_OSSpinLockLock));
+    table.push((
+        "os_unfair_recursive_lock_lock_with_options",
+        s_OSSpinLockLock,
+    ));
     table.push(("os_unfair_recursive_lock_trylock", s_OSSpinLockTry));
     table.push(("os_unfair_recursive_lock_unlock", s_OSSpinLockUnlock));
     table.push(("OSMemoryBarrier", s_OSMemoryBarrier));
@@ -12273,15 +12657,30 @@ pub fn register(table: &mut Vec<(&'static str, HostFn)>) {
     table.push(("OSAtomicXor32Orig", s_OSAtomicXor32Orig));
     table.push(("OSAtomicXor32OrigBarrier", s_OSAtomicXor32Orig));
     table.push(("OSAtomicCompareAndSwap32", s_OSAtomicCompareAndSwap32));
-    table.push(("OSAtomicCompareAndSwap32Barrier", s_OSAtomicCompareAndSwap32));
+    table.push((
+        "OSAtomicCompareAndSwap32Barrier",
+        s_OSAtomicCompareAndSwap32,
+    ));
     table.push(("OSAtomicCompareAndSwapInt", s_OSAtomicCompareAndSwap32));
-    table.push(("OSAtomicCompareAndSwapIntBarrier", s_OSAtomicCompareAndSwap32));
+    table.push((
+        "OSAtomicCompareAndSwapIntBarrier",
+        s_OSAtomicCompareAndSwap32,
+    ));
     table.push(("OSAtomicCompareAndSwap64", s_OSAtomicCompareAndSwap64));
-    table.push(("OSAtomicCompareAndSwap64Barrier", s_OSAtomicCompareAndSwap64));
+    table.push((
+        "OSAtomicCompareAndSwap64Barrier",
+        s_OSAtomicCompareAndSwap64,
+    ));
     table.push(("OSAtomicCompareAndSwapPtr", s_OSAtomicCompareAndSwap64));
-    table.push(("OSAtomicCompareAndSwapPtrBarrier", s_OSAtomicCompareAndSwap64));
+    table.push((
+        "OSAtomicCompareAndSwapPtrBarrier",
+        s_OSAtomicCompareAndSwap64,
+    ));
     table.push(("OSAtomicCompareAndSwapLong", s_OSAtomicCompareAndSwap64));
-    table.push(("OSAtomicCompareAndSwapLongBarrier", s_OSAtomicCompareAndSwap64));
+    table.push((
+        "OSAtomicCompareAndSwapLongBarrier",
+        s_OSAtomicCompareAndSwap64,
+    ));
     table.push(("OSAtomicTestAndSet", s_OSAtomicTestAndSet));
     table.push(("OSAtomicTestAndSetBarrier", s_OSAtomicTestAndSet));
     table.push(("OSAtomicTestAndClear", s_OSAtomicTestAndClear));
@@ -12891,8 +13290,8 @@ mod path_tests {
 #[cfg(test)]
 mod sysconf_tests {
     use super::*;
-    use i2d64_core::settings::Settings;
     use i2d64_core::abi::Regs;
+    use i2d64_core::settings::Settings;
 
     fn sysconf_value(name: u64) -> u64 {
         let mut env = Environment::new(Settings::default());
@@ -12953,8 +13352,8 @@ mod seed_bundle_tests {
 
     #[test]
     fn host_statistics_fills_vm_info64_totals() {
-        use i2d64_core::settings::Settings;
         use i2d64_core::abi::Regs;
+        use i2d64_core::settings::Settings;
         let mut env = Environment::new(Settings::default());
         let out = guest_malloc(256).to_bits();
         let cnt = guest_malloc(8).to_bits();
@@ -12978,8 +13377,8 @@ mod seed_bundle_tests {
 #[cfg(test)]
 mod pid_consistency_tests {
     use super::*;
-    use i2d64_core::settings::Settings;
     use i2d64_core::abi::Regs;
+    use i2d64_core::settings::Settings;
 
     #[test]
     fn getpid_matches_kinfo_proc_pid() {
@@ -13049,7 +13448,10 @@ mod pid_consistency_tests {
         assert_eq!(e_ppid, 1, "kinfo e_ppid must equal getppid()");
         let mut r2 = Regs::new();
         s_getpgrp(&mut env, &mut r2);
-        assert_eq!(e_pgid as i64, r2.x[0] as i64, "kinfo e_pgid must equal getpgrp()");
+        assert_eq!(
+            e_pgid as i64, r2.x[0] as i64,
+            "kinfo e_pgid must equal getpgrp()"
+        );
     }
 
     #[test]
@@ -13059,13 +13461,14 @@ mod pid_consistency_tests {
         };
         let mut env = Environment::new(Settings::default());
 
-        let call = |env: &mut Environment, f: fn(&mut Environment, &mut Regs), a0: u64, a1: u64| -> u64 {
-            let mut regs = Regs::new();
-            regs.x[0] = a0;
-            regs.x[1] = a1;
-            f(env, &mut regs);
-            regs.x[0]
-        };
+        let call =
+            |env: &mut Environment, f: fn(&mut Environment, &mut Regs), a0: u64, a1: u64| -> u64 {
+                let mut regs = Regs::new();
+                regs.x[0] = a0;
+                regs.x[1] = a1;
+                f(env, &mut regs);
+                regs.x[0]
+            };
 
         let self_id = call(&mut env, s_pthread_self, 0, 0);
         let mach = call(&mut env, s_pthread_mach_thread_np, 0, 0);
@@ -13085,12 +13488,21 @@ mod pid_consistency_tests {
         assert_ne!(self_id, 0);
         // Darwin truth: __thread_selfid and pthread_threadid_np both return
         // the KERNEL tid, which differs from pthread_self()'s pthread_t.
-        assert_eq!(kern, tid_out, "__thread_selfid must agree with pthread_threadid_np");
-        assert_ne!(kern, self_id, "kernel tid must differ from pthread_t handle");
+        assert_eq!(
+            kern, tid_out,
+            "__thread_selfid must agree with pthread_threadid_np"
+        );
+        assert_ne!(
+            kern, self_id,
+            "kernel tid must differ from pthread_t handle"
+        );
         // Mach ports are a real per-task namespace, distinct from pthread
         // handles: stable per thread and identical from both entry points.
         assert_ne!(mach, 0);
-        assert_eq!(mach, mach_thread_self_val, "pthread_mach_thread_np must equal mach_thread_self");
+        assert_eq!(
+            mach, mach_thread_self_val,
+            "pthread_mach_thread_np must equal mach_thread_self"
+        );
         assert_eq!(mach_arg, mach, "explicit pthread_t resolves to same port");
     }
 
@@ -13136,7 +13548,10 @@ mod pid_consistency_tests {
 
         srand(&mut env, 1);
         let v: Vec<i64> = (0..6).map(|_| rand(&mut env)).collect();
-        assert_eq!(v, vec![16807, 282475249, 1622650073, 984943658, 1144108930, 470211272]);
+        assert_eq!(
+            v,
+            vec![16807, 282475249, 1622650073, 984943658, 1144108930, 470211272]
+        );
 
         srand(&mut env, 42);
         let v: Vec<i64> = (0..3).map(|_| rand(&mut env)).collect();
@@ -13157,7 +13572,10 @@ mod pid_consistency_tests {
                 regs.x[0] as i64
             })
             .collect();
-        assert_eq!(v, vec![1804289383, 846930886, 1681692777, 1714636915, 1957747793]);
+        assert_eq!(
+            v,
+            vec![1804289383, 846930886, 1681692777, 1714636915, 1957747793]
+        );
     }
 
     #[test]
@@ -13176,7 +13594,10 @@ mod pid_consistency_tests {
         };
         let k1 = call(&mut env);
         let k2 = call(&mut env);
-        assert_eq!(k1, 256, "first dynamic key must be 256 like Apple libpthread");
+        assert_eq!(
+            k1, 256,
+            "first dynamic key must be 256 like Apple libpthread"
+        );
         assert_eq!(k2, 257);
     }
 
@@ -13194,7 +13615,10 @@ mod pid_consistency_tests {
             assert_eq!(regs.x[0], 0);
             names.push(unsafe { crate::guest_read_u32(slot) });
         }
-        assert!(names[0] != names[1] && names[1] != names[2], "each allocate() gets a unique name: {names:?}");
+        assert!(
+            names[0] != names[1] && names[1] != names[2],
+            "each allocate() gets a unique name: {names:?}"
+        );
 
         // Thread ports come from the same namespace and are stable.
         let t1 = {
@@ -13208,6 +13632,9 @@ mod pid_consistency_tests {
             regs.x[0]
         };
         assert_eq!(t1, t2, "thread port must be stable across calls");
-        assert!(!names.contains(&(t1 as u32)), "thread port distinct from allocated ports");
+        assert!(
+            !names.contains(&(t1 as u32)),
+            "thread port distinct from allocated ports"
+        );
     }
 }
