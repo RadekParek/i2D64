@@ -796,7 +796,7 @@ macro_rules! gles {
 
             #[inline(always)]
             #[allow(non_snake_case)]
-            pub(super) unsafe fn glBlitFramebuffer(
+            pub(crate) unsafe fn glBlitFramebuffer(
                 src_x0: i32, src_y0: i32, src_x1: i32, src_y1: i32,
                 dst_x0: i32, dst_y0: i32, dst_x1: i32, dst_y1: i32,
                 mask: u32, filter: u32,
@@ -811,7 +811,7 @@ macro_rules! gles {
             $(
                 #[inline(always)]
                 #[allow(non_snake_case)]
-                pub(super) unsafe fn $name($($param: $ty),*) $(-> $ret)? {
+                pub(crate) unsafe fn $name($($param: $ty),*) $(-> $ret)? {
                     (active().$name)($($param),*)
                 }
             )*
