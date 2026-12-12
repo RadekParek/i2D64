@@ -29,7 +29,7 @@ public final class SettingsScreen {
     private static final String[] SCALE_LABELS = {"0.5x", "1x", "2x", "3x"};
     private static final double[] SCALES = {0.5, 1.0, 2.0, 3.0};
 
-    private static final String[] BACKEND_LABELS = {"Vulkan", "OpenGL ES 3.2", "ANGLE"};
+    private static final String[] BACKEND_LABELS = {"Metal \u2192 Vulkan", "OpenGL ES 3.2", "ANGLE"};
     private static final String[] BACKEND_KEYS = {"vulkan", "gles", "angle"};
 
     private static final String[] LOG_LABELS = {"Off", "On", "Verbose"};
