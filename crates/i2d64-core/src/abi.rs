@@ -516,8 +516,17 @@ pub fn call_guest_function(
         }
         ensure_signal_handlers_installed();
         clear_pending_signal_crash();
-        let lock = env.lock.clone();
-        let depth = lock.release_all();
+        // #47+ model: release the environment lock for the duration of the
+        // guest call so other threads can run. #46-era binaries
+        // (`legacy_sync`) keep the lock held across guest calls — the
+        // serialized model every old title ran and was tuned against.
+        let released = if env.legacy_sync {
+            None
+        } else {
+            let lock = env.lock.clone();
+            let depth = lock.release_all();
+            Some((lock, depth))
+        };
         // SAFETY: i2d64_call_guest_asm preserves host callee-saved
         // registers, switches stacks, and returns with results stored
         // back into `regs`. `env` outlives the call.
@@ -529,7 +538,9 @@ pub fn call_guest_function(
                 sp,
             )
         };
-        lock.reacquire(depth);
+        if let Some((lock, depth)) = released {
+            lock.reacquire(depth);
+        }
         regs.sp = saved_caller_sp;
         if let Some(sig_crash) = take_pending_signal_crash() {
             env.force_unlock_current_thread();
