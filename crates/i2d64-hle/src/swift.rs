@@ -865,3 +865,131 @@ mod tests {
         assert_eq!(regs.x[0], 0);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Real Swift runtime loading.
+//
+// Rather than hand-wiring every `swift_*` entry point, the emulator prefers
+// the *real* Swift standard library: the Swift Android SDK ships
+// `libswiftCore.so` for arm64 and it exports the same runtime entry points
+// guest code imports (`swift_allocObject`, `swift_retain`, ...). When such a
+// library is present we dlopen it and forward the calls; the built-in shims
+// stay for setups that do not bundle one. Guest code runs natively and
+// memory is identity-mapped, so pointers pass both ways unchanged, and both
+// sides use the Swift calling convention for these entry points.
+// ---------------------------------------------------------------------------
+
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+
+/// Symbol -> host function pointer of the loaded Swift runtime.
+static RT_SYMBOLS: OnceLock<Mutex<HashMap<&'static str, usize>>> = OnceLock::new();
+
+/// One-time search status (logged once at session start).
+static RT_STATUS: OnceLock<String> = OnceLock::new();
+
+fn rt_symbols() -> &'static Mutex<HashMap<&'static str, usize>> {
+    RT_SYMBOLS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+extern "C" {
+    fn dlopen(path: *const core::ffi::c_char, flags: i32) -> *mut core::ffi::c_void;
+    fn dlsym(
+        handle: *mut core::ffi::c_void,
+        symbol: *const core::ffi::c_char,
+    ) -> *mut core::ffi::c_void;
+}
+
+const RTLD_NOW: i32 = 2;
+const RTLD_GLOBAL: i32 = 0x100;
+
+/// Entry points forwarded to the real runtime when available. These carry
+/// Swift object/reference semantics, so they must all come from the same
+/// runtime (mixing built-in and real refcounting would corrupt objects).
+const FORWARDED: [&str; 7] = [
+    "swift_allocObject",
+    "swift_retain",
+    "swift_release",
+    "swift_bridgeObjectRetain",
+    "swift_bridgeObjectRelease",
+    "swift_unknownObjectRetain",
+    "swift_unknownObjectRelease",
+];
+
+/// Search for and load a Swift runtime. Idempotent; called at session start.
+/// Sources, in order: `I2D64_SWIFT_RUNTIME_DIR`, the directory of the
+/// running library, and `/data/local/tmp/i2d64-swift`.
+pub fn init_runtime() -> String {
+    RT_STATUS
+        .get_or_init(|| {
+            let mut dirs: Vec<std::path::PathBuf> = Vec::new();
+            if let Ok(d) = std::env::var("I2D64_SWIFT_RUNTIME_DIR") {
+                dirs.push(std::path::PathBuf::from(d));
+            }
+            if let Ok(exe) = std::env::current_exe() {
+                if let Some(d) = exe.parent() {
+                    dirs.push(d.to_path_buf());
+                }
+            }
+            dirs.push(std::path::PathBuf::from("/data/local/tmp/i2d64-swift"));
+
+            for dir in &dirs {
+                for lib in ["libswiftCore.so", "libswiftCore.dylib"] {
+                    let path = dir.join(lib);
+                    let cpath =
+                        std::ffi::CString::new(path.to_string_lossy().as_bytes()).unwrap_or_default();
+                    let handle = unsafe { dlopen(cpath.as_ptr(), RTLD_NOW | RTLD_GLOBAL) };
+                    if handle.is_null() {
+                        continue;
+                    }
+                    let mut found = 0usize;
+                    {
+                        let mut map = rt_symbols().lock().unwrap_or_else(|e| e.into_inner());
+                        for sym in FORWARDED {
+                            let csym = std::ffi::CString::new(sym).unwrap_or_default();
+                            let ptr = unsafe { dlsym(handle, csym.as_ptr()) };
+                            if !ptr.is_null() {
+                                map.insert(sym, ptr as usize);
+                                found += 1;
+                            }
+                        }
+                    }
+                    let status = format!(
+                        "swift runtime loaded from {} ({}/{} entry points)",
+                        path.display(),
+                        found,
+                        FORWARDED.len()
+                    );
+                    i2d64_log::log_info!("{status}");
+                    return status;
+                }
+            }
+            let status = "swift runtime not present; using built-in shims".to_string();
+            i2d64_log::log_info!("{status}");
+            status
+        })
+        .clone()
+}
+
+/// Forward a call to the loaded runtime. Guest integer/pointer arguments
+/// pass through unchanged (identity-mapped memory, same register convention
+/// for these entry points on both sides). Returns false when there is no
+/// runtime entry for `name`; the caller then runs the built-in fallback.
+pub fn try_forward_rt(name: &str, regs: &mut Regs) -> bool {
+    let target = {
+        let map = rt_symbols().lock().unwrap_or_else(|e| e.into_inner());
+        map.get(name).copied()
+    };
+    let Some(target) = target else {
+        return false;
+    };
+    let f: extern "C" fn(u64, u64, u64, u64) -> u64 = unsafe { std::mem::transmute(target) };
+    let ret = f(
+        regs.arg_int(0),
+        regs.arg_int(1),
+        regs.arg_int(2),
+        regs.arg_int(3),
+    );
+    regs.set_ret_int(ret);
+    true
+}

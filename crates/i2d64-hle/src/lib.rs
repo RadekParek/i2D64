@@ -67,6 +67,7 @@ pub mod libc;
 pub mod metal_vk;
 pub mod objc;
 pub mod perf_cpu;
+pub mod msl;
 pub mod swift;
 pub mod xml;
 

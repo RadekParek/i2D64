@@ -1,5 +1,33 @@
 # Changelog
 
+## 2026-12-13 — Round 46: real Metal translation, Swift runtime loading, crash logs that survive
+
+- **Real Metal shader pipeline** (the `metal2vulkan` idea, with GLSL ES 3.0
+  as the first backend so the device GPU does the work): `newLibraryWithSource:`
+  now compiles MSL for real - a new front end parses the practical subset
+  (`[[attribute/ buffer/ texture/ position/ color]]`, stage-in structs,
+  device vertex buffers, `metal_stdlib` builtins) and generates GLSL.
+  `newFunctionWithName:` resolves actual entry points (a missing one is nil),
+  pipeline states translate both stages up front, and `drawPrimitives:` /
+  `drawIndexedPrimitives:` run the translated programs on the GPU through
+  the GLES driver into the shared display path. Compiled metallibs (AIR
+  bitcode) cannot execute yet - their objects resolve by name and the draw
+  path reports the gap; unsupported shaders fall back to the previous
+  texture blit, so nothing regresses.
+- **Swift runtime loading**: the emulator now prefers a real Swift standard
+  library (the Swift Android SDK's `libswiftCore.so`, found via
+  `I2D64_SWIFT_RUNTIME_DIR`, the library directory, or
+  `/data/local/tmp/i2d64-swift`) and forwards `swift_allocObject`/retain/
+  release family calls to it; the built-in shims remain the fallback, and
+  Minecraft (no Swift) is unaffected either way.
+- **Crash logs that survive**: fatal signals and Rust panics dump the recent
+  log ring + last objc sends to `logs/crash.log` (pre-opened before any
+  crash) and the Logs tab surfaces it after the `:game` process dies hard -
+  a black screen no longer means empty logs.
+- **objc dispatch fast path**: a two-entry per-thread inline cache in the
+  style of GNUstep libobjc2's `objc_msgSend` probes before the hash lookup;
+  the generation-stamped invalidation from the crash fix is preserved.
+
 ## 2026-12-13 — Round 45: crash-proofing the method cache + the GD method batch
 
 The contributor's two performance PRs (frame blitter staging buffer, objc

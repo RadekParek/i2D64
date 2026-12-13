@@ -790,6 +790,17 @@ pub struct GraphicsState {
     pub bound_mtl_tex: GuestUSize,
     pub bound_mtl_vbuf: GuestUSize,
     pub bound_mtl_vcount: usize,
+    /// Per-index encoder bindings for the GPU shader path.
+    pub bound_mtl_pso: GuestUSize,
+    pub mtl_vbufs: Vec<(GuestUSize, u64)>,
+    pub mtl_bytes_v: Vec<Vec<u8>>,
+    pub mtl_bytes_f: Vec<Vec<u8>>,
+    pub mtl_texs: Vec<GuestUSize>,
+    /// Hidden GLES context backing Metal draws (key into android_gles).
+    pub metal_ctx: GuestUSize,
+    pub metal_fb: u32,
+    pub metal_rb: u32,
+    pub metal_frame_gpu: bool,
     gl_error: u32,
     pub splash_screens: Vec<GuestTexture>,
     pub splash_frames_elapsed: u32,
@@ -868,6 +879,15 @@ impl GraphicsState {
             bound_mtl_tex: 0,
             bound_mtl_vbuf: 0,
             bound_mtl_vcount: 0,
+            bound_mtl_pso: 0,
+            mtl_vbufs: vec![(0, 0); 8],
+            mtl_bytes_v: vec![Vec::new(); 8],
+            mtl_bytes_f: vec![Vec::new(); 8],
+            mtl_texs: vec![0; 8],
+            metal_ctx: 0,
+            metal_fb: 0,
+            metal_rb: 0,
+            metal_frame_gpu: false,
             gl_error: 0,
             splash_screens: Vec::new(),
             splash_frames_elapsed: 0,
@@ -1399,34 +1419,6 @@ fn hm_mtltexture_replace(env: &mut Environment, regs: &mut Regs, recv: GuestUSiz
     }
 }
 
-fn hm_mtldevice_new_library(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
-    let lib = crate::state(env).objc.alloc_object("MTLLibrary");
-    regs.set_ret_int(lib);
-}
-
-fn hm_mtllibrary_new_fn(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
-    let fn_name_ns = regs.x[2];
-    let fn_name = crate::state(env)
-        .objc
-        .read_nsstring(fn_name_ns)
-        .unwrap_or_else(|| "main0".to_string());
-    let f = crate::state(env).objc.alloc_object("MTLFunction");
-    if let Some(o) = crate::state(env).objc.objects.get_mut(&f) {
-        o.str_val = Some(fn_name);
-    }
-    regs.set_ret_int(f);
-}
-
-fn hm_mtldevice_new_pso(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
-    let err_out = regs.x[3];
-    if err_out != 0 {
-        unsafe { guest_write_u64(err_out, 0) };
-    }
-    let pso = crate::state(env)
-        .objc
-        .alloc_object("MTLRenderPipelineState");
-    regs.set_ret_int(pso);
-}
 
 fn hm_mtldevice_new_depth(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
     let ds = crate::state(env).objc.alloc_object("MTLDepthStencilState");
@@ -1523,9 +1515,406 @@ fn hm_mtlcmdbuf_other_encoder(
     regs.set_ret_int(enc);
 }
 
+// ---- GPU shader path: run translated MSL on the device GPU ---------------
+
+#[cfg(target_os = "android")]
+use crate::android_gles::driver as gldrv;
+
+const METAL_CTX_KEY: GuestUSize = 0x4d54_4c47_5f43_5458; // "MTL_CTX"
+const GL_VERTEX_SHADER: u32 = 0x8b31;
+const GL_FRAGMENT_SHADER: u32 = 0x8b30;
+const GL_COMPILE_STATUS: u32 = 0x8b81;
+const GL_LINK_STATUS: u32 = 0x8b82;
+const GL_TEXTURE_2D: u32 = 0x0de1;
+const GL_TEXTURE0: u32 = 0x84c0;
+const GL_TEXTURE_MIN_FILTER: u32 = 0x2801;
+const GL_TEXTURE_MAG_FILTER: u32 = 0x2800;
+const GL_LINEAR: i32 = 0x2601;
+const GL_FRAMEBUFFER: u32 = 0x8d40;
+const GL_COLOR_ATTACHMENT0: u32 = 0x8ce0;
+const GL_RENDERBUFFER: u32 = 0x8d41;
+const GL_RGBA8: u32 = 0x8058;
+const GL_TRIANGLES: u32 = 0x0004;
+const GL_TRIANGLE_STRIP: u32 = 0x0005;
+const GL_LINES: u32 = 0x0001;
+const GL_LINE_STRIP: u32 = 0x0003;
+const GL_POINTS: u32 = 0x0000;
+const GL_FLOAT: u32 = 0x1406;
+
+#[cfg(not(target_os = "android"))]
+fn metal_gpu_draw(_env: &mut Environment, _regs: &mut Regs, _sel: &str) -> bool {
+    // Host builds have no GLES bridge: keep the historical blit path.
+    false
+}
+
+fn glsl_attrib_size(ty: &str) -> i32 {
+    match ty {
+        "float" | "int" | "uint" | "bool" => 1,
+        "vec2" | "ivec2" | "uvec2" | "bvec2" => 2,
+        "vec3" | "ivec3" | "uvec3" | "bvec3" => 3,
+        _ => 4,
+    }
+}
+
+fn metal_primitive_mode(kind: u64) -> u32 {
+    match kind {
+        0 => GL_POINTS,
+        1 => GL_LINES,
+        2 => GL_LINE_STRIP,
+        4 => GL_TRIANGLE_STRIP,
+        _ => GL_TRIANGLES,
+    }
+}
+
+/// Create (once) the hidden GLES context that backs Metal draws.
+#[cfg(target_os = "android")]
+fn ensure_metal_context(env: &mut Environment) -> bool {
+    if crate::state(env).graphics.metal_ctx != 0 {
+        return true;
+    }
+    let backend = env.settings.graphics_backend.clone();
+    let Some(ctx) = crate::android_gles::Context::new(&backend) else {
+        i2d64_log::log_info!("Metal GPU: no GLES context available - falling back");
+        return false;
+    };
+    if !ctx.make_current() {
+        i2d64_log::log_info!("Metal GPU: make_current failed - falling back");
+        return false;
+    }
+    let gfx = &mut crate::state(env).graphics;
+    gfx.android_gles.insert(METAL_CTX_KEY, ctx);
+    gfx.metal_ctx = METAL_CTX_KEY;
+    i2d64_log::log_info!("Metal GPU: hidden GLES context ready ({backend})");
+    true
+}
+
+/// Ensure the offscreen color target covers the display buffer.
+#[cfg(target_os = "android")]
+fn ensure_metal_target(env: &mut Environment) -> bool {
+    let (w, h) = display_buffer()
+        .lock()
+        .map(|fb| (fb.width, fb.height))
+        .unwrap_or((0, 0));
+    if w == 0 || h == 0 {
+        return false;
+    }
+    let gfx = &mut crate::state(env).graphics;
+    if gfx.metal_rb == 0 {
+        let (mut rb, mut fb) = (0u32, 0u32);
+        unsafe {
+            gldrv::glGenRenderbuffers(1, &mut rb);
+            gldrv::glGenFramebuffers(1, &mut fb);
+        }
+        if rb == 0 || fb == 0 {
+            return false;
+        }
+        gfx.metal_rb = rb;
+        gfx.metal_fb = fb;
+        unsafe {
+            gldrv::glBindRenderbuffer(GL_RENDERBUFFER, rb);
+            gldrv::glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, w as i32, h as i32);
+            gldrv::glBindFramebuffer(GL_FRAMEBUFFER, fb);
+            gldrv::glFramebufferRenderbuffer(
+                GL_FRAMEBUFFER,
+                GL_COLOR_ATTACHMENT0,
+                GL_RENDERBUFFER,
+                rb,
+            );
+        }
+    }
+    unsafe {
+        gldrv::glBindFramebuffer(GL_FRAMEBUFFER, crate::state(env).graphics.metal_fb);
+        gldrv::glViewport(0, 0, w as i32, h as i32);
+    }
+    true
+}
+
+#[cfg(target_os = "android")]
+fn compile_metal_program(vs: &str, fs: &str) -> Option<u32> {
+    unsafe fn compile(kind: u32, src: &str) -> Option<u32> {
+        let sh = gldrv::glCreateShader(kind);
+        if sh == 0 {
+            return None;
+        }
+        let bytes = src.as_bytes();
+        let ptr = bytes.as_ptr();
+        let len = bytes.len() as i32;
+        gldrv::glShaderSource(sh, 1, &ptr, &len);
+        gldrv::glCompileShader(sh);
+        let mut status = 0i32;
+        gldrv::glGetShaderiv(sh, GL_COMPILE_STATUS, &mut status);
+        if status == 0 {
+            i2d64_log::log_info!("Metal GPU: shader compile failed (kind {kind:#x})");
+            return None;
+        }
+        Some(sh)
+    }
+    unsafe {
+        let v = compile(GL_VERTEX_SHADER, vs)?;
+        let f = compile(GL_FRAGMENT_SHADER, fs)?;
+        let prog = gldrv::glCreateProgram();
+        if prog == 0 {
+            return None;
+        }
+        gldrv::glAttachShader(prog, v);
+        gldrv::glAttachShader(prog, f);
+        gldrv::glLinkProgram(prog);
+        let mut status = 0i32;
+        gldrv::glGetProgramiv(prog, GL_LINK_STATUS, &mut status);
+        if status == 0 {
+            i2d64_log::log_info!("Metal GPU: program link failed");
+            return None;
+        }
+        Some(prog)
+    }
+}
+
+/// Copy the bytes bound at a [[buffer(N)]] slot for one stage.
+#[cfg(target_os = "android")]
+fn mtl_slot_bytes(env: &mut Environment, stage_vertex: bool, idx: u32) -> Vec<u8> {
+    let idx = idx as usize;
+    let gfx = &crate::state(env).graphics;
+    let bytes = if stage_vertex {
+        gfx.mtl_bytes_v.get(idx).cloned().unwrap_or_default()
+    } else {
+        gfx.mtl_bytes_f.get(idx).cloned().unwrap_or_default()
+    };
+    if !bytes.is_empty() {
+        return bytes;
+    }
+    let Some((buf, off)) = gfx.mtl_vbufs.get(idx).copied() else {
+        return Vec::new();
+    };
+    if buf == 0 {
+        return Vec::new();
+    }
+    let Some((ptr, len)) = gfx.mtl_buffers.get(&buf).copied() else {
+        return Vec::new();
+    };
+    if ptr == 0 {
+        return Vec::new();
+    }
+    let take = len.min(4096).saturating_sub(off as usize);
+    unsafe { crate::guest_read(ptr + off, take) }
+}
+
+#[cfg(target_os = "android")]
+fn upload_metal_uniforms(
+    env: &mut Environment,
+    program: u32,
+    bindings: &crate::msl::GlslBindingInfo,
+    stage_vertex: bool,
+) {
+    for (name, buf_idx, ty) in &bindings.uniforms {
+        let cname = std::ffi::CString::new(name.as_str()).unwrap_or_default();
+        let loc = unsafe { gldrv::glGetUniformLocation(program, cname.as_ptr()) };
+        if loc < 0 {
+            continue;
+        }
+        let data = mtl_slot_bytes(env, stage_vertex, *buf_idx);
+        let f = |n: usize| -> *const f32 {
+            if data.len() >= n * 4 {
+                data.as_ptr() as *const f32
+            } else {
+                std::ptr::null()
+            }
+        };
+        let i = |n: usize| -> *const i32 {
+            if data.len() >= n * 4 {
+                data.as_ptr() as *const i32
+            } else {
+                std::ptr::null()
+            }
+        };
+        unsafe {
+            match ty.as_str() {
+                "float" if !f(1).is_null() => gldrv::glUniform1fv(loc, 1, f(1)),
+                "vec2" if !f(2).is_null() => gldrv::glUniform2fv(loc, 1, f(2)),
+                "vec3" if !f(3).is_null() => gldrv::glUniform3fv(loc, 1, f(3)),
+                "vec4" if !f(4).is_null() => gldrv::glUniform4fv(loc, 1, f(4)),
+                "int" | "uint" | "bool" if !i(1).is_null() => gldrv::glUniform1iv(loc, 1, i(1)),
+                "ivec2" | "uvec2" | "bvec2" if !i(2).is_null() => {
+                    gldrv::glUniform2iv(loc, 1, i(2))
+                }
+                "ivec3" | "uvec3" | "bvec3" if !i(3).is_null() => {
+                    gldrv::glUniform3iv(loc, 1, i(3))
+                }
+                "ivec4" | "uvec4" | "bvec4" if !i(4).is_null() => {
+                    gldrv::glUniform4iv(loc, 1, i(4))
+                }
+                "mat2" if !f(4).is_null() => gldrv::glUniformMatrix2fv(loc, 1, 0, f(4)),
+                "mat3" if !f(9).is_null() => gldrv::glUniformMatrix3fv(loc, 1, 0, f(9)),
+                "mat4" if !f(16).is_null() => gldrv::glUniformMatrix4fv(loc, 1, 0, f(16)),
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Run one Metal draw on the GPU. Returns false when anything is missing,
+/// in which case the caller keeps the historical texture-blit behaviour.
+#[cfg(target_os = "android")]
+fn metal_gpu_draw(env: &mut Environment, regs: &mut Regs, sel: &str) -> bool {
+    let pso_obj = crate::state(env).graphics.bound_mtl_pso;
+    // Translated pair + program.
+    let ready = {
+        let mut rt = metal_rt();
+        let Some(rt) = rt.as_mut() else {
+            return false;
+        };
+        let Some(pso) = rt.psos.get_mut(&pso_obj) else {
+            return false;
+        };
+        if pso.vs.is_none() || pso.fs.is_none() {
+            return false;
+        }
+        if pso.program == 0 {
+            let (vs, fs) = (
+                pso.vs.as_ref().unwrap().source.clone(),
+                pso.fs.as_ref().unwrap().source.clone(),
+            );
+            let Some(prog) = compile_metal_program(&vs, &fs) else {
+                return false;
+            };
+            pso.program = prog;
+            i2d64_log::log_info!("Metal GPU: program {prog} linked");
+        }
+        pso.program != 0
+    };
+    if !ready {
+        return false;
+    }
+    if !ensure_metal_context(env) || !ensure_metal_target(env) {
+        return false;
+    }
+    let program = {
+        let rt = metal_rt();
+        rt.as_ref().unwrap().psos.get(&pso_obj).unwrap().program
+    };
+    let (vs_bind, fs_bind) = {
+        let rt = metal_rt();
+        let rt = rt.as_ref().unwrap();
+        let pso = rt.psos.get(&pso_obj).unwrap();
+        (
+            pso.vs.as_ref().unwrap().bindings.clone(),
+            pso.fs.as_ref().unwrap().bindings.clone(),
+        )
+    };
+    unsafe {
+        gldrv::glUseProgram(program);
+    }
+    // Fresh frame: clear the target once per commit.
+    if !crate::state(env).graphics.metal_frame_gpu {
+        unsafe {
+            gldrv::glClearColor(0.0, 0.0, 0.0, 1.0);
+            gldrv::glClear(0x0000_4000); // GL_COLOR_BUFFER_BIT
+        }
+    }
+    upload_metal_uniforms(env, program, &vs_bind, true);
+    upload_metal_uniforms(env, program, &fs_bind, false);
+    // Samplers -> texture units.
+    for (sname, unit) in &fs_bind.samplers {
+        let tex_obj = crate::state(env)
+            .graphics
+            .mtl_texs
+            .get(*unit as usize)
+            .copied()
+            .unwrap_or(0);
+        let Some(tex) = crate::state(env).graphics.textures.get(&tex_obj).cloned() else {
+            continue;
+        };
+        let mut gltex = 0u32;
+        unsafe {
+            gldrv::glGenTextures(1, &mut gltex);
+            gldrv::glActiveTexture(GL_TEXTURE0 + *unit);
+            gldrv::glBindTexture(GL_TEXTURE_2D, gltex);
+            gldrv::glTexImage2D(
+                GL_TEXTURE_2D,
+                0,
+                GL_RGBA8 as i32,
+                tex.width as i32,
+                tex.height as i32,
+                0,
+                0x1908, // GL_RGBA
+                0x1401, // GL_UNSIGNED_BYTE
+                tex.rgba.as_ptr() as *const _,
+            );
+            gldrv::glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            gldrv::glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        }
+        let cname = std::ffi::CString::new(sname.as_str()).unwrap_or_default();
+        let loc = unsafe { gldrv::glGetUniformLocation(program, cname.as_ptr()) };
+        if loc >= 0 {
+            unsafe { gldrv::glUniform1i(loc, *unit as i32) };
+        }
+    }
+    // Vertex attributes from the bound buffers.
+    let mut strides: std::collections::HashMap<u32, i32> = std::collections::HashMap::new();
+    for (loc, ty, buf_idx, off, _name) in &vs_bind.attributes {
+        let sz = glsl_attrib_size(ty);
+        let end = *off as i32 + sz * 4;
+        let e = strides.entry(*buf_idx).or_insert(0);
+        if end > *e {
+            *e = end;
+        }
+        let _ = loc;
+    }
+    for (loc, ty, buf_idx, off, _name) in &vs_bind.attributes {
+        let (buf, buf_off) = crate::state(env)
+            .graphics
+            .mtl_vbufs
+            .get(*buf_idx as usize)
+            .copied()
+            .unwrap_or((0, 0));
+        let Some((ptr, _len)) = crate::state(env).graphics.mtl_buffers.get(&buf).copied() else {
+            return false;
+        };
+        if ptr == 0 {
+            return false;
+        }
+        let addr = (ptr + buf_off + *off as u64) as *const _;
+        let stride = strides.get(buf_idx).copied().unwrap_or(0);
+        unsafe {
+            gldrv::glEnableVertexAttribArray(*loc);
+            gldrv::glVertexAttribPointer(
+                *loc,
+                glsl_attrib_size(ty),
+                GL_FLOAT,
+                0,
+                stride,
+                addr,
+            );
+        }
+    }
+    // Draw.
+    let mode = metal_primitive_mode(regs.x[2]);
+    unsafe {
+        if sel.contains("drawIndexed") {
+            let count = regs.x[3] as i32;
+            let index_type = if regs.x[4] == 0 { 0x1403u32 } else { 0x1405u32 };
+            let (ibuf, ioff) = (regs.x[5], regs.x[6]);
+            let Some((ptr, _)) = crate::state(env).graphics.mtl_buffers.get(&ibuf).copied() else {
+                return false;
+            };
+            gldrv::glDrawElements(mode, count, index_type, (ptr + ioff) as *const _);
+        } else {
+            let start = regs.x[3] as i32;
+            let count = regs.x[4] as i32;
+            gldrv::glDrawArrays(mode, start, count);
+        }
+    }
+    crate::state(env).graphics.metal_frame_gpu = true;
+    crate::state(env).graphics.draw_calls += 1;
+    true
+}
+
 fn hm_mtlenc_set_vbuf(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
     let buf = regs.x[2];
-    crate::state(env).graphics.bound_mtl_vbuf = buf;
+    let off = regs.x[3];
+    let idx = (regs.x[4] as usize).min(7);
+    let gfx = &mut crate::state(env).graphics;
+    gfx.bound_mtl_vbuf = buf;
+    gfx.mtl_vbufs[idx] = (buf, off);
     regs.set_ret_int(0);
 }
 
@@ -1535,10 +1924,19 @@ fn hm_mtlenc_set_ftex(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize,
     regs.set_ret_int(0);
 }
 
-fn hm_mtlenc_draw(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
-    let vcount = regs.x[4] as usize;
+fn hm_mtlenc_draw(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, sel: &str) {
+    // Real path: run the translated shaders on the GPU. Any gap falls back
+    // to the historical full-texture blit so nothing regresses.
+    if metal_gpu_draw(env, regs, sel) {
+        regs.set_ret_int(0);
+        return;
+    }
+    let vcount = if sel.contains("drawIndexed") {
+        regs.x[3] as usize
+    } else {
+        regs.x[4] as usize
+    };
     let gfx = &mut crate::state(env).graphics;
-    gfx.draw_calls += 1;
     gfx.bound_mtl_vcount = vcount;
     let bound_tex = gfx.bound_mtl_tex;
     if let Ok(mut fb) = display_buffer().lock() {
@@ -1549,6 +1947,41 @@ fn hm_mtlenc_draw(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _se
             fb.blit_rgba(&tex.rgba, tex.width, tex.height, 0, 0, fw, fh);
         }
     }
+    regs.set_ret_int(0);
+}
+
+fn hm_mtlenc_set_pso(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
+    crate::state(env).graphics.bound_mtl_pso = regs.x[2];
+    regs.set_ret_int(0);
+}
+
+fn hm_mtlenc_set_bytes(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, sel: &str) {
+    let src = regs.x[2];
+    let len = (regs.x[3] as usize).min(64 * 1024);
+    let idx = (regs.x[4] as usize).min(7);
+    if src != 0 && len > 0 {
+        let bytes = unsafe { crate::guest_read(src, len) };
+        let gfx = &mut crate::state(env).graphics;
+        let slot = if sel.starts_with("setVertex") {
+            &mut gfx.mtl_bytes_v
+        } else {
+            &mut gfx.mtl_bytes_f
+        };
+        slot[idx] = bytes;
+    }
+    regs.set_ret_int(0);
+}
+
+fn hm_mtlenc_set_tex_idx(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, sel: &str) {
+    let tex = regs.x[2];
+    let idx = if sel.ends_with("atIndex:") {
+        (regs.x[3] as usize).min(7)
+    } else {
+        0
+    };
+    let gfx = &mut crate::state(env).graphics;
+    gfx.mtl_texs[idx] = tex;
+    gfx.bound_mtl_tex = tex;
     regs.set_ret_int(0);
 }
 
@@ -1574,7 +2007,22 @@ fn hm_mtlcmdbuf_commit(env: &mut Environment, regs: &mut Regs, recv: GuestUSize,
         .get_mut(&recv)
         .and_then(|command_buffer| command_buffer.props.remove("scheduledPresent"))
         .is_some();
-    if let Ok(mut fb) = display_buffer().lock() {
+    let gpu_frame = crate::state(env).graphics.metal_frame_gpu;
+    if gpu_frame {
+        // The GPU path rendered into the hidden context's renderbuffer:
+        // read it back through the normal publication path.
+        crate::state(env).graphics.metal_frame_gpu = false;
+        #[cfg(target_os = "android")]
+        if presented {
+            let key = crate::state(env).graphics.metal_ctx;
+            if let Some(ctx) = crate::state(env).graphics.android_gles.get_mut(&key) {
+                let _ = ctx.publish(0x8d41 /* GL_RENDERBUFFER */);
+            }
+        }
+        if let Ok(mut fb) = display_buffer().lock() {
+            fb.record_draw();
+        }
+    } else if let Ok(mut fb) = display_buffer().lock() {
         if presented {
             fb.present_frame();
         } else {
@@ -4948,6 +5396,301 @@ pub fn s_CGImageSourceGetCount(_env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(1);
 }
 
+// ---------------------------------------------------------------------------
+// Metal shader runtime: real libraries, functions and pipeline states.
+//
+// `newLibraryWithSource:` parses MSL for real (see `crate::msl`) and pipeline
+// states carry translated GLSL that the draw path executes on the device GPU
+// through the GLES driver - the metal2vulkan idea with GLSL as the first
+// backend. Compiled metallibs (AIR bitcode) cannot execute yet; their
+// objects still resolve by name and the draw path reports the gap instead of
+// pretending.
+// ---------------------------------------------------------------------------
+
+struct MslFunctionObj {
+    lib: Option<std::sync::Arc<crate::msl::Library>>,
+    name: String,
+    stage: Option<&'static str>,
+}
+
+struct MetalPso {
+    vs: Option<crate::msl::GlslShader>,
+    fs: Option<crate::msl::GlslShader>,
+    /// Compiled GL program (0 = compile lazily at first draw).
+    program: u32,
+}
+
+struct MetalRuntime {
+    /// Source-compiled libraries.
+    libs: HashMap<GuestUSize, std::sync::Arc<crate::msl::Library>>,
+    /// Raw metallibs (AIR): resolvable by name, not executable yet.
+    raw_libs: HashMap<GuestUSize, Vec<u8>>,
+    funcs: HashMap<GuestUSize, MslFunctionObj>,
+    psos: HashMap<GuestUSize, MetalPso>,
+}
+
+static METAL_RT: std::sync::Mutex<Option<MetalRuntime>> = std::sync::Mutex::new(None);
+
+fn metal_rt() -> std::sync::MutexGuard<'static, Option<MetalRuntime>> {
+    let mut g = METAL_RT.lock().unwrap_or_else(|e| e.into_inner());
+    if g.is_none() {
+        *g = Some(MetalRuntime {
+            libs: HashMap::new(),
+            raw_libs: HashMap::new(),
+            funcs: HashMap::new(),
+            psos: HashMap::new(),
+        });
+    }
+    g
+}
+
+/// `+[MTLDevice newLibraryWithSource:options:error:]` and friends. The
+/// source variant is a real MSL compile; data/file/URL variants load the
+/// bytes and resolve function names from them.
+fn hm_mtldevice_new_library(
+    env: &mut Environment,
+    regs: &mut Regs,
+    _recv: GuestUSize,
+    sel: &str,
+) {
+    let lib_obj = crate::state(env).objc.alloc_object("MTLLibrary");
+    match sel {
+        "newLibraryWithSource:options:error:" => {
+            let source = crate::state(env)
+                .objc
+                .read_nsstring(regs.x[2])
+                .unwrap_or_default();
+            let err_out = regs.x[4];
+            let parsed = crate::msl::parse_library(&source);
+            let n = parsed.funcs.len();
+            i2d64_log::log_info!(
+                "MTLLibrary: compiled {} entries from MSL source ({} bytes)",
+                n,
+                source.len()
+            );
+            metal_rt()
+                .as_mut()
+                .unwrap()
+                .libs
+                .insert(lib_obj, std::sync::Arc::new(parsed));
+            if err_out != 0 {
+                unsafe { guest_write_u64(err_out, 0) };
+            }
+            regs.set_ret_int(lib_obj);
+        }
+        "newLibraryWithData:error:" => {
+            let data_obj = regs.x[2];
+            let err_out = regs.x[3];
+            let bytes = crate::state(env)
+                .objc
+                .objects
+                .get(&data_obj)
+                .map(|o| o.bytes_val.clone())
+                .unwrap_or_default();
+            install_raw_or_text_lib(env, lib_obj, bytes);
+            if err_out != 0 {
+                unsafe { guest_write_u64(err_out, 0) };
+            }
+            regs.set_ret_int(lib_obj);
+        }
+        "newLibraryWithFile:error:" | "newLibraryWithURL:error:" => {
+            let path_ptr = regs.x[2];
+            let err_out = regs.x[3];
+            let path = crate::state(env)
+                .objc
+                .read_nsstring(path_ptr)
+                .unwrap_or_default();
+            let sandbox = env.sandbox_root.clone();
+            let host = {
+                let st = crate::state(env);
+                st.libc.resolve_path(&sandbox, &path)
+            };
+            let bytes = std::fs::read(&host).unwrap_or_default();
+            i2d64_log::log_info!(
+                "MTLLibrary: loaded {} bytes from {}",
+                bytes.len(),
+                host.display()
+            );
+            install_raw_or_text_lib(env, lib_obj, bytes);
+            if err_out != 0 {
+                unsafe { guest_write_u64(err_out, 0) };
+            }
+            regs.set_ret_int(lib_obj);
+        }
+        _ => {
+            // newDefaultLibrary / newDefaultLibraryWithBundle:error: - try
+            // the standard location inside the sandbox.
+            let bytes = std::fs::read(
+                env.sandbox_root
+                    .join("Payload")
+                    .join("default.metallib"),
+            )
+            .or_else(|_| std::fs::read(env.sandbox_root.join("default.metallib")))
+            .unwrap_or_default();
+            if bytes.is_empty() {
+                i2d64_log::log_info!(
+                    "MTLLibrary: no default.metallib in {} - empty library",
+                    env.sandbox_root.display()
+                );
+            } else {
+                install_raw_or_text_lib(env, lib_obj, bytes);
+            }
+            regs.set_ret_int(lib_obj);
+        }
+    }
+}
+
+/// Text passed as data is still MSL source; anything else keeps the raw
+/// bytes for name lookup (metallib/AIR execution is a reported gap).
+fn install_raw_or_text_lib(env: &mut Environment, lib_obj: GuestUSize, bytes: Vec<u8>) {
+    if let Ok(text) = std::str::from_utf8(&bytes) {
+        if text.contains("metal_stdlib") || text.contains("vertex ") || text.contains("fragment ") {
+            let parsed = crate::msl::parse_library(text);
+            if !parsed.funcs.is_empty() {
+                metal_rt()
+                    .as_mut()
+                    .unwrap()
+                    .libs
+                    .insert(lib_obj, std::sync::Arc::new(parsed));
+                return;
+            }
+        }
+    }
+    i2d64_log::log_info!(
+        "MTLLibrary: {} bytes of compiled metallib (AIR) - function names resolve, shader execution is not implemented for AIR yet",
+        bytes.len()
+    );
+    metal_rt()
+        .as_mut()
+        .unwrap()
+        .raw_libs
+        .insert(lib_obj, bytes);
+}
+
+/// `-[MTLLibrary newFunctionWithName:]`
+fn hm_mtllibrary_new_fn(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
+    let fn_name = crate::state(env)
+        .objc
+        .read_nsstring(regs.x[2])
+        .unwrap_or_else(|| "main0".to_string());
+    let f = crate::state(env).objc.alloc_object("MTLFunction");
+    let mut rt = metal_rt();
+    let rt = rt.as_mut().unwrap();
+    if let Some(lib) = rt.libs.get(&recv) {
+        match crate::msl::entry_stage(lib, &fn_name) {
+            Some(stage) => {
+                rt.funcs.insert(
+                    f,
+                    MslFunctionObj {
+                        lib: Some(lib.clone()),
+                        name: fn_name.clone(),
+                        stage: Some(stage),
+                    },
+                );
+                i2d64_log::log_info!("MTLFunction: {fn_name} ({stage})");
+            }
+            None => {
+                // Real semantics: a missing entry point is nil.
+                i2d64_log::log_info!("MTLFunction: {fn_name} not found in library -> nil");
+                regs.set_ret_int(0);
+                return;
+            }
+        }
+    } else {
+        let present = rt
+            .raw_libs
+            .get(&recv)
+            .map(|b| {
+                let needle = fn_name.as_bytes();
+                b.windows(needle.len()).any(|w| w == needle)
+            })
+            .unwrap_or(false);
+        rt.funcs.insert(
+            f,
+            MslFunctionObj {
+                lib: None,
+                name: fn_name.clone(),
+                stage: None,
+            },
+        );
+        if !present {
+            i2d64_log::log_info!("MTLFunction: {fn_name} not found in metallib (name scan)");
+        }
+    }
+    regs.set_ret_int(f);
+}
+
+/// `-[MTLRenderPipelineDescriptor setVertexFunction:]` / `setFragmentFunction:`
+fn hm_mtlpso_desc_set_fn(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
+    let key = if _sel.starts_with("setVertex") {
+        "vertexFunction"
+    } else {
+        "fragmentFunction"
+    };
+    let val = regs.x[2];
+    if let Some(o) = crate::state(env).objc.objects.get_mut(&recv) {
+        o.props.insert(key.to_string(), val);
+    }
+    regs.set_ret_int(0);
+}
+
+/// `newRenderPipelineStateWithDescriptor:error:` - translate both stages
+/// now so the draw path only compiles GL.
+fn hm_mtldevice_new_pso(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
+    let desc = regs.x[2];
+    let err_out = regs.x[3];
+    if err_out != 0 {
+        unsafe { guest_write_u64(err_out, 0) };
+    }
+    let pso = crate::state(env)
+        .objc
+        .alloc_object("MTLRenderPipelineState");
+    let (vs_obj, fs_obj) = {
+        let objs = &crate::state(env).objc.objects;
+        let get = |k: &str| {
+            objs.get(&desc)
+                .and_then(|o| o.props.get(k).copied())
+                .unwrap_or(0)
+        };
+        (get("vertexFunction"), get("fragmentFunction"))
+    };
+    let (vs, fs) = {
+        let rt = metal_rt();
+        let rt = rt.as_ref().unwrap();
+        let translate = |obj: GuestUSize| -> Option<crate::msl::GlslShader> {
+            let f = rt.funcs.get(&obj)?;
+            let lib = f.lib.as_ref()?;
+            crate::msl::translate(lib, &f.name)
+        };
+        (translate(vs_obj), translate(fs_obj))
+    };
+    match (&vs, &fs) {
+        (Some(v), Some(fx)) => {
+            i2d64_log::log_info!(
+                "MTLRenderPipelineState: vertex + fragment translated to GLSL ({} + {} bytes)",
+                v.source.len(),
+                fx.source.len()
+            );
+        }
+        _ => {
+            i2d64_log::log_info!(
+                "MTLRenderPipelineState: no translatable MSL pair (vs={}, fs={}) - draws fall back to the texture path",
+                vs.is_some(),
+                fs.is_some()
+            );
+        }
+    }
+    metal_rt().as_mut().unwrap().psos.insert(
+        pso,
+        MetalPso {
+            vs,
+            fs,
+            program: 0,
+        },
+    );
+    regs.set_ret_int(pso);
+}
+
 /// `-[CADisplayLink addToRunLoop:forMode:]` / `removeFromRunLoop:` - display
 /// links are live from creation here; attaching/detaching confirms the
 /// registration only.
@@ -7265,8 +8008,40 @@ pub fn init(env: &mut Environment) {
     objc.add_instance_method(
         "MTLRenderCommandEncoder",
         "setFragmentTexture:atIndex:",
-        MethodImp::Host(hm_mtlenc_set_ftex),
+        MethodImp::Host(hm_mtlenc_set_tex_idx),
     );
+    objc.add_instance_method(
+        "MTLRenderCommandEncoder",
+        "setVertexTexture:atIndex:",
+        MethodImp::Host(hm_mtlenc_set_tex_idx),
+    );
+    objc.add_instance_method(
+        "MTLRenderCommandEncoder",
+        "setFragmentTexture:",
+        MethodImp::Host(hm_mtlenc_set_tex_idx),
+    );
+    objc.add_instance_method(
+        "MTLRenderCommandEncoder",
+        "setRenderPipelineState:",
+        MethodImp::Host(hm_mtlenc_set_pso),
+    );
+    for sel in [
+        "setVertexBytes:length:atIndex:",
+        "setFragmentBytes:length:atIndex:",
+    ] {
+        objc.add_instance_method(
+            "MTLRenderCommandEncoder",
+            sel,
+            MethodImp::Host(hm_mtlenc_set_bytes),
+        );
+    }
+    for sel in ["setVertexFunction:", "setFragmentFunction:"] {
+        objc.add_instance_method(
+            "MTLRenderPipelineDescriptor",
+            sel,
+            MethodImp::Host(hm_mtlpso_desc_set_fn),
+        );
+    }
     for sel in [
         "drawPrimitives:vertexStart:vertexCount:",
         "drawPrimitives:vertexStart:vertexCount:instanceCount:",
