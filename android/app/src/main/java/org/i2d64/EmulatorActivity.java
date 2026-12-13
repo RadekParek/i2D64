@@ -331,7 +331,10 @@ public final class EmulatorActivity extends Activity {
         try {
             audioTrack = new AudioTrack.Builder()
                     .setAudioAttributes(new AudioAttributes.Builder()
-                            .setUsage(AudioAttributes.USAGE_GAME)
+                            // USAGE_MEDIA follows the media volume slider;
+                            // USAGE_GAME stays silent on some devices when
+                            // the ringer is muted.
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
                             .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
                             .build())
                     .setAudioFormat(new AudioFormat.Builder()

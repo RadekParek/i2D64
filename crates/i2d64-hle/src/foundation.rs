@@ -3042,11 +3042,24 @@ pub fn s_SCNetworkReachabilityCreate(env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(r);
 }
 
-pub fn s_SCNetworkReachabilityGetFlags(_env: &mut Environment, regs: &mut Regs) {
+pub fn s_SCNetworkReachabilityGetFlags(env: &mut Environment, regs: &mut Regs) {
     let flags_out = regs.arg_int(1);
     if flags_out >= 0x1000 {
-        // kSCNetworkReachabilityFlagsReachable = 2
-        unsafe { crate::guest_write_u32(flags_out, 2) };
+        // Honesty like airplane mode on a real device: with the Network
+        // setting off, report NOT reachable. Xbox Live / libHttpClient then
+        // go straight to offline instead of attempting doomed requests —
+        // each attempt used to throw a guest C++ exception that killed a
+        // worker thread and left the loading screen waiting on it (the
+        // four-minute Minecraft load). When networking is on, report
+        // Reachable | IsDirect.
+        let flags = if env.settings.network_enabled {
+            // kSCNetworkReachabilityFlagsReachable = 2
+            // kSCNetworkReachabilityFlagsIsDirect = 0x20
+            0x22
+        } else {
+            0
+        };
+        unsafe { crate::guest_write_u32(flags_out, flags) };
     }
     regs.set_ret_int(1);
 }
