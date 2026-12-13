@@ -1777,8 +1777,8 @@ fn hm_eaglcontext_storage(_env: &mut Environment, regs: &mut Regs, _recv: GuestU
             );
         } else {
             log_info!(
-                "renderbufferStorage:fromDrawable: EAGLContext {recv:#x} has no native context; ignoring (drawable {:#x})",
-                regs.x[2]
+                "renderbufferStorage:fromDrawable: EAGLContext {:#x} has no native context; ignoring (drawable {:#x})",
+                _recv, regs.x[2]
             );
         }
     }

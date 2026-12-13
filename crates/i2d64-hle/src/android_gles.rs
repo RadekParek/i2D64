@@ -869,7 +869,7 @@ impl Context {
             if surface == 0
                 || eglMakeCurrent(self.display, surface, surface, self.context) == 0
             {
-                log_egl_failure("resize pbuffer");
+                Self::log_egl_failure("resize pbuffer");
                 return false;
             }
             self.surface = surface;
