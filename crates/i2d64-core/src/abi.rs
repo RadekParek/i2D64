@@ -1657,8 +1657,14 @@ mod cxxabi {
         tinfo: *mut core::ffi::c_void,
         dest: usize,
     ) {
-        let lr: u64;
-        core::arch::asm!("mov {}, x30", out(reg) lr, options(nomem, nostack));
+        #[cfg(target_arch = "aarch64")]
+        let lr: u64 = {
+            let v: u64;
+            core::arch::asm!("mov {}, x30", out(reg) v, options(nomem, nostack));
+            v
+        };
+        #[cfg(not(target_arch = "aarch64"))]
+        let lr: u64 = 0;
         SAVED_THROW_LR = lr;
         let name = if tinfo.is_null() {
             "<unknown>".to_string()
