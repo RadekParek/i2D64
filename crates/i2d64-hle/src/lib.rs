@@ -69,6 +69,7 @@ pub mod metal_vk;
 pub mod objc;
 pub mod perf_cpu;
 pub mod msl;
+pub mod audio_file;
 pub mod swift;
 pub mod xml;
 
@@ -343,6 +344,7 @@ pub fn register_all(env: &mut Environment) {
     dispatch_pthread::native::register(&mut tables);
     foundation::register(&mut tables);
     metal_vk::register(&mut tables);
+    audio_file::register(&mut tables);
     swift::register(&mut tables);
     xml::register(&mut tables);
     #[cfg(target_os = "android")]

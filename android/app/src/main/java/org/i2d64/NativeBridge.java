@@ -98,6 +98,16 @@ public final class NativeBridge {
         }
     }
 
+    /** Point the native side at the app sandbox so the Logs tab can find the
+     *  game process's session log even when no game is running here. */
+    public static void rememberSandboxRoot(String path) {
+        if (!LOADED) return;
+        try {
+            nativeRememberSandboxRoot(path);
+        } catch (Throwable ignored) {
+        }
+    }
+
     public static void clearLogs() {
         if (!LOADED) return;
         try {
@@ -313,6 +323,8 @@ public final class NativeBridge {
     public static native String nativeLaunchCheck(String path);
 
     public static native String nativeGetLogs();
+
+    public static native void nativeRememberSandboxRoot(String path);
 
     public static native void nativeClearLogs();
 

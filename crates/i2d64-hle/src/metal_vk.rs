@@ -4592,6 +4592,7 @@ fn tick_audio_callbacks(env: &mut Environment) {
         }
         tick_audio_queues(env);
         mix_al_sources(env);
+        crate::audio_file::tick_file_players();
         let callbacks = crate::state(env).graphics.audio_render_callbacks.clone();
         if callbacks.is_empty() {
             continue;
@@ -5941,10 +5942,51 @@ pub fn s_AudioUnitGetPropertyInfo(_env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(0);
 }
 
+/// AudioConverter registry: handle -> (source, destination) ASBD summary
+/// `(sample_rate, channels, format_tag)`.
+fn converter_store() -> &'static Mutex<HashMap<u64, ((f64, u32, u32), (f64, u32, u32))>> {
+    static CONV: OnceLock<Mutex<HashMap<u64, ((f64, u32, u32), (f64, u32, u32))>>> =
+        OnceLock::new();
+    CONV.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Source/destination summary for a converter handle (unknown handles get
+/// plain 44.1 kHz stereo lpcm so fill attempts degrade to PCM passthrough).
+pub(crate) fn converter_formats(conv: GuestUSize) -> ((f64, u32, u32), (f64, u32, u32)) {
+    converter_store()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&conv)
+        .copied()
+        .unwrap_or(((44_100.0, 2, 0x6c70_636d), (44_100.0, 2, 0x6c70_636d)))
+}
+
+fn read_asbd_summary(addr: GuestUSize) -> (f64, u32, u32) {
+    if addr < 0x1000 {
+        return (44_100.0, 2, 0x6c70_636d);
+    }
+    unsafe {
+        let rate = f64::from_bits(guest_read_u64(addr));
+        let tag = guest_read_u32(addr + 8);
+        let ch = guest_read_u32(addr + 28);
+        (if rate > 0.0 { rate } else { 44_100.0 }, ch.max(1), tag)
+    }
+}
+
+static NEXT_CONVERTER: AtomicU64 = AtomicU64::new(0x6000_3001);
+
+/// `AudioConverterNew(inSourceFormat, inDestinationFormat, outConverter)`
 pub fn s_AudioConverterNew(_env: &mut Environment, regs: &mut Regs) {
     let out_conv = regs.arg_int(2);
+    let src = read_asbd_summary(regs.arg_int(0));
+    let dst = read_asbd_summary(regs.arg_int(1));
+    let handle = NEXT_CONVERTER.fetch_add(1, Ordering::Relaxed);
+    converter_store()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(handle, (src, dst));
     if out_conv >= 0x1000 {
-        unsafe { guest_write_u64(out_conv, 0x6000_3000) };
+        unsafe { guest_write_u64(out_conv, handle) };
     }
     regs.set_ret_int(0);
 }
@@ -6896,6 +6938,7 @@ fn hm_avaudioplayer_init_data(
 
 fn hm_avaudioplayer_play(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
     let mut cmd_opt: Option<String> = None;
+    let mut rust_play: Option<(String, i64, f64)> = None;
     if let Some(o) = crate::state(env).objc.objects.get_mut(&recv) {
         o.props.insert("playing".to_string(), 1);
         if let Some(ref path) = o.str_val {
@@ -6907,9 +6950,19 @@ fn hm_avaudioplayer_play(env: &mut Environment, regs: &mut Regs, recv: GuestUSiz
                     .copied()
                     .map(f64::from_bits)
                     .unwrap_or(1.0);
-                cmd_opt = Some(format!("PLAY\t{}\t{}\t{:.2}", path, loops, vol));
-                log_once!("audio: AVAudioPlayer play -> MediaPlayer");
+                rust_play = Some((path.clone(), loops, vol));
             }
+        }
+    }
+    if let Some((path, loops, vol)) = rust_play {
+        // Apple containers (CAF/AIFF/WAV, incl. IMA4) that Android's
+        // MediaPlayer cannot play are decoded here and fed to the ring.
+        if let Some(pcm) = crate::audio_file::decode_file(std::path::Path::new(&path)) {
+            crate::audio_file::start_player(recv, pcm, loops != 0, vol as f32);
+            log_once!("audio: AVAudioPlayer play -> decoded in-process {}", path);
+        } else {
+            cmd_opt = Some(format!("PLAY\t{}\t{}\t{:.2}", path, loops, vol));
+            log_once!("audio: AVAudioPlayer play -> MediaPlayer");
         }
     }
     if let Some(cmd) = cmd_opt {
@@ -6926,6 +6979,7 @@ fn hm_avaudioplayer_stop(env: &mut Environment, regs: &mut Regs, recv: GuestUSiz
     if let Some(o) = crate::state(env).objc.objects.get_mut(&recv) {
         o.props.insert("playing".to_string(), 0);
     }
+    crate::audio_file::stop_player(recv);
     if let Ok(mut fb) = display_buffer().lock() {
         if fb.audio_commands.len() < 32 {
             fb.audio_commands.push_back("STOP".to_string());
@@ -7386,13 +7440,15 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
         ("AUGraphAddRenderNotify", s_glNoop),
         ("AUGraphRemoveRenderNotify", s_glNoop),
         ("CAShow", s_glNoop),
-        ("AudioServicesPlaySystemSound", s_glNoop),
-        ("AudioServicesPlayAlertSound", s_glNoop),
-        ("AudioServicesPlaySystemSoundWithCompletion", s_glNoop),
-        ("AudioServicesPlayAlertSoundWithCompletion", s_glNoop),
-        ("AudioServicesCreateSystemSoundID", s_glNoop),
-        ("AudioServicesDisposeSystemSoundID", s_glNoop),
+        
+        
+        
+        
+        
+        
         ("AudioServicesAddSystemSoundCompletion", s_glNoop),
+        ("AudioServicesPlaySystemSoundWithCompletion", crate::audio_file::s_AudioServicesPlaySystemSound),
+        ("AudioServicesPlayAlertSoundWithCompletion", crate::audio_file::s_AudioServicesPlaySystemSound),
         ("AudioServicesRemoveSystemSoundCompletion", s_glNoop),
         ("AudioServicesGetPropertyInfo", s_glNoop),
         ("AudioServicesGetProperty", s_glNoop),
@@ -7431,7 +7487,7 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
         ("AudioConverterGetPropertyInfo", s_glNoop),
         ("AudioConverterSetProperty", s_glNoop),
         ("AudioConverterConvertBuffer", s_glNoop),
-        ("AudioConverterFillComplexBuffer", s_glNoop),
+        
         ("AudioConverterConvertComplexBuffer", s_glNoop),
         ("AudioFormatGetProperty", s_glNoop),
         ("AudioFormatGetPropertyInfo", s_glNoop),
@@ -7444,20 +7500,9 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
         ("AudioSessionAddPropertyListener", s_glNoop),
         ("AudioSessionRemovePropertyListener", s_glNoop),
         ("AudioSessionRemovePropertyListenerWithUserData", s_glNoop),
-        ("AudioFileOpenURL", s_glNoop),
         ("AudioFileOpenWithCallbacks", s_glNoop),
-        ("AudioFileCreateWithURL", s_glNoop),
         ("AudioFileInitializeWithCallbacks", s_glNoop),
-        ("AudioFileOptimize", s_glNoop),
-        ("AudioFileGetPropertyInfo", s_glNoop),
-        ("AudioFileGetProperty", s_glNoop),
-        ("AudioFileSetProperty", s_glNoop),
-        ("AudioFileReadBytes", s_glNoop),
-        ("AudioFileWriteBytes", s_glNoop),
-        ("AudioFileReadPacketData", s_glNoop),
         ("AudioFileReadPackets", s_glNoop),
-        ("AudioFileWritePackets", s_glNoop),
-        ("AudioFileClose", s_glNoop),
         ("AudioFileStreamOpen", s_glNoop),
         ("AudioFileStreamParseBytes", s_glNoop),
         ("AudioFileStreamSeek", s_glNoop),
@@ -7465,13 +7510,6 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
         ("AudioFileStreamGetPropertyInfo", s_glNoop),
         ("AudioFileStreamSetProperty", s_glNoop),
         ("AudioFileStreamClose", s_glNoop),
-        ("ExtAudioFileOpenURL", s_glNoop),
-        ("ExtAudioFileWrapAudioFileID", s_glNoop),
-        ("ExtAudioFileCreateWithURL", s_glNoop),
-        ("ExtAudioFileGetProperty", s_glNoop),
-        ("ExtAudioFileGetPropertyInfo", s_glNoop),
-        ("ExtAudioFileSetProperty", s_glNoop),
-        ("ExtAudioFileRead", s_glNoop),
         ("ExtAudioFileWrite", s_glNoop),
         ("ExtAudioFileWriteAsync", s_glNoop),
         ("ExtAudioFileSeek", s_glNoop),

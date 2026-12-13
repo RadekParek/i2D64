@@ -42,6 +42,11 @@ public final class MainActivity extends Activity {
         requestWindowFeature(Window.FEATURE_NO_TITLE);
         configureStatusBar();
         SettingsScreen.loadPersisted(this);
+        // Help the native side find the game session log from the Logs tab
+        // even when no game runs in this process (e.g. after an APK crash).
+        java.io.File dataDir = getExternalFilesDir(null);
+        NativeBridge.rememberSandboxRoot(new java.io.File(
+                dataDir != null ? dataDir : getFilesDir(), "sandbox").getAbsolutePath());
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
