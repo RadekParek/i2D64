@@ -1219,6 +1219,20 @@ fn parse_guest_method_list(
     if list_ptr < 0x10000 || !env.memory.is_mapped(list_ptr, 8) {
         return;
     }
+    // Executable ranges of loaded images: a guest method list read from a
+    // misaligned or truncated section can hand us arbitrary "IMP" values,
+    // and dispatching to one is a wild jump - the crash class that takes
+    // the whole process down with empty logs. A real IMP lands in some
+    // image's executable segment (host-side IMPs bypass this reader).
+    let mut text_ranges: Vec<(u64, u64)> = Vec::new();
+    for img in &env.images {
+        for seg in &img.macho.segments {
+            if seg.is_executable() && seg.vmsize > 0 {
+                let base = seg.vmaddr.wrapping_add(img.slide as u64);
+                text_ranges.push((base, base.wrapping_add(seg.vmsize)));
+            }
+        }
+    }
     let (entsize_and_flags, count) =
         unsafe { (guest_read_u32(list_ptr), guest_read_u32(list_ptr + 4)) };
     if count == 0 || count > 8192 {
@@ -1271,7 +1285,8 @@ fn parse_guest_method_list(
             (s, imp_ptr)
         };
         if let Some(sel) = sel_str {
-            if !sel.is_empty() && imp_addr >= 0x10000 {
+            let imp_in_text = text_ranges.iter().any(|&(s, e)| imp_addr >= s && imp_addr < e);
+            if !sel.is_empty() && imp_addr >= 0x10000 && imp_in_text {
                 let objc = &mut crate::state(env).objc;
                 // A guest image (lazy framework, static lib, or category)
                 // must never shadow a host implementation: the host table

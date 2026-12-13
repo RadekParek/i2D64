@@ -29,7 +29,6 @@
 
 use crate::env::Environment;
 use crate::mem::{ConstPtr, GuestUSize, MutPtr};
-use std::ffi::c_void;
 
 /// Saved guest register file. Layout is part of the assembly ABI —
 /// the trampolines below use these exact offsets.

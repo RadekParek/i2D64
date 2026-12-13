@@ -19,7 +19,7 @@ use crate::abi::{self, GuestCallBuilder, Regs};
 use crate::dyld::{is_hle_library, lookup_symbol};
 use crate::env::{Environment, GuestStop, RunOutcome};
 use crate::fixups::{
-    apply_bind, apply_bind_with_slide, apply_chained, apply_rebase, parse_chained_fixups,
+    apply_bind_with_slide, apply_chained, apply_rebase, parse_chained_fixups,
     BindResolver, ChainedImport, FixupError, ImportResolver, MemoryAccess,
 };
 use crate::macho::{
@@ -30,7 +30,7 @@ use crate::macho::{
 use crate::mem::{align_up, GuestUSize};
 use crate::memory::{MemError, PROT_EXEC, PROT_READ, PROT_WRITE};
 use crate::patcher::{encode_patch_branch, scan_sites, PatchKind, TrampolinePool, PATCH_INDEX_TAG};
-use i2d64_log::{log_dbg, log_info, log_warn};
+use i2d64_log::{log_info, log_warn};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
