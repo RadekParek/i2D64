@@ -161,6 +161,37 @@ pub fn strip_pac_preserve_scudo(ptr: GuestUSize) -> GuestUSize {
     }
 }
 
+/// Two-entry thread-local inline cache, modelled on GNUstep libobjc2's
+/// `objc_msgSend` fast path (a tiny per-thread probe before any hash
+/// lookup). Entries carry the method generation, so the registration-time
+/// invalidation that fixed the stale-IMP crash keeps working.
+#[derive(Clone, Copy, Default)]
+struct InlineCacheEntry {
+    valid: bool,
+    class_ptr: GuestUSize,
+    sel_ptr: GuestUSize,
+    is_class: bool,
+    gen: u64,
+    imp: Option<MethodImp>,
+}
+
+impl InlineCacheEntry {
+    fn matches(&self, class_ptr: GuestUSize, sel_ptr: GuestUSize, is_class: bool, gen: u64) -> bool {
+        self.valid
+            && self.gen == gen
+            && self.class_ptr == class_ptr
+            && self.sel_ptr == sel_ptr
+            && self.is_class == is_class
+    }
+}
+
+thread_local! {
+    static INLINE_A: std::cell::Cell<InlineCacheEntry> =
+        std::cell::Cell::new(InlineCacheEntry::default());
+    static INLINE_B: std::cell::Cell<InlineCacheEntry> =
+        std::cell::Cell::new(InlineCacheEntry::default());
+}
+
 impl ObjCState {
     pub fn new() -> Self {
         let mut initialized_classes = std::collections::HashSet::new();
@@ -509,9 +540,28 @@ impl ObjCState {
         if class_ptr < 0x10000 {
             return self.lookup_method(class_name, sel, is_class_method);
         }
+        let gen = self.method_gen;
+        // Fast path: the thread-local inline pair, before any hash lookup.
+        let inline_hit = INLINE_A.with(|a| {
+            let ea = a.get();
+            if ea.matches(class_ptr, sel_ptr, is_class_method, gen) {
+                return Some(ea.imp);
+            }
+            INLINE_B.with(|b| {
+                let eb = b.get();
+                if eb.matches(class_ptr, sel_ptr, is_class_method, gen) {
+                    return Some(eb.imp);
+                }
+                None
+            })
+        });
+        if let Some(hit) = inline_hit {
+            return hit;
+        }
         let key = (class_ptr, sel_ptr, is_class_method);
         if self.imp_cache_gen == self.method_gen {
             if let Some(&hit) = self.imp_cache.get(&key) {
+                self.inline_store(class_ptr, sel_ptr, is_class_method, gen, hit);
                 return hit;
             }
         } else {
@@ -520,7 +570,34 @@ impl ObjCState {
         }
         let imp = self.lookup_method(class_name, sel, is_class_method);
         self.imp_cache.insert(key, imp);
+        self.inline_store(class_ptr, sel_ptr, is_class_method, gen, imp);
         imp
+    }
+
+    /// Rotate the inline pair (B ages out, A is the newest).
+    fn inline_store(
+        &self,
+        class_ptr: GuestUSize,
+        sel_ptr: GuestUSize,
+        is_class: bool,
+        gen: u64,
+        imp: Option<MethodImp>,
+    ) {
+        let entry = InlineCacheEntry {
+            valid: true,
+            class_ptr,
+            sel_ptr,
+            is_class,
+            gen,
+            imp,
+        };
+        let _ = INLINE_A.try_with(|a| {
+            let old = a.get();
+            if old.valid {
+                let _ = INLINE_B.try_with(|b| b.set(old));
+            }
+            a.set(entry);
+        });
     }
 }
 

@@ -105,13 +105,29 @@ fn last_session_log_path() -> Option<std::path::PathBuf> {
 /// is empty because the `:game` process has already been killed.
 fn read_session_log_file(limit: usize) -> Option<String> {
     let path = last_session_log_path()?;
+    // A hard death leaves crash.log behind; surface it first so the Logs
+    // tab shows why the game process disappeared.
+    let crash = path
+        .parent()
+        .map(|d| d.join("crash.log"))
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .map(|t| {
+            let lines: Vec<&str> = t.lines().collect();
+            let skip = lines.len().saturating_sub(limit);
+            lines[skip..].join("\n")
+        })
+        .filter(|t| !t.trim().is_empty());
     let text = std::fs::read_to_string(&path).ok()?;
     if text.trim().is_empty() {
-        return None;
+        return crash;
     }
     let lines: Vec<&str> = text.lines().collect();
     let skip = lines.len().saturating_sub(limit);
-    Some(lines[skip..].join("\n"))
+    let tail = lines[skip..].join("\n");
+    Some(match crash {
+        Some(c) => format!("{c}\n{tail}"),
+        None => tail,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1421,11 +1437,22 @@ fn run_game_session(
 ) {
     remember_session_root(&sandbox_root);
     i2d64_hle::shader_cache::set_root(&sandbox_root);
+    // Prefer a real Swift runtime (Swift Android SDK's libswiftCore.so) over
+    // built-in shims when one is bundled or pointed at by env.
+    i2d64_hle::swift::init_runtime();
     let log_path = session_log_path(&sandbox_root);
     if let Some(parent) = log_path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
     apply_logger(&settings, Some(log_path.clone()));
+    // Crash persistence: if the game process dies hard (guest code faults),
+    // the ring dies with it and the Logs tab goes blank. Install handlers
+    // that leave the recent log + last objc sends in crash.log first.
+    let crash_path = log_path
+        .parent()
+        .map(|d| d.join("crash.log"))
+        .unwrap_or_else(|| std::path::PathBuf::from("crash.log"));
+    i2d64_log::install_crash_handlers(&crash_path);
     i2d64_log::log_info!(
         "=== i2D64 {} session log: {} ===",
         i2d64_log::VERSION,

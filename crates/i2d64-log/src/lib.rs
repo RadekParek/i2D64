@@ -934,3 +934,111 @@ mod noise_filter_tests {
         assert!(!trace_is_noise("glCreateShader"));
     }
 }
+
+// ---------------------------------------------------------------------------
+// Crash persistence: the game runs in a separate process that can die hard
+// (a fault in native guest code, panic, abort). The ring dies with it, so a
+// black screen used to leave no diagnostics at all. These helpers pre-open a
+// crash file and dump the ring from signal/panic handlers.
+// ---------------------------------------------------------------------------
+
+/// Raw fd of the pre-opened crash file (opened before any crash can happen,
+/// so the handler only needs `write`).
+static CRASH_FD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+/// A formatted snapshot of recent log + objc traffic, for crash dumps and
+/// the Logs tab. Allocation-based: fine for panic hooks and best-effort in
+/// signal handlers.
+pub fn crash_snapshot(max_lines: usize) -> String {
+    let mut out = String::with_capacity(16 * 1024);
+    out.push_str("=== CRASH SNAPSHOT (oldest first) ===\n");
+    for line in recent_lines(max_lines) {
+        out.push_str(&line);
+        out.push('\n');
+    }
+    out.push_str("== LAST OBJC SENDS ==\n");
+    let mut sends = recent_objc_sends();
+    let skip = sends.len().saturating_sub(32);
+    for (class, sel) in sends.drain(skip..) {
+        out.push_str(&class);
+        out.push(' ');
+        out.push_str(&sel);
+        out.push('\n');
+    }
+    out
+}
+
+fn write_all_fd(fd: i32, bytes: &[u8]) {
+    extern "C" {
+        fn write(fd: i32, buf: *const u8, count: usize) -> isize;
+    }
+    let mut off = 0usize;
+    while off < bytes.len() {
+        let n = unsafe { write(fd, bytes[off..].as_ptr(), bytes.len() - off) };
+        if n <= 0 {
+            break;
+        }
+        off += n as usize;
+    }
+}
+
+/// Dump the snapshot to the pre-opened crash file. Does nothing when
+/// [install_crash_handlers] has not run.
+pub fn dump_crash_snapshot(header: &str) {
+    let fd = CRASH_FD.load(std::sync::atomic::Ordering::Relaxed);
+    if fd < 0 {
+        return;
+    }
+    let mut text = String::from("\n===== ");
+    text.push_str(header);
+    text.push_str(" =====\n");
+    text.push_str(&crash_snapshot(600));
+    write_all_fd(fd, text.as_bytes());
+}
+
+/// Install fatal-signal handlers and a panic hook that leave the recent log
+/// behind in `crash_path` before the process dies. The file is created and
+/// held open here so the handler never depends on the allocator being
+/// healthy. Idempotent.
+pub fn install_crash_handlers(crash_path: &std::path::Path) {
+    if CRASH_FD.load(std::sync::atomic::Ordering::Relaxed) >= 0 {
+        return;
+    }
+    if let Some(parent) = crash_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    match std::fs::File::create(crash_path) {
+        Ok(f) => {
+            use std::os::unix::io::AsRawFd;
+            let fd = f.as_raw_fd();
+            std::mem::forget(f); // keep the fd for the process lifetime
+            CRASH_FD.store(fd, std::sync::atomic::Ordering::Relaxed);
+        }
+        Err(_) => return,
+    }
+
+    extern "C" {
+        fn signal(sig: i32, handler: usize) -> usize;
+        fn raise(sig: i32) -> i32;
+    }
+    extern "C" fn fatal_handler(sig: i32) {
+        dump_crash_snapshot(&format!("FATAL SIGNAL {sig}"));
+        // Restore the default disposition and re-raise so the platform
+        // records the real termination status.
+        unsafe {
+            signal(sig, 0 /* SIG_DFL */);
+            raise(sig);
+        }
+    }
+    for sig in [4, 5, 6, 7, 8, 11, 12] {
+        // SIGILL, SIGTRAP, SIGABRT, SIGBUS, SIGFPE, SIGSEGV, SIGSYS
+        unsafe { signal(sig, fatal_handler as usize) };
+    }
+
+    // Panic hook: preserve previous behaviour after dumping.
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        dump_crash_snapshot(&format!("RUST PANIC: {info}"));
+        previous(info);
+    }));
+}

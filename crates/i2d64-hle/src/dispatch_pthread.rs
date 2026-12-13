@@ -6128,6 +6128,9 @@ fn s_ios_xalloc(_env: &mut Environment, regs: &mut Regs) {
 }
 
 pub fn s_swift_allocObject(_env: &mut Environment, regs: &mut Regs) {
+    if crate::swift::try_forward_rt("swift_allocObject", regs) {
+        return;
+    }
     let metadata = regs.arg_int(0);
     let required_size = regs.arg_int(1).max(64);
     let ptr = guest_malloc(required_size).to_bits();
@@ -6142,8 +6145,27 @@ pub fn s_swift_allocObject(_env: &mut Environment, regs: &mut Regs) {
 }
 
 pub fn s_swift_retain(_env: &mut Environment, regs: &mut Regs) {
+    // Also serves bridge/unknownObject retain: forward to the loaded Swift
+    // runtime first (retain shapes are identical across the three).
+    if crate::swift::try_forward_rt("swift_retain", regs)
+        || crate::swift::try_forward_rt("swift_bridgeObjectRetain", regs)
+        || crate::swift::try_forward_rt("swift_unknownObjectRetain", regs)
+    {
+        return;
+    }
     let obj = regs.arg_int(0);
     regs.set_ret_int(obj);
+}
+
+/// `swift_release` / `swift_bridgeObjectRelease` / `swift_unknownObjectRelease`.
+pub fn s_swift_release(_env: &mut Environment, regs: &mut Regs) {
+    if crate::swift::try_forward_rt("swift_release", regs)
+        || crate::swift::try_forward_rt("swift_bridgeObjectRelease", regs)
+        || crate::swift::try_forward_rt("swift_unknownObjectRelease", regs)
+    {
+        return;
+    }
+    regs.set_ret_int(0);
 }
 
 pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
@@ -7210,11 +7232,11 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
         // Swift runtime boundary
         ("swift_allocObject", s_swift_allocObject),
         ("swift_retain", s_swift_retain),
-        ("swift_release", s_pthread_ok),
+        ("swift_release", s_swift_release),
         ("swift_bridgeObjectRetain", s_swift_retain),
-        ("swift_bridgeObjectRelease", s_pthread_ok),
+        ("swift_bridgeObjectRelease", s_swift_release),
         ("swift_unknownObjectRetain", s_swift_retain),
-        ("swift_unknownObjectRelease", s_pthread_ok),
+        ("swift_unknownObjectRelease", s_swift_release),
         ("swift_once", s_pthread_once),
         ("swift_beginAccess", s_pthread_ok),
         ("swift_endAccess", s_pthread_ok),
