@@ -6548,6 +6548,8 @@ fn s_getcwd(env: &mut Environment, regs: &mut Regs) {
 }
 
 fn s_chdir(env: &mut Environment, regs: &mut Regs) {
+    // Relative-path stat results resolve differently per cwd.
+    state(env).libc.invalidate_stat_cache();
     let Some(path) = read_cstr_arg(regs, 0) else {
         fail(env, regs, DEFAULT);
         return;
@@ -6566,6 +6568,8 @@ fn s_chdir(env: &mut Environment, regs: &mut Regs) {
 }
 
 fn s_fchdir(env: &mut Environment, regs: &mut Regs) {
+    // Relative-path stat results resolve differently per cwd.
+    state(env).libc.invalidate_stat_cache();
     let guest_fd = regs.arg_i32(0);
     let Some(host_fd) = guest_host_fd(env, guest_fd) else {
         fail(env, regs, DARWIN_EBADF);

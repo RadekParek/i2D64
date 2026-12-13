@@ -368,7 +368,7 @@ public final class SettingsScreen {
         root.addView(Ui.sectionHeader(a, "DISPLAY"));
         LinearLayout dispCard = Ui.card(a);
 
-        final Switch swRenderSwitch = new Switch(a);
+        final Switch swRenderSwitch = Ui.iosSwitch(a);
         swRenderSwitch.setChecked(prefs.getBoolean("sw_render", false));
         dispCard.addView(switchRow(a, "Software rendering (CPU)", swRenderSwitch));
         swRenderSwitch.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
@@ -379,7 +379,7 @@ public final class SettingsScreen {
             }
         });
 
-        final Switch forceCompSwitch = new Switch(a);
+        final Switch forceCompSwitch = Ui.iosSwitch(a);
         forceCompSwitch.setChecked(prefs.getBoolean("force_composition", false));
         dispCard.addView(switchRow(a, "Force Composition", forceCompSwitch));
         forceCompSwitch.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
@@ -390,7 +390,7 @@ public final class SettingsScreen {
             }
         });
 
-        final Switch showHudSwitch = new Switch(a);
+        final Switch showHudSwitch = Ui.iosSwitch(a);
         showHudSwitch.setChecked(prefs.getBoolean("show_hud", true));
         dispCard.addView(switchRow(a, "Performance stats", showHudSwitch));
         showHudSwitch.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
@@ -400,7 +400,7 @@ public final class SettingsScreen {
             }
         });
 
-        final Switch uncappedSwitch = new Switch(a);
+        final Switch uncappedSwitch = Ui.iosSwitch(a);
         uncappedSwitch.setChecked(prefs.getBoolean("uncapped_fps", false));
         dispCard.addView(switchRow(a, "Uncapped FPS", uncappedSwitch));
         uncappedSwitch.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
@@ -411,7 +411,7 @@ public final class SettingsScreen {
             }
         });
 
-        final Switch vsyncSwitch = new Switch(a);
+        final Switch vsyncSwitch = Ui.iosSwitch(a);
         vsyncSwitch.setChecked(prefs.getBoolean("vsync", true));
         dispCard.addView(switchRow(a, "ProMotion", vsyncSwitch));
         vsyncSwitch.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
@@ -493,7 +493,7 @@ public final class SettingsScreen {
         root.addView(Ui.sectionHeader(a, "EXECUTION"));
         LinearLayout execCard = Ui.card(a);
 
-        final Switch autoStubSwitch = new Switch(a);
+        final Switch autoStubSwitch = Ui.iosSwitch(a);
         autoStubSwitch.setChecked(prefs.getBoolean("auto_stub", false));
         execCard.addView(switchRow(a, "Auto-stub unimplemented APIs", autoStubSwitch));
         autoStubSwitch.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
@@ -504,7 +504,7 @@ public final class SettingsScreen {
             }
         });
 
-        final Switch netSwitch = new Switch(a);
+        final Switch netSwitch = Ui.iosSwitch(a);
         netSwitch.setChecked(prefs.getBoolean("network_access", false));
         execCard.addView(switchRow(a, "Network access", netSwitch));
         netSwitch.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {

@@ -668,14 +668,6 @@ fn load_image(
         let _ = env.memory.protect(runtime_addr, segment.vmsize, prot);
     }
 
-    // Register the image's DWARF .eh_frame with the host unwinder so C++
-    // exceptions thrown in guest code can find guest catch handlers.
-    if let Some(eh) = macho.section("__TEXT", "__eh_frame") {
-        if eh.size > 0 {
-            crate::abi::register_eh_frame(eh.addr.wrapping_add(slide as u64), eh.size);
-        }
-    }
-
     log_info!("loaded {image_name} ({} segments)", macho.segments.len());
     Ok(image_index)
 }

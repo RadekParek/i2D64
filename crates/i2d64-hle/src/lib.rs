@@ -33,6 +33,18 @@ use i2d64_core::env::Environment;
 use i2d64_core::mem::{ConstVoidPtr, GuestUSize, MutVoidPtr, MAX_C_STRING};
 use i2d64_core::memory::DARWIN_EINVAL;
 
+/// Native C helpers (src/native/fastmem.c, built by build.rs when a C
+/// compiler is available): ARM NEON raster fills with scalar fallbacks.
+#[cfg(i2d64_fastmem_c)]
+pub(crate) mod fastmem {
+    extern "C" {
+        pub fn i2d64_fill_rgba_span(dst: *mut u8, count: usize, px: u32);
+        pub fn i2d64_fill_bytes(dst: *mut u8, count: usize, b: u8);
+        #[allow(dead_code)]
+        pub fn i2d64_f32_to_i16(dst: *mut i16, src: *const f32, n: usize);
+    }
+}
+
 #[cfg(target_os = "android")]
 mod android_gles;
 

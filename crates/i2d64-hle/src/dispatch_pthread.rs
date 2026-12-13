@@ -2771,6 +2771,7 @@ pub fn s_libcpp_string_append_pkcm(_env: &mut Environment, regs: &mut Regs) {
                         (this as usize + size) as *mut u8,
                         sz,
                     );
+                    *((this as usize + size + sz) as *mut u8) = 0;
                     *((this + 23) as *mut u8) = (size + sz) as u8;
                     regs.set_ret_int(this);
                     return;
@@ -2831,6 +2832,8 @@ pub fn s_libcpp_string_push_back(_env: &mut Environment, regs: &mut Regs) {
                 let size = (tag & 0x7f) as usize;
                 if size < 22 {
                     *((this as usize + size) as *mut u8) = ch;
+                    // libc++ keeps a NUL after the chars for c_str().
+                    *((this as usize + size + 1) as *mut u8) = 0;
                     *((this + 23) as *mut u8) = (size + 1) as u8;
                     regs.set_ret_int(0);
                     return;
@@ -2839,8 +2842,10 @@ pub fn s_libcpp_string_push_back(_env: &mut Environment, regs: &mut Regs) {
                 let data_ptr = crate::guest_read_u64(this);
                 let size = crate::guest_read_u64(this + 8) as usize;
                 let cap = (crate::guest_read_u64(this + 16) & !(1u64 << 63)) as usize;
-                if data_ptr >= 0x10000 && size < cap && cap <= 64 * 1024 * 1024 {
+                // Capacity reserves one byte for the trailing NUL.
+                if data_ptr >= 0x10000 && size + 2 <= cap && cap <= 64 * 1024 * 1024 {
                     *((data_ptr as usize + size) as *mut u8) = ch;
+                    *((data_ptr as usize + size + 1) as *mut u8) = 0;
                     crate::guest_write_u64(this + 8, (size + 1) as u64);
                     regs.set_ret_int(0);
                     return;
@@ -8625,5 +8630,54 @@ mod string_pushback_fastpath_tests {
         let mut expect2 = expect.clone();
         expect2.extend_from_slice(b"xyz");
         assert_eq!(unsafe { libcpp_string_read_bytes(this) }, expect2);
+    }
+
+    /// libc++ strings keep a NUL at data[size] for c_str() - the fast
+    /// paths must too, and must never write past the reserved byte.
+    #[test]
+    fn push_back_keeps_cstr_nul_after_shrink() {
+        let mut env = Environment::new(Settings::default());
+        env.ensure_host_pool(0x6000_0000).expect("host pool");
+        let this = guest_malloc(24).to_bits();
+        unsafe { crate::guest_zero(this, 24) };
+        let push = |env: &mut Environment, ch: u8| {
+            let mut regs = Regs::new();
+            regs.x[0] = this;
+            regs.x[1] = ch as u64;
+            s_libcpp_string_push_back(env, &mut regs);
+        };
+        // Build 12 chars (SSO), verify NUL after every push.
+        for i in 0..12u64 {
+            push(&mut env, b'A' + i as u8);
+            let bytes = unsafe { libcpp_string_read_bytes(this) };
+            assert_eq!(bytes.len() as u64, i + 1);
+            // c_str() NUL: raw byte right after the last char.
+            let raw_at = |off: u64| -> u8 { unsafe { *((this + off) as *const u8) } };
+            assert_eq!(raw_at(i + 1), 0, "SSO NUL missing after push {i}");
+        }
+        // Shrink to 3 chars (stale tail "DEFGHIJKL" must be cut + NULled).
+        let mut regs = Regs::new();
+        regs.x[0] = this;
+        regs.x[1] = 3;
+        regs.x[2] = 0;
+        s_libcpp_string_resize(&mut env, &mut regs);
+        assert_eq!(unsafe { libcpp_string_read_bytes(this) }, b"ABC".to_vec());
+        // Push again: without the NUL fix this reads the stale tail.
+        push(&mut env, b'Z');
+        assert_eq!(unsafe { libcpp_string_read_bytes(this) }, b"ABCZ".to_vec());
+        let raw_at = |off: u64| -> u8 { unsafe { *((this + off) as *const u8) } };
+        assert_eq!(raw_at(4), 0, "SSO NUL missing after shrink+push");
+        // Cross into the heap path and verify the NUL there too.
+        for _ in 0..40 {
+            push(&mut env, b'q');
+        }
+        let bytes = unsafe { libcpp_string_read_bytes(this) };
+        assert_eq!(bytes.len(), 44);
+        assert!(bytes.ends_with(b"Z") || bytes.ends_with(b"q"));
+        let tag = unsafe { *((this + 23) as *const u8) };
+        assert!(tag & 0x80 != 0, "expected heap string");
+        let dp = unsafe { crate::guest_read_u64(this) };
+        let sz = unsafe { crate::guest_read_u64(this + 8) };
+        assert_eq!(unsafe { *((dp + sz) as *const u8) }, 0, "heap NUL missing");
     }
 }

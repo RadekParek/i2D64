@@ -93,6 +93,28 @@ final class Ui {
         }
     }
 
+    /** iOS-style accent green for "on" toggles. */
+    static final int IOS_GREEN = 0xFF34C759;
+    static final int IOS_GRAY = 0xFF787880;
+
+    /**
+     * iOS-look switch: green track+thumb when on, gray when off, clean
+     * typeface (the platform sans is the SF-style UI font on Android).
+     */
+    static android.widget.Switch iosSwitch(Context ctx) {
+        android.widget.Switch sw = new android.widget.Switch(ctx);
+        sw.setTypeface(Typeface.create("sans-serif", Typeface.NORMAL));
+        android.content.res.ColorStateList track = new android.content.res.ColorStateList(
+                new int[][]{{android.R.attr.state_checked}, {}},
+                new int[]{0x5534C759, 0xFF3A3A3C});
+        android.content.res.ColorStateList thumb = new android.content.res.ColorStateList(
+                new int[][]{{android.R.attr.state_checked}, {}},
+                new int[]{IOS_GREEN, 0xFFF2F2F7});
+        sw.setTrackTintList(track);
+        sw.setThumbTintList(thumb);
+        return sw;
+    }
+
     static int dp(Context ctx, float dp) {
         return Math.round(TypedValue.applyDimension(
                 TypedValue.COMPLEX_UNIT_DIP, dp, ctx.getResources().getDisplayMetrics()));
