@@ -652,14 +652,17 @@ impl Environment {
                 // crash ring stores raw registers and decodes at crash
                 // time (decoding per call cost more than many handlers).
                 let args = if dbg_on { self.describe_call_args(regs) } else { String::new() };
+                // Snapshot the argument registers before the handler runs:
+                // x0 comes back holding the return value.
+                let mut x = [0u64; 8];
+                x.copy_from_slice(&regs.x[..8]);
+                let call_pc = regs.pc;
                 func(self, regs);
                 if let Some(name) = name {
                     if ring_wants {
-                        let mut x = [0u64; 8];
-                        x.copy_from_slice(&regs.x[..8]);
                         i2d64_log::record_call_raw(i2d64_log::RawCall {
                             sym: name.clone(),
-                            pc: regs.pc,
+                            pc: call_pc,
                             x,
                             ret: regs.x[0],
                         });
@@ -1160,7 +1163,7 @@ impl Environment {
                 i2d64_log::CallRec::Text(t) => t.clone(),
                 i2d64_log::CallRec::Raw(r) => {
                     let mut fake = Regs::new();
-                    fake.x.copy_from_slice(&r.x);
+                    fake.x[..8].copy_from_slice(&r.x);
                     let args = self.describe_call_args(&fake);
                     format!("{} (pc {:#x}){args} -> {:#x}", r.sym, r.pc, r.ret)
                 }

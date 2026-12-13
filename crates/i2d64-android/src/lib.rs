@@ -645,7 +645,23 @@ pub extern "system" fn Java_org_i2d64_NativeBridge_nativeDeviceModels(
     _class: JClass,
 ) -> jstring {
     let mut out = String::new();
+    // Only list devices whose parameters actually differ (screen size /
+    // scale / native pixels). The table holds several models with
+    // identical hardware class - showing all of them just bloats the
+    // picker. The table is newest-first, so the newest of each class wins.
+    let mut seen: Vec<(u32, u32, u32, u32, u32)> = Vec::new();
     for m in DEVICE_MODELS {
+        let key = (
+            m.screen_points.0 as u32,
+            m.screen_points.1 as u32,
+            m.scale as u32,
+            m.native_pixels.0,
+            m.native_pixels.1,
+        );
+        if seen.contains(&key) {
+            continue;
+        }
+        seen.push(key);
         out.push_str(&format!(
             "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
             sanitize(m.id),
@@ -1518,9 +1534,6 @@ fn run_game_session(
         env.sandbox_root = sandbox_home.clone();
         env.app_bundle = Some(app_dir.clone());
         i2d64_hle::register_all(env);
-        // Resolve the guest C++ runtime imports to the host cxxabi so
-        // guest `throw` unwinds into guest `catch` handlers.
-        i2d64_core::abi::install_cxxabi_forwarding(env);
         let state = i2d64_hle::state(env);
         state.graphics.splash_screens = splashes;
         state.libc.bundle_path = Some(app_dir.clone());
@@ -1555,7 +1568,6 @@ fn run_game_session(
                     format!("CFFIXED_USER_HOME={}", sandbox_home.to_string_lossy()),
                     format!("TMPDIR={}/tmp", sandbox_home.to_string_lossy()),
                 ];
-                i2d64_core::abi::mark_main_guest_thread();
                 match run_main(env, &args, &env_vars) {
                     Ok(RunOutcome::Exited(code)) | Ok(RunOutcome::GuestExit(code)) => {
                         i2d64_log::log_info!("guest main exited with code {}", code);
@@ -2136,11 +2148,68 @@ fn read_active_driver_id(files_dir: &str) -> Option<String> {
 
 /// Validate a driver .so by loading it and probing the Vulkan globals.
 /// Returns Ok((api_version_u32, gpu_note)) or Err(reason).
+/// dlopen a library, resolving missing system dependencies first.
+///
+/// Standalone dlopen() from app storage cannot see the system linker
+/// namespaces, so a driver that links e.g. `libhardware.so` fails with
+/// "library ... not found". We parse the missing name and pre-load it
+/// (RTLD_GLOBAL) from the standard system directories, then retry.
+/// Returns the handle or the last dlerror message.
+fn dlopen_with_deps(cpath: *const libc::c_char, flags: libc::c_int) -> *mut libc::c_void {
+    unsafe {
+        let mut handle = libc::dlopen(cpath, flags);
+        for _ in 0..8 {
+            if !handle.is_null() {
+                return handle;
+            }
+            libc::dlerror();
+            let err_ptr = libc::dlerror();
+            if err_ptr.is_null() {
+                return std::ptr::null_mut();
+            }
+            let err = std::ffi::CStr::from_ptr(err_ptr)
+                .to_string_lossy()
+                .into_owned();
+            // "dlopen failed: library "libhardware.so" not found"
+            let missing = match err.split("library \"").nth(1) {
+                Some(rest) => match rest.split('"').next() {
+                    Some(name) if !name.is_empty() && name.len() < 128 => name.to_string(),
+                    _ => return std::ptr::null_mut(),
+                },
+                None => return std::ptr::null_mut(),
+            };
+            let mut loaded = false;
+            for dir in [
+                "/system/lib64/",
+                "/system/lib/",
+                "/vendor/lib64/",
+                "/vendor/lib/",
+                "/system/lib64/vndk-sp/",
+                "/apex/com.android.runtime/lib64/bionic/",
+            ] {
+                let cand = std::ffi::CString::new(format!("{dir}{missing}")).unwrap();
+                let dep = libc::dlopen(cand.as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL);
+                if !dep.is_null() {
+                    loaded = true;
+                    break;
+                }
+                libc::dlerror();
+            }
+            if !loaded {
+                // Not a system library - keep the original error.
+                return std::ptr::null_mut();
+            }
+            handle = libc::dlopen(cpath, flags);
+        }
+        handle
+    }
+}
+
 fn validate_driver_so(so_path: &std::path::Path) -> Result<(u32, String), String> {
     use std::ffi::CString;
     let cpath = CString::new(so_path.to_string_lossy().as_bytes()).map_err(|e| e.to_string())?;
     unsafe {
-        let handle = libc::dlopen(cpath.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
+        let handle = dlopen_with_deps(cpath.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
         if handle.is_null() {
             let e = std::ffi::CStr::from_ptr(libc::dlerror())
                 .to_string_lossy()

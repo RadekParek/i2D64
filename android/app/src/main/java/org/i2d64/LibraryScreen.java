@@ -362,6 +362,8 @@ public final class LibraryScreen {
 
         TextView archText = new TextView(a);
         archText.setText(archLabel);
+        archText.setSingleLine(true);
+        archText.setIncludeFontPadding(false);
         archText.setTextColor(archFg);
         archText.setTextSize(11.5f);
         archText.setTypeface(Typeface.create(Typeface.MONOSPACE, Typeface.BOLD));
@@ -375,9 +377,11 @@ public final class LibraryScreen {
 
         if (e.encrypted) {
             TextView encBadge = Ui.badge(a, "encrypted", 0xFF3B1D1D, Ui.DANGER);
+            encBadge.setSingleLine(true);
             badges.addView(encBadge, blp);
         } else if (e.isSwift) {
             TextView swBadge = Ui.badge(a, "swift", 0xFF2E1E0F, Ui.ACCENT);
+            swBadge.setSingleLine(true);
             badges.addView(swBadge, blp);
         }
         meta.addView(badges);

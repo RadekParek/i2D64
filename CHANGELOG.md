@@ -1,5 +1,49 @@
 # Changelog
 
+## 2026-12-14 — Round 40: Minecraft breakage reverted and fixed, config UX, driver import, NEON
+
+### Fixed
+- **Minecraft runs again** (round 39 broke MC 0.10.4 blackscreen and MC 1.17
+  stuck on splash). The C++ exception-forwarding experiment is reverted in
+  full, and three real bugs it coincided with are fixed:
+  - crash reporter no longer panics on its own decode path (copy size
+    mismatch), which had replaced proper crash reports with "guest HLE panic";
+  - the libc++ string fast paths now keep the c_str() trailing NUL (and
+    reserve room for it) — a missing NUL corrupted string tails, which is
+    exactly the kind of path/title garbage a blackscreen follows;
+  - the call-log snapshots argument registers before the call runs (they
+    were captured after, so x0 showed return values);
+  - the stat cache is invalidated on chdir so relative-path stats can't
+    go stale.
+- **Custom driver import**: driver .so files that link system libraries
+  (e.g. `libhardware.so`) failed to dlopen from app storage. Missing system
+  dependencies are now pre-loaded from the standard system directories and
+  the load retried, both at import validation and at driver application.
+
+### Added
+- **Per-game config**: new master switch "Use custom per game config" at the
+  very top (OFF by default). Off = the game follows the global settings
+  (exactly as before); on = the per-game values below override them. The
+  dialog now opens full-page.
+- **Device picker is deduplicated**: only devices with different parameters
+  (screen/scale/native resolution) are listed — the newest of each class.
+- **iOS 27-style settings**: toggles are green when on and gray when off,
+  with a clean sans (SF-style) typeface throughout the switches.
+- **Optional native C library** (`src/native/fastmem.c`, built by build.rs
+  when a C compiler is available): ARM NEON accelerated raster fills, wired
+  into the framebuffer fill path, with byte-identical reference tests. Falls
+  back to the pure-Rust fill when no C compiler exists — the build never
+  depends on it.
+- Library badges (arm32/arm64 etc.) no longer wrap.
+
+### Notes
+- The Minecraft breakage was investigated on both reports; the reproducible
+  bugs above are fixed and the reverted experiment is not coming back without
+  on-device proof. The ABSW2 JSON crash moved error wrappers (its own files
+  are internally encrypted; the improved call log now shows real arguments
+  and file previews), the string fix may resolve it — if it still crashes,
+  the next log will show the exact parse input.
+
 ## 2026-12-13 — Round 39: real C++ exception handling, loading-time CPU fixes, Custom driver import, per-game config
 
 - **Guest C++ exceptions now actually unwind** (the root fix for Minecraft's

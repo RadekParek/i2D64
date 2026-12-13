@@ -36,8 +36,13 @@ public final class GameConfig {
         return c.getSharedPreferences(PREFIX + bundleId, Context.MODE_PRIVATE);
     }
 
+    /** Master switch: OFF (default) = the game follows the global settings. */
+    public static boolean customEnabled(Context c, String bundleId) {
+        return prefs(c, bundleId).getBoolean("use_custom", false);
+    }
+
     public static boolean hasOverrides(Context c, String bundleId) {
-        return !prefs(c, bundleId).getAll().isEmpty();
+        return customEnabled(c, bundleId) && prefs(c, bundleId).getAll().size() > 1;
     }
 
     /**
@@ -48,6 +53,8 @@ public final class GameConfig {
     public static void applyOverrides(Context c, String bundleId) {
         if (bundleId == null || bundleId.isEmpty()) return;
         SharedPreferences p = prefs(c, bundleId);
+        // Master switch off (the default): the game uses global settings only.
+        if (!p.getBoolean("use_custom", false)) return;
         if (p.getAll().isEmpty()) return;
         SharedPreferences g = c.getSharedPreferences(SettingsScreen.PREFS, Context.MODE_PRIVATE);
         SharedPreferences.Editor ge = g.edit();
@@ -76,9 +83,10 @@ public final class GameConfig {
         final Dialog d = new Dialog(a, android.R.style.Theme_Black_NoTitleBar);
         d.requestWindowFeature(Window.FEATURE_NO_TITLE);
         if (d.getWindow() != null) {
+            // Full-page dialog (per request).
             d.getWindow().setLayout(
                     WindowManager.LayoutParams.MATCH_PARENT,
-                    WindowManager.LayoutParams.WRAP_CONTENT);
+                    WindowManager.LayoutParams.MATCH_PARENT);
         }
 
         LinearLayout box = new LinearLayout(a);
@@ -89,13 +97,41 @@ public final class GameConfig {
         TextView head = Ui.title(a, "Config: " + e.title, 16f);
         box.addView(head);
         TextView sub = Ui.subtitle(a, e.bundleId.isEmpty() ? e.executable : e.bundleId);
-        sub.setPadding(0, Ui.dp(a, 2), 0, Ui.dp(a, 8));
+        sub.setPadding(0, Ui.dp(a, 2), 0, Ui.dp(a, 4));
         box.addView(sub);
+
+        // Master switch (first, above everything): off = the game uses the
+        // global settings; on = the per-game values below override them.
+        final android.widget.Switch master = Ui.iosSwitch(a);
+        master.setText("Use custom per game config");
+        master.setTextColor(Ui.TEXT_PRIMARY);
+        master.setTextSize(15f);
+        master.setChecked(p.getBoolean("use_custom", false));
+        box.addView(master);
+
+        TextView masterHint = Ui.subtitle(a,
+                master.isChecked()
+                        ? "This game overrides the global settings below."
+                        : "Off: this game follows the current global settings.");
+        masterHint.setPadding(0, 0, 0, Ui.dp(a, 6));
+        box.addView(masterHint);
 
         ScrollView sv = new ScrollView(a);
         LinearLayout form = new LinearLayout(a);
         form.setOrientation(LinearLayout.VERTICAL);
         sv.addView(form);
+        final LinearLayout formWrap = form;
+        form.setVisibility(master.isChecked() ? View.VISIBLE : View.GONE);
+        master.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
+            @Override
+            public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
+                p.edit().putBoolean("use_custom", isChecked).apply();
+                formWrap.setVisibility(isChecked ? View.VISIBLE : View.GONE);
+                masterHint.setText(isChecked
+                        ? "This game overrides the global settings below."
+                        : "Off: this game follows the current global settings.");
+            }
+        });
 
         // Device model
         form.addView(Ui.sectionHeader(a, "DEVICE MODEL"));
@@ -178,7 +214,7 @@ public final class GameConfig {
         form.addView(gfxGroup);
 
         LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, Ui.dp(a, 320));
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f);
         slp.topMargin = Ui.dp(a, 8);
         box.addView(sv, slp);
 
@@ -229,7 +265,7 @@ public final class GameConfig {
 
     private static void addToggle(Activity a, LinearLayout form, final SharedPreferences p,
                                   final String key, String label, boolean def) {
-        final CheckBox cb = new CheckBox(a);
+        final android.widget.Switch cb = Ui.iosSwitch(a);
         cb.setText(label);
         cb.setTextColor(Ui.TEXT_PRIMARY);
         cb.setChecked(p.getBoolean(key, def));

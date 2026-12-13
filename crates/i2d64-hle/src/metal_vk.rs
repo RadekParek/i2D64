@@ -390,6 +390,21 @@ impl DisplayBuffer {
         }
     }
 
+    /// Native (ARM NEON where available) fill of one contiguous span.
+    /// Falls back to the scalar loop when the optional C helper did not
+    /// build (no C compiler in the toolchain).
+    #[inline]
+    fn native_span(dst: &mut [u8], count: usize, px: u32) {
+        #[cfg(i2d64_fastmem_c)]
+        unsafe {
+            crate::fastmem::i2d64_fill_rgba_span(dst.as_mut_ptr(), count, px);
+        }
+        #[cfg(not(i2d64_fastmem_c))]
+        for i in 0..count {
+            dst[i * 4..i * 4 + 4].copy_from_slice(&px.to_le_bytes());
+        }
+    }
+
     pub fn fill_rect(&mut self, x0: i32, y0: i32, rw: i32, rh: i32, color: [u8; 4]) {
         let w = self.width as i32;
         let h = self.height as i32;
@@ -399,6 +414,15 @@ impl DisplayBuffer {
         let ey = (y0 + rh).clamp(0, h);
         let alpha = color[3] as u32;
         if alpha == 0 {
+            return;
+        }
+        if alpha == 255 {
+            let px = u32::from_le_bytes(color);
+            for y in sy..ey {
+                let idx = ((y * w + sx) as usize) * 4;
+                let count = (ex - sx) as usize;
+                Self::native_span(&mut self.rgba[idx..], count, px);
+            }
             return;
         }
         for y in sy..ey {
@@ -8373,5 +8397,56 @@ mod bgra_swizzle_tests {
     fn swizzle_handles_empty_rows() {
         let mut dst = [0u8; 0];
         swizzle_row_to_rgba(&mut dst, &[], false);
+    }
+}
+
+#[cfg(test)]
+mod fastmem_tests {
+    use super::*;
+
+    #[test]
+    fn native_span_fill_matches_reference() {
+        for count in [0usize, 1, 2, 3, 4, 7, 8, 15, 16, 31, 64, 100] {
+            let mut a = vec![0xAAu8; count * 4 + 8];
+            let mut b = a.clone();
+            let px: u32 = 0x11223344;
+            let bytes = px.to_le_bytes();
+            // reference: per-pixel writes
+            for i in 0..count {
+                b[i * 4..i * 4 + 4].copy_from_slice(&bytes);
+            }
+            DisplayBuffer::native_span(&mut a, count, px);
+            assert_eq!(a, b, "span fill mismatch at count={count}");
+            // guard bytes untouched
+            assert_eq!(a[count * 4..], vec![0xAAu8; 8]);
+        }
+    }
+
+    #[test]
+    fn fill_rect_opaque_matches_reference() {
+        let mut d = DisplayBuffer::new(20, 12);
+        let mut r = DisplayBuffer::new(20, 12);
+        // paint a rect with alpha 255 and check byte equality with a
+        // manual reference implementation.
+        d.fill_rect(3, 2, 7, 5, [10, 20, 30, 255]);
+        for y in 2..7 {
+            for x in 3..10 {
+                let idx = (y as usize * 20 + x as usize) * 4;
+                r.rgba[idx..idx + 4].copy_from_slice(&[10, 20, 30, 255]);
+            }
+        }
+        assert_eq!(d.rgba, r.rgba);
+        // blended fill still behaves
+        d.fill_rect(0, 0, 20, 12, [255, 255, 255, 128]);
+        assert_eq!(d.rgba[3], 255, "blend keeps opaque dst alpha");
+    }
+
+    #[test]
+    fn fill_all_matches_reference() {
+        let mut d = DisplayBuffer::new(7, 3);
+        d.clear(1, 2, 3, 4);
+        for px in d.rgba.chunks_exact(4) {
+            assert_eq!(px, &[1, 2, 3, 4]);
+        }
     }
 }
