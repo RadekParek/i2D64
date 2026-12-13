@@ -72,6 +72,13 @@ jobs:
           bash .github/scripts/cargo-annotated.sh cargo build --release --target aarch64-linux-android -p i2d64-android
           mkdir -p android/app/src/main/jniLibs/arm64-v8a
           cp target/aarch64-linux-android/release/libi2d64_android.so android/app/src/main/jniLibs/arm64-v8a/
+          # Bundle the NDK C++ runtime: HLE exception forwarding resolves
+          # __cxa_throw / __register_frame from libc++_shared.so at runtime;
+          # without it in the APK guest C++ exceptions stay fatal.
+          CPPLIB=$(ls "$NDK_DIR"/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so 2>/dev/null | head -n 1)
+          if [ -n "$CPPLIB" ]; then
+            cp "$CPPLIB" android/app/src/main/jniLibs/arm64-v8a/
+          fi
 
       # Bundle the ANGLE driver (GLES-over-Vulkan) so the "ANGLE" graphics
       # backend works on every device, not only ROMs that ship ANGLE. The

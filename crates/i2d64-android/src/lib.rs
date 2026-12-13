@@ -176,11 +176,28 @@ fn remember_session_root(root: &std::path::Path) {
         .unwrap_or_else(|e| e.into_inner()) = Some(root.to_path_buf());
 }
 
+/// The app's sandbox root as the launcher computes it
+/// (`getExternalFilesDir(null)/sandbox`). The UI process never runs a game,
+/// so `remember_session_root` has not fired there; without this the Logs tab
+/// can never find the game process's session log after a crash.
+fn discover_session_root() -> Option<std::path::PathBuf> {
+    const CANDIDATES: [&str; 3] = [
+        "/storage/emulated/0/Android/data/org.i2d64/files/sandbox",
+        "/sdcard/Android/data/org.i2d64/files/sandbox",
+        "/data/data/org.i2d64/files/sandbox",
+    ];
+    CANDIDATES
+        .iter()
+        .map(std::path::PathBuf::from)
+        .find(|p| p.join("logs").is_dir())
+}
+
 fn last_session_log_path() -> Option<std::path::PathBuf> {
     let root = SESSION_SANDBOX_ROOT
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .clone()?;
+        .clone()
+        .or_else(discover_session_root)?;
     newest_session_log(&root.join("logs"))
 }
 
@@ -2012,28 +2029,44 @@ pub extern "system" fn Java_org_i2d64_NativeBridge_nativeReportWatchdogTimeout(
 }
 
 #[no_mangle]
+pub extern "system" fn Java_org_i2d64_NativeBridge_nativeRememberSandboxRoot(
+    mut env: JNIEnv,
+    _class: JClass,
+    path: JString,
+) {
+    let path = from_jstring(&mut env, &path);
+    if !path.is_empty() {
+        remember_session_root(std::path::Path::new(&path));
+    }
+}
+
+#[no_mangle]
 pub extern "system" fn Java_org_i2d64_NativeBridge_nativeGetLogs(
     mut env: JNIEnv,
     _class: JClass,
 ) -> jstring {
     ensure_logger();
     let mut out = String::from("== RUNTIME LOG ==\n");
+    // The persisted session file is authoritative: it survives the game
+    // process's death and holds the whole session, while this process's ring
+    // may be a fresh launcher's few lines (or empty) after an APK crash.
+    let file_lines = read_session_log_file(8192);
     let mut lines = i2d64_log::recent_lines(8192);
-    if lines.is_empty() {
-        if let Some(file_lines) = read_session_log_file(8192) {
+    if let Some(file_lines) = file_lines {
+        if lines.is_empty() {
             out.push_str("(the game process has ended; showing the last session's file)\n");
-            lines = file_lines.lines().map(str::to_string).collect();
-            out.push_str(&lines.join("\n"));
-            out.push('\n');
-            lines.clear();
-        } else {
-            out.push_str("(no log lines yet)\n");
         }
-    }
-    if !lines.is_empty() {
+        out.push_str(&file_lines);
+        if !file_lines.ends_with('\n') {
+            out.push('\n');
+        }
+    } else if !lines.is_empty() {
         out.push_str(&lines.join("\n"));
         out.push('\n');
+    } else {
+        out.push_str("(no log lines yet)\n");
     }
+    lines.clear();
     let calls = i2d64_log::recent_calls();
     out.push_str("\n== TRACED HLE CALLS ==\n");
     if calls.is_empty() {
