@@ -14,7 +14,7 @@ type EglHandle = usize;
 const EGL_NONE: i32 = 0x3038;
 const EGL_HEIGHT: i32 = 0x3056;
 const EGL_WIDTH: i32 = 0x3057;
-const EGL_OPENGL_ES_BIT: u32 = 0x1;
+const EGL_OPENGL_ES_BIT: i32 = 0x1;
 const EGL_SURFACE_TYPE: i32 = 0x3033;
 const EGL_PBUFFER_BIT: i32 = 0x0001;
 const EGL_RENDERABLE_TYPE: i32 = 0x3040;
@@ -1527,12 +1527,10 @@ macro_rules! default_ret {
 
 gles1! {
     fn glAlphaFunc(func: u32 = x 0, ref_: f32 = v 0);
-    fn glClearDepthf(depth: f32 = v 0);
     fn glClipPlanef(plane: u32 = x 0, equation: *const f32 = x 1);
     fn glColor4f(red: f32 = v 0, green: f32 = v 1, blue: f32 = v 2, alpha: f32 = v 3);
     fn glColor4ub(red: u8 = x 0, green: u8 = x 1, blue: u8 = x 2, alpha: u8 = x 3);
     fn glColorPointer(size: i32 = x 0, value_type: u32 = x 1, stride: i32 = x 2, pointer: *const c_void = x 3);
-    fn glDepthRangef(near: f32 = v 0, far: f32 = v 1);
     fn glDisableClientState(array: u32 = x 0);
     fn glEnableClientState(array: u32 = x 0);
     fn glFrustumf(left: f32 = v 0, right: f32 = v 1, bottom: f32 = v 2, top: f32 = v 3, near: f32 = v 4, far: f32 = v 5);
@@ -1616,7 +1614,9 @@ fn gluLookAt(env: &mut Environment, regs: &mut Regs) {
     // Nine floats: d0..d7 then the packed 32-bit stack slot.
     let eye = [regs.arg_f32(0), regs.arg_f32(1), regs.arg_f32(2)];
     let center = [regs.arg_f32(3), regs.arg_f32(4), regs.arg_f32(5)];
-    let up = [regs.arg_f32(6), regs.arg_f32(7), argument!(regs, stack, 0, f32)];
+    // The ninth float arrives in the packed stack slot (d0..d7 hold eight).
+    let up_z = unsafe { argument!(regs, stack, 0, f32) };
+    let up = [regs.arg_f32(6), regs.arg_f32(7), up_z];
     let m = crate::metal_vk::look_at_matrix(eye, center, up);
     es1::glMultMatrixf(m.as_ptr());
 }
