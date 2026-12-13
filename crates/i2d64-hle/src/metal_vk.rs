@@ -67,6 +67,34 @@ pub struct DisplayBuffer {
     pub keyboard_text: VecDeque<char>,
 }
 
+/// Rewrite one row of four-byte pixels into RGBA byte order.
+///
+/// iOS games upload texture pixels as BGRA (`GL_BGRA`, 0x80e1) with
+/// `GL_UNSIGNED_BYTE` or `GL_UNSIGNED_INT_8_8_8_8_REV` — both store
+/// B,G,R,A bytes on a little-endian device (`packed_argb = false`).
+/// `GL_UNSIGNED_INT_8_8_8_8` with BGRA stores A,R,G,B bytes
+/// (`packed_argb = true`). GLES drivers expect RGBA for `GL_RGBA`, so the
+/// bytes are swapped before upload — anything else renders with red and
+/// blue exchanged (purple/blue-wrong colors).
+pub(crate) fn swizzle_row_to_rgba(dst: &mut [u8], src: &[u8], packed_argb: bool) {
+    assert_eq!(dst.len(), src.len());
+    for (d, s) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+        if packed_argb {
+            // A,R,G,B -> R,G,B,A
+            d[0] = s[1];
+            d[1] = s[2];
+            d[2] = s[3];
+            d[3] = s[0];
+        } else {
+            // B,G,R,A -> R,G,B,A
+            d[0] = s[2];
+            d[1] = s[1];
+            d[2] = s[0];
+            d[3] = s[3];
+        }
+    }
+}
+
 impl DisplayBuffer {
     pub fn new(width: u32, height: u32) -> Self {
         let len = (width * height * 4) as usize;
@@ -1372,10 +1400,16 @@ fn hm_eaglcontext_init(env: &mut Environment, regs: &mut Regs, recv: GuestUSize,
     let graphics = &mut crate::state(env).graphics;
     #[cfg(target_os = "android")]
     {
-        if regs.x[2] == 3 && (_sel == "initWithAPI:" || regs.x[3] == 0) {
+        // ES2 and ES3 both run on the GPU through the native GLES bridge
+        // (ANGLE Vulkan); an ES3 context accepts the whole ES2 API and both
+        // shading-language versions. Only ES1 (fixed-function) stays on the
+        // software rasterizer, and the Software Rendering setting still
+        // forces the CPU backend.
+        let api = regs.x[2];
+        if (api == 2 || api == 3) && (_sel == "initWithAPI:" || regs.x[3] == 0) {
             if let Some(context) = crate::android_gles::Context::new(&backend) {
                 graphics.android_gles.insert(recv, context);
-                log_info!("Android GLES: created an EAGL ES 3 context ({backend} backend)");
+                log_info!("Android GLES: created an EAGL ES {api} context ({backend} backend)");
                 regs.set_ret_int(recv);
                 return;
             }
@@ -1389,7 +1423,7 @@ fn hm_eaglcontext_init(env: &mut Environment, regs: &mut Regs, recv: GuestUSize,
             return;
         }
         log_info!(
-            "EAGLContext initWithAPI:{api} -> software rasterizer (ES3 would use the native GLES bridge)",
+            "EAGLContext initWithAPI:{api} -> software rasterizer (ES2/ES3 use the native GLES bridge)",
             api = regs.x[2]
         );
     }
@@ -7855,5 +7889,30 @@ mod audio_keyboard_tests {
             let fb = display_buffer().lock().unwrap();
             assert!(fb.keyboard_commands.iter().any(|c| c == "KBHIDE"));
         }
+    }
+}
+
+#[cfg(test)]
+mod bgra_swizzle_tests {
+    use super::swizzle_row_to_rgba;
+
+    #[test]
+    fn bgra_unsigned_byte_swizzles_to_rgba() {
+        let mut dst = [0u8; 8];
+        swizzle_row_to_rgba(&mut dst, &[1, 2, 3, 4, 250, 251, 252, 253], false);
+        assert_eq!(dst, [3, 2, 1, 4, 252, 251, 250, 253]);
+    }
+
+    #[test]
+    fn bgra_packed_argb_swizzles_to_rgba() {
+        let mut dst = [0u8; 4];
+        swizzle_row_to_rgba(&mut dst, &[9, 1, 2, 3], true);
+        assert_eq!(dst, [1, 2, 3, 9]);
+    }
+
+    #[test]
+    fn swizzle_handles_empty_rows() {
+        let mut dst = [0u8; 0];
+        swizzle_row_to_rgba(&mut dst, &[], false);
     }
 }

@@ -323,7 +323,10 @@ pub fn register_all(env: &mut Environment) {
     swift::register(&mut tables);
     xml::register(&mut tables);
     #[cfg(target_os = "android")]
-    android_gles::register(&mut tables);
+    {
+        android_gles::register(&mut tables);
+        android_gles::register_texture_overrides(&mut tables);
+    }
     #[cfg(target_os = "android")]
     shader_cache::register(&mut tables);
     env.dyld.register_all(&tables);

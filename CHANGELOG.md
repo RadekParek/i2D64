@@ -1,5 +1,27 @@
 # Changelog
 
+## 2026-12-14 — Round 36: revert rounds 34-35; GPU everywhere; BGRA color fix
+
+### Reverted
+- Everything from rounds 34 and 35 (PRs #69 and #70) is gone — the workspace is
+  byte-identical to `bc3798c` (round-33, PR #68) again. The draw-call elision cache
+  that caused black boxes and wrong textures, the texture decode cache, the HLE string
+  fast paths, and the IPA extraction identity stamps are all removed.
+
+### Fixed
+- **Purple / wrong colors (red-blue swap)** — iOS games upload texture pixels as BGRA
+  (`GL_BGRA`); GLES drivers expect RGBA. Texture uploads now swap the bytes and give the
+  driver plain RGBA (honoring the guest's unpack row length/alignment). Unit-tested.
+
+### Performance
+- **GPU rendering on everywhere by default** — ES2 games (Minecraft 0.10.4) now open on
+  the native GLES bridge (ANGLE Vulkan GPU) like ES3 games always did; only ES1
+  (fixed-function) stays on the software rasterizer. ES2-core entry points the forwarder
+  was missing (glFrontFace, glCopyTexImage(Sub)2D, glBlendEquation(Separate), glBlendColor,
+  glLineWidth, glFinish, glGetFloatv/glGetBooleanv/glGetBufferParameteriv/glGetAttachedShaders,
+  glIsEnabled/glIsTexture/glValidateProgram) are forwarded so ES2 games render correctly
+  on the GPU. The Software Rendering setting (CPU backend) remains the escape hatch.
+
 ## 2026-12-13 — Shader precompile screen + persistent shader cache
 - New persistent shader cache in `sandbox/shadercache/`: when a program
   links, the driver's own program binary is saved keyed by shader
