@@ -4684,6 +4684,635 @@ pub fn init(env: &mut Environment) {
         );
     }
 
+// ---------------------------------------------------------------------------
+// Missing NSString / NSDictionary / NSValue / NSObject selectors named by the
+// dispatch log. Real implementations: games froze at splash screens when these
+// silently returned nil.
+// ---------------------------------------------------------------------------
+
+/// `+[NSDictionary dictionaryWithObjectsAndKeys:]` - varargs, nil-terminated
+/// (Darwin passes the variadic tail on the stack).
+fn hm_nsdict_with_objects_and_keys(
+    env: &mut Environment,
+    regs: &mut Regs,
+    _recv: GuestUSize,
+    sel: &str,
+) {
+    let d = if sel.starts_with("init") && regs.x[0] >= 0x10000 {
+        regs.x[0]
+    } else {
+        crate::state(env).objc.alloc_object("NSMutableDictionary")
+    };
+    // Darwin: self/_cmd take x0/x1; the variadic words fill x2..x7 and
+    // overflow to the stack.
+    let mut words: Vec<u64> = regs.x[2..8].to_vec();
+    words.extend((0..64u64).map(|_| {
+        let _ = 0;
+        0u64
+    }));
+    let mut va = i2d64_core::abi::VariadicArgs::after_named(
+        regs,
+        i2d64_core::abi::named_stack_slots(8, 0, 0),
+    );
+    for i in 6..words.len() {
+        words[i] = va.next_int();
+    }
+    let mut it = words.into_iter();
+    for _ in 0..256 {
+        let Some(obj) = it.next() else { break };
+        if obj == 0 {
+            break;
+        }
+        let Some(key_ptr) = it.next() else { break };
+        if key_ptr == 0 {
+            break;
+        }
+        let key = crate::state(env).objc.dict_key(key_ptr);
+        if let Some(o) = crate::state(env).objc.objects.get_mut(&d) {
+            o.dict_val.insert(key.clone(), obj);
+            o.dict_key_obj.insert(key, key_ptr);
+        }
+    }
+    regs.set_ret_int(d);
+}
+
+/// Convert a parsed plist value into the matching Foundation object tree.
+fn plist_value_to_objc(env: &mut Environment, v: &i2d64_ipa::plist::Value) -> GuestUSize {
+    use i2d64_ipa::plist::Value;
+    match v {
+        Value::String(t) => crate::state(env).objc.alloc_nsstring(t),
+        Value::Integer(i) => {
+            let obj = crate::state(env).objc.alloc_object("NSNumber");
+            if let Some(o) = crate::state(env).objc.objects.get_mut(&obj) {
+                o.props.insert("int_value".to_string(), *i as u64);
+            }
+            obj
+        }
+        Value::Real(f) => {
+            let obj = crate::state(env).objc.alloc_object("NSNumber");
+            if let Some(o) = crate::state(env).objc.objects.get_mut(&obj) {
+                o.props.insert("double_value".to_string(), f.to_bits());
+            }
+            obj
+        }
+        Value::Bool(b) => {
+            let obj = crate::state(env).objc.alloc_object("NSNumber");
+            if let Some(o) = crate::state(env).objc.objects.get_mut(&obj) {
+                o.props.insert("int_value".to_string(), *b as u64);
+            }
+            obj
+        }
+        Value::Date(t) => crate::state(env).objc.alloc_nsstring(t),
+        Value::Data(bytes) => {
+            let obj = crate::state(env).objc.alloc_object("NSData");
+            if let Some(o) = crate::state(env).objc.objects.get_mut(&obj) {
+                o.bytes_val = bytes.clone();
+            }
+            obj
+        }
+        Value::Array(items) => {
+            let arr = crate::state(env).objc.alloc_object("NSMutableArray");
+            let items: Vec<GuestUSize> = items
+                .iter()
+                .map(|it| plist_value_to_objc(env, it))
+                .collect();
+            if let Some(o) = crate::state(env).objc.objects.get_mut(&arr) {
+                o.array_val = items;
+            }
+            arr
+        }
+        Value::Dict(pairs) => {
+            let d = crate::state(env).objc.alloc_object("NSMutableDictionary");
+            for (k, val) in pairs {
+                let v_obj = plist_value_to_objc(env, val);
+                let k_obj = crate::state(env).objc.alloc_nsstring(k);
+                if let Some(o) = crate::state(env).objc.objects.get_mut(&d) {
+                    o.dict_val.insert(k.clone(), v_obj);
+                    o.dict_key_obj.insert(k.clone(), k_obj);
+                }
+            }
+            d
+        }
+    }
+}
+
+/// `+[NSDictionary dictionaryWithContentsOfFile:]` - real plist reading
+/// (XML and binary) through the IPA crate's parser.
+fn hm_nsdict_with_contents_of_file(
+    env: &mut Environment,
+    regs: &mut Regs,
+    _recv: GuestUSize,
+    _sel: &str,
+) {
+    let path_ptr = regs.x[2];
+    let Some(path) = crate::state(env).objc.read_nsstring(path_ptr) else {
+        regs.set_ret_int(0);
+        return;
+    };
+    let sandbox = env.sandbox_root.clone();
+    let host_path = {
+        let s = crate::state(env);
+        s.libc.resolve_path(&sandbox, &path)
+    };
+    let bytes = std::fs::read(host_path).unwrap_or_default();
+    if bytes.is_empty() {
+        regs.set_ret_int(0);
+        return;
+    }
+    match i2d64_ipa::plist::parse(&bytes) {
+        Ok(v) => {
+            let obj = plist_value_to_objc(env, &v);
+            regs.set_ret_int(obj);
+        }
+        Err(_) => {
+            i2d64_log::log_info!("NSDictionary: unreadable plist at {path}");
+            regs.set_ret_int(0);
+        }
+    }
+}
+
+/// `+[NSString stringWithString:]` - a real copy.
+fn hm_nsstring_string_with_string(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
+    let src = crate::state(env).objc.read_nsstring(regs.x[2]).unwrap_or_default();
+    let obj = crate::state(env).objc.alloc_nsstring(&src);
+    regs.set_ret_int(obj);
+}
+
+/// `-[NSString compare:options:]` (NSComparisonResult). Options honoured:
+/// NSCaseInsensitiveSearch = 1, NSNumericSearch = 64 (digit runs compare
+/// numerically), NSLiteralSearch = 2 (byte order - same as default here).
+fn hm_nsstring_compare_options(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
+    let a = crate::state(env)
+        .objc
+        .read_nsstring(recv)
+        .unwrap_or_default()
+        .into_bytes();
+    let b = crate::state(env)
+        .objc
+        .read_nsstring(regs.x[2])
+        .unwrap_or_default()
+        .into_bytes();
+    let opts = regs.x[3] as u32;
+    let ci = opts & 1 != 0;
+    let numeric = opts & 64 != 0;
+    let (mut i, mut j) = (0usize, 0usize);
+    loop {
+        let mut x = *a.get(i).unwrap_or(&0);
+        let mut y = *b.get(j).unwrap_or(&0);
+        if ci {
+            x = x.to_ascii_lowercase();
+            y = y.to_ascii_lowercase();
+        }
+        if numeric && x.is_ascii_digit() && y.is_ascii_digit() {
+            let (nx, ax) = take_digits(&a[i..]);
+            let (ny, ay) = take_digits(&b[j..]);
+            if nx != ny {
+                regs.set_ret_i64(if nx < ny { -1 } else { 1 });
+                return;
+            }
+            i += ax;
+            j += ay;
+            continue;
+        }
+        if x != y {
+            regs.set_ret_i64(if x < y { -1 } else { 1 });
+            return;
+        }
+        if x == 0 {
+            regs.set_ret_i64(0);
+            return;
+        }
+        i += 1;
+        j += 1;
+    }
+}
+
+fn take_digits(bytes: &[u8]) -> (u64, usize) {
+    let mut n = 0u64;
+    let mut i = 0;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        n = n.saturating_mul(10).saturating_add((bytes[i] - b'0') as u64);
+        i += 1;
+    }
+    (n, i)
+}
+
+/// `-[NSString stringByReplacingOccurrencesOfString:withString:]` and the
+/// options/range variant. Options honoured: NSCaseInsensitiveSearch = 1.
+fn hm_nsstring_replace_occurrences(
+    env: &mut Environment,
+    regs: &mut Regs,
+    recv: GuestUSize,
+    _sel: &str,
+) {
+    let hay = crate::state(env)
+        .objc
+        .read_nsstring(recv)
+        .unwrap_or_default();
+    let needle = crate::state(env)
+        .objc
+        .read_nsstring(regs.x[2])
+        .unwrap_or_default();
+    let repl = crate::state(env)
+        .objc
+        .read_nsstring(regs.x[3])
+        .unwrap_or_default();
+    let opts = regs.x[4] as u32;
+    let (start, len) = if _sel.contains("range:") {
+        (regs.x[5] as usize, regs.x[6] as usize)
+    } else {
+        (0, usize::MAX)
+    };
+    if needle.is_empty() || start > hay.len() {
+        let obj = crate::state(env).objc.alloc_nsstring(&hay);
+        regs.set_ret_int(obj);
+        return;
+    }
+    let end = start.saturating_add(len).min(hay.len());
+    let (before, rest) = hay.split_at(start);
+    let (mid, after) = rest.split_at(end - start);
+    let ci = opts & 1 != 0;
+    let out = if ci {
+        replace_ascii_ci(mid, &needle, &repl)
+    } else {
+        mid.replace(&needle, &repl)
+    };
+    let obj = crate::state(env)
+        .objc
+        .alloc_nsstring(&format!("{before}{out}{after}"));
+    regs.set_ret_int(obj);
+}
+
+fn replace_ascii_ci(hay: &str, needle: &str, repl: &str) -> String {
+    let h = hay.as_bytes();
+    let n = needle.as_bytes();
+    let mut out = String::with_capacity(hay.len());
+    let mut i = 0;
+    while i < h.len() {
+        if i + n.len() <= h.len()
+            && h[i..i + n.len()]
+                .eq_ignore_ascii_case(n)
+        {
+            out.push_str(repl);
+            i += n.len();
+        } else {
+            out.push(h[i] as char);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// `-[NSString isAbsolutePath]`
+fn hm_nsstring_is_absolute_path(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
+    let t = crate::state(env)
+        .objc
+        .read_nsstring(recv)
+        .unwrap_or_default();
+    regs.set_ret_bool(t.starts_with('/') || t.starts_with('~'));
+}
+
+/// 5x7 stroke font for `drawInRect:withFont:...` (uppercase + digits +
+/// punctuation; lowercase maps to uppercase). Rows top-to-bottom, each byte
+/// holds the 5 leftmost pixels with bit 4 = leftmost.
+const GLYPH_W: usize = 5;
+const GLYPH_H: usize = 7;
+fn glyph_rows(c: u8) -> [u8; 7] {
+    let c = c.to_ascii_uppercase();
+    match c {
+        b' ' => [0,0,0,0,0,0,0],
+        b'!' => [0x04,0x04,0x04,0x04,0x04,0x00,0x04],
+        b'"' => [0x0A,0x0A,0x00,0x00,0x00,0x00,0x00],
+        b'#' => [0x0A,0x1F,0x0A,0x0A,0x0A,0x1F,0x0A],
+        b'$' => [0x04,0x0F,0x14,0x0E,0x05,0x1E,0x04],
+        b'%' => [0x18,0x19,0x02,0x04,0x08,0x13,0x03],
+        b'&' => [0x08,0x14,0x14,0x08,0x15,0x12,0x0D],
+        b'\'' => [0x04,0x04,0x08,0x00,0x00,0x00,0x00],
+        b'(' => [0x02,0x04,0x08,0x08,0x08,0x04,0x02],
+        b')' => [0x08,0x04,0x02,0x02,0x02,0x04,0x08],
+        b'*' => [0x00,0x0A,0x04,0x1F,0x04,0x0A,0x00],
+        b'+' => [0x00,0x04,0x04,0x1F,0x04,0x04,0x00],
+        b',' => [0x00,0x00,0x00,0x00,0x00,0x04,0x08],
+        b'-' => [0x00,0x00,0x00,0x1F,0x00,0x00,0x00],
+        b'.' => [0x00,0x00,0x00,0x00,0x00,0x0C,0x0C],
+        b'/' => [0x01,0x02,0x02,0x04,0x08,0x08,0x10],
+        b'0' => [0x0E,0x11,0x13,0x15,0x19,0x11,0x0E],
+        b'1' => [0x04,0x0C,0x04,0x04,0x04,0x04,0x0E],
+        b'2' => [0x0E,0x11,0x01,0x02,0x04,0x08,0x1F],
+        b'3' => [0x1F,0x02,0x04,0x02,0x01,0x11,0x0E],
+        b'4' => [0x02,0x06,0x0A,0x12,0x1F,0x02,0x02],
+        b'5' => [0x1F,0x10,0x1E,0x01,0x01,0x11,0x0E],
+        b'6' => [0x06,0x08,0x10,0x1E,0x11,0x11,0x0E],
+        b'7' => [0x1F,0x01,0x02,0x04,0x08,0x08,0x08],
+        b'8' => [0x0E,0x11,0x11,0x0E,0x11,0x11,0x0E],
+        b'9' => [0x0E,0x11,0x11,0x0F,0x01,0x02,0x0C],
+        b':' => [0x00,0x0C,0x0C,0x00,0x0C,0x0C,0x00],
+        b';' => [0x00,0x0C,0x0C,0x00,0x0C,0x04,0x08],
+        b'<' => [0x02,0x04,0x08,0x10,0x08,0x04,0x02],
+        b'=' => [0x00,0x00,0x1F,0x00,0x1F,0x00,0x00],
+        b'>' => [0x08,0x04,0x02,0x01,0x02,0x04,0x08],
+        b'?' => [0x0E,0x11,0x01,0x02,0x04,0x00,0x04],
+        b'@' => [0x0E,0x11,0x17,0x15,0x17,0x10,0x0E],
+        b'A' => [0x0E,0x11,0x11,0x1F,0x11,0x11,0x11],
+        b'B' => [0x1E,0x11,0x11,0x1E,0x11,0x11,0x1E],
+        b'C' => [0x0E,0x11,0x10,0x10,0x10,0x11,0x0E],
+        b'D' => [0x1C,0x12,0x11,0x11,0x11,0x12,0x1C],
+        b'E' => [0x1F,0x10,0x10,0x1E,0x10,0x10,0x1F],
+        b'F' => [0x1F,0x10,0x10,0x1E,0x10,0x10,0x10],
+        b'G' => [0x0E,0x11,0x10,0x17,0x11,0x11,0x0F],
+        b'H' => [0x11,0x11,0x11,0x1F,0x11,0x11,0x11],
+        b'I' => [0x0E,0x04,0x04,0x04,0x04,0x04,0x0E],
+        b'J' => [0x07,0x02,0x02,0x02,0x02,0x12,0x0C],
+        b'K' => [0x11,0x12,0x14,0x18,0x14,0x12,0x11],
+        b'L' => [0x10,0x10,0x10,0x10,0x10,0x10,0x1F],
+        b'M' => [0x11,0x1B,0x15,0x15,0x11,0x11,0x11],
+        b'N' => [0x11,0x19,0x15,0x13,0x11,0x11,0x11],
+        b'O' => [0x0E,0x11,0x11,0x11,0x11,0x11,0x0E],
+        b'P' => [0x1E,0x11,0x11,0x1E,0x10,0x10,0x10],
+        b'Q' => [0x0E,0x11,0x11,0x11,0x15,0x12,0x0D],
+        b'R' => [0x1E,0x11,0x11,0x1E,0x14,0x12,0x11],
+        b'S' => [0x0F,0x10,0x10,0x0E,0x01,0x01,0x1E],
+        b'T' => [0x1F,0x04,0x04,0x04,0x04,0x04,0x04],
+        b'U' => [0x11,0x11,0x11,0x11,0x11,0x11,0x0E],
+        b'V' => [0x11,0x11,0x11,0x11,0x11,0x0A,0x04],
+        b'W' => [0x11,0x11,0x11,0x15,0x15,0x1B,0x11],
+        b'X' => [0x11,0x11,0x0A,0x04,0x0A,0x11,0x11],
+        b'Y' => [0x11,0x11,0x0A,0x04,0x04,0x04,0x04],
+        b'Z' => [0x1F,0x01,0x02,0x04,0x08,0x10,0x1F],
+        b'[' => [0x0E,0x08,0x08,0x08,0x08,0x08,0x0E],
+        b'\\' => [0x10,0x08,0x08,0x04,0x02,0x02,0x01],
+        b']' => [0x0E,0x02,0x02,0x02,0x02,0x02,0x0E],
+        b'^' => [0x04,0x0A,0x11,0x00,0x00,0x00,0x00],
+        b'_' => [0x00,0x00,0x00,0x00,0x00,0x00,0x1F],
+        b'|' => [0x04,0x04,0x04,0x04,0x04,0x04,0x04],
+        _ => [0x1F,0x11,0x11,0x11,0x11,0x11,0x1F],
+    }
+}
+
+/// `-[NSString drawInRect:withFont:lineBreakMode:alignment:]` - rasterize
+/// text into the current image context with the stroke font. Line break
+/// modes: 0 wrap, 1 clip tail, 2-3 head/middle treated as clip. Alignment
+/// 0 left, 1 center, 2 right.
+fn hm_nsstring_draw_in_rect(
+    env: &mut Environment,
+    regs: &mut Regs,
+    recv: GuestUSize,
+    _sel: &str,
+) {
+    let text = crate::state(env)
+        .objc
+        .read_nsstring(recv)
+        .unwrap_or_default();
+    let rect_x = regs.arg_f64(0);
+    let rect_y = regs.arg_f64(1);
+    let rect_w = regs.arg_f64(2);
+    let rect_h = regs.arg_f64(3);
+    let font_obj = regs.x[2];
+    let mode = regs.x[3] as u32;
+    let align = regs.x[4] as u32;
+    let pt = crate::state(env)
+        .objc
+        .objects
+        .get(&font_obj)
+        .and_then(|o| o.props.get("point_size").copied())
+        .map(|v| v as f64)
+        .filter(|v| *v > 0.0)
+        .unwrap_or(17.0);
+    let scale = (pt / 8.0).clamp(1.0, 8.0);
+    let adv = (GLYPH_W as f64 + 1.0) * scale;
+    let line_h = (GLYPH_H as f64 + 2.0) * scale;
+    // Resolve the destination: the current image context, else the display.
+    let ctx = crate::state(env).graphics.current_cg_context;
+    let (dst_ptr, dst_w, dst_h, dst_bpr) = {
+        let objs = &crate::state(env).objc.objects;
+        if let Some(o) = objs.get(&ctx) {
+            let data = o.props.get("data").copied().unwrap_or(0);
+            let w = o.props.get("width").copied().unwrap_or(0) as usize;
+            let h = o.props.get("height").copied().unwrap_or(0) as usize;
+            let bpr = o.props.get("bpr").copied().unwrap_or(0) as usize;
+            if data != 0 && w > 0 && h > 0 {
+                (data, w, h, bpr)
+            } else {
+                (0, 0, 0, 0)
+            }
+        } else {
+            (0, 0, 0, 0)
+        }
+    };
+    if dst_ptr == 0 {
+        regs.set_ret_int(0);
+        return;
+    }
+    let max_chars = ((rect_w / adv).max(0.0) as usize).max(1);
+    let mut line_no = 0usize;
+    let mut col = 0usize;
+    for ch in text.bytes() {
+        if ch == b'\n' {
+            line_no += 1;
+            col = 0;
+            continue;
+        }
+        if col >= max_chars {
+            if mode == 0 {
+                line_no += 1;
+                col = 0;
+            } else {
+                break;
+            }
+        }
+        if rect_y + (line_no as f64 + 1.0) * line_h > rect_y + rect_h {
+            break;
+        }
+        let line_chars = if mode == 0 {
+            max_chars.min(text.len())
+        } else {
+            max_chars
+        };
+        let align_dx = match align {
+            1 => ((line_chars as f64 * adv) - (text.len().min(max_chars) as f64 * adv)) * 0.5,
+            2 => (line_chars as f64 * adv) - (text.len().min(max_chars) as f64 * adv),
+            _ => 0.0,
+        };
+        let gx = rect_x + align_dx + col as f64 * adv;
+        let gy = rect_y + line_no as f64 * line_h;
+        let rows = glyph_rows(ch);
+        for (ry, row) in rows.iter().enumerate() {
+            for rx in 0..GLYPH_W {
+                if row & (0x10 >> rx) == 0 {
+                    continue;
+                }
+                let px0 = (gx + rx as f64 * scale) as i64;
+                let py0 = (gy + ry as f64 * scale) as i64;
+                for sy in 0..(scale.ceil() as i64) {
+                    for sx in 0..(scale.ceil() as i64) {
+                        let x = px0 + sx;
+                        let y = py0 + sy;
+                        if x < 0 || y < 0 || x as usize >= dst_w || y as usize >= dst_h {
+                            continue;
+                        }
+                        let off = y as usize * dst_bpr + x as usize * 4;
+                        unsafe {
+                            let p = (dst_ptr + off as u64) as *mut u8;
+                            *p = 255;
+                            *p.add(1) = 255;
+                            *p.add(2) = 255;
+                            *p.add(3) = 255;
+                        }
+                    }
+                }
+            }
+        }
+        col += 1;
+    }
+    regs.set_ret_int(0);
+}
+
+/// `+[NSValue valueWithPointer:]` / `-pointerValue`
+fn hm_nsvalue_value_with_pointer(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
+    let ptr = regs.x[2];
+    let obj = crate::state(env).objc.alloc_object("NSValue");
+    if let Some(o) = crate::state(env).objc.objects.get_mut(&obj) {
+        o.props.insert("pointer_value".to_string(), ptr);
+    }
+    regs.set_ret_int(obj);
+}
+
+fn hm_nsvalue_pointer_value(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
+    let v = crate::state(env)
+        .objc
+        .objects
+        .get(&recv)
+        .and_then(|o| o.props.get("pointer_value").copied())
+        .unwrap_or(0);
+    regs.set_ret_int(v);
+}
+
+/// `-[UIApplication applicationState]` - always active while a session runs.
+fn hm_uiapp_application_state(_env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
+    regs.set_ret_int(0); // UIApplicationStateActive
+}
+
+/// `-[NSObject performSelectorInBackground:withObject:]` - run the selector
+/// on a spawned guest worker (the NSThread machinery).
+fn hm_perform_selector_in_background(
+    env: &mut Environment,
+    regs: &mut Regs,
+    recv: GuestUSize,
+    _sel: &str,
+) {
+    nsthread_run_selector(env, regs.x[2], recv, regs.x[3], 0.0);
+    regs.set_ret_int(0);
+}
+
+/// `-[NSString sizeWithFont:constrainedToSize:]` - real text metrics:
+/// 0.55 em average advance, 1.2 em line height, word wrap at the width
+/// constraint. CGSize return follows the codebase convention.
+fn hm_nsstring_size_with_font(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
+    let text = crate::state(env)
+        .objc
+        .read_nsstring(recv)
+        .unwrap_or_default();
+    let font_obj = regs.x[2];
+    let pt = crate::state(env)
+        .objc
+        .objects
+        .get(&font_obj)
+        .and_then(|o| o.props.get("point_size").copied())
+        .map(|v| v as f64)
+        .filter(|v| *v > 0.0)
+        .unwrap_or(17.0);
+    let max_w = regs.arg_f64(0);
+    let line_h = pt * 1.2;
+    let advance = pt * 0.55;
+    let wrap_w = if max_w > 1.0 { max_w } else { f64::MAX };
+    let mut lines = 1usize;
+    let mut x = 0.0f64;
+    for word in text.split_inclusive(' ') {
+        let w_len = word.trim_end_matches(['\n', '\r']).chars().count() as f64 * advance;
+        if word.contains('\n') {
+            lines += word.matches('\n').count();
+            x = 0.0;
+            continue;
+        }
+        if x + w_len > wrap_w && x > 0.0 {
+            lines += 1;
+            x = w_len;
+        } else {
+            x += w_len;
+        }
+    }
+    let width = (x.max(1.0)).min(wrap_w);
+    let height = lines as f64 * line_h;
+    regs.v[0] = [width.to_bits(), 0];
+    regs.v[1] = [height.to_bits(), 0];
+}
+
+    // Missing-selector round: real implementations named by the dispatch log.
+    for cls in ["NSString", "NSMutableString"] {
+        objc.add_class_method(
+            cls,
+            "stringWithString:",
+            MethodImp::Host(hm_nsstring_string_with_string),
+        );
+        objc.add_instance_method(
+            cls,
+            "compare:options:",
+            MethodImp::Host(hm_nsstring_compare_options),
+        );
+        objc.add_instance_method(
+            cls,
+            "compare:options:range:",
+            MethodImp::Host(hm_nsstring_compare_options),
+        );
+        objc.add_instance_method(
+            cls,
+            "stringByReplacingOccurrencesOfString:withString:",
+            MethodImp::Host(hm_nsstring_replace_occurrences),
+        );
+        objc.add_instance_method(
+            cls,
+            "stringByReplacingOccurrencesOfString:withString:options:range:",
+            MethodImp::Host(hm_nsstring_replace_occurrences),
+        );
+        objc.add_instance_method(
+            cls,
+            "isAbsolutePath",
+            MethodImp::Host(hm_nsstring_is_absolute_path),
+        );
+        objc.add_instance_method(
+            cls,
+            "sizeWithFont:constrainedToSize:",
+            MethodImp::Host(hm_nsstring_size_with_font),
+        );
+        objc.add_instance_method(
+            cls,
+            "drawInRect:withFont:lineBreakMode:alignment:",
+            MethodImp::Host(hm_nsstring_draw_in_rect),
+        );
+    }
+    for cls in ["NSValue", "NSConcreteValue"] {
+        objc.add_class_method(
+            cls,
+            "valueWithPointer:",
+            MethodImp::Host(hm_nsvalue_value_with_pointer),
+        );
+        objc.add_instance_method(
+            cls,
+            "pointerValue",
+            MethodImp::Host(hm_nsvalue_pointer_value),
+        );
+    }
+    objc.add_instance_method(
+        "NSObject",
+        "performSelectorInBackground:withObject:",
+        MethodImp::Host(hm_perform_selector_in_background),
+    );
+    objc.add_instance_method(
+        "UIApplication",
+        "applicationState",
+        MethodImp::Host(hm_uiapp_application_state),
+    );
+
     // NSDictionary
     for cls in ["NSDictionary", "NSMutableDictionary"] {
         objc.add_class_method(cls, "dictionary", MethodImp::Host(hm_nsdict_new));
@@ -4703,6 +5332,26 @@ pub fn init(env: &mut Environment) {
             cls,
             "dictionaryWithObjects:forKeys:count:",
             MethodImp::Host(hm_nsdict_with_objects_keys_count),
+        );
+        objc.add_class_method(
+            cls,
+            "dictionaryWithObjectsAndKeys:",
+            MethodImp::Host(hm_nsdict_with_objects_and_keys),
+        );
+        objc.add_instance_method(
+            cls,
+            "initWithObjectsAndKeys:",
+            MethodImp::Host(hm_nsdict_with_objects_and_keys),
+        );
+        objc.add_class_method(
+            cls,
+            "dictionaryWithContentsOfFile:",
+            MethodImp::Host(hm_nsdict_with_contents_of_file),
+        );
+        objc.add_instance_method(
+            cls,
+            "initWithContentsOfFile:",
+            MethodImp::Host(hm_nsdict_with_contents_of_file),
         );
         objc.add_instance_method(
             cls,

@@ -353,6 +353,9 @@ struct GlBlitter {
     gl_enable_vertex_attrib: Option<unsafe extern "C" fn(u32)>,
     gl_vertex_attrib_ptr: Option<unsafe extern "C" fn(u32, i32, u32, u8, i32, *const c_void)>,
     gl_draw_arrays: Option<unsafe extern "C" fn(u32, i32, i32)>,
+    /// Reused host copy of the guest framebuffer: one allocation for the
+    /// whole run instead of a `Vec` clone per presented frame.
+    stage: Vec<u8>,
 }
 
 static GL_BLITTER: OnceLock<Mutex<GlBlitter>> = OnceLock::new();
@@ -377,6 +380,7 @@ fn gl_blitter() -> &'static Mutex<GlBlitter> {
             gl_enable_vertex_attrib: None,
             gl_vertex_attrib_ptr: None,
             gl_draw_arrays: None,
+            stage: Vec::new(),
         })
     })
 }
@@ -502,14 +506,24 @@ pub extern "system" fn Java_org_i2d64_NativeBridge_nativeGlRenderFrame(
     view_h: jint,
 ) {
     i2d64_hle::metal_vk::sync_host_orientation(view_w.max(1) as u32, view_h.max(1) as u32);
-    let b = gl_blitter().lock().unwrap_or_else(|e| e.into_inner());
+    let mut b = gl_blitter().lock().unwrap_or_else(|e| e.into_inner());
     if !b.loaded {
         return;
     }
-    let (fb_w, fb_h, rgba_clone) = match display_buffer().try_lock() {
-        Ok(fb) => (fb.width as i32, fb.height as i32, fb.rgba.clone()),
+    // Copy into the blitter's reused buffer instead of cloning the whole
+    // framebuffer every frame (that allocated and freed ~1.3 MB per frame).
+    // The display lock is still released before any GL call.
+    let (fb_w, fb_h) = match display_buffer().try_lock() {
+        Ok(fb) => {
+            b.stage.clear();
+            b.stage.extend_from_slice(&fb.rgba);
+            (fb.width as i32, fb.height as i32)
+        }
         Err(_) => return,
     };
+    if b.stage.is_empty() || fb_w <= 0 || fb_h <= 0 {
+        return;
+    }
     unsafe {
         if let Some(vp) = b.gl_viewport {
             vp(0, 0, view_w.max(1), view_h.max(1));
@@ -540,7 +554,7 @@ pub extern "system" fn Java_org_i2d64_NativeBridge_nativeGlRenderFrame(
                 0,
                 0x1908,
                 0x1401,
-                rgba_clone.as_ptr() as *const c_void,
+                b.stage.as_ptr() as *const c_void,
             );
         }
         if let Some(u1i) = b.gl_uniform_1i {

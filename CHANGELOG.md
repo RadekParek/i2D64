@@ -1,5 +1,46 @@
 # Changelog
 
+## 2026-12-13 — Round 45: crash-proofing the method cache + the GD method batch
+
+The contributor's two performance PRs (frame blitter staging buffer, objc
+method-lookup memoization, SWAR strncmp / allocation-free strcasecmp) were
+reconciled with main and kept; this round hardens them and fills the method
+gaps the game logs kept naming.
+
+- **Crash fix - objc method cache invalidation**: registering a class,
+  category, or ensure-class creation now bumps the cache generation.
+  Previously only individual method additions did, so a memoized guest IMP
+  could outlive its class re-registration and jump to freed code - the
+  "whole emulator dies, log just stops" failure mode.
+- **Crash fix - bounded string scans**: the SWAR/quick-scan string compares
+  clamp reads to the tracked memory region end (PROT_READ) instead of
+  trusting the one-megabyte read ceiling at pointer edges.
+- **Geometry Dash method batch** (each was a silent nil): NSDictionary
+  `dictionaryWithObjectsAndKeys:` (stack varargs), `dictionaryWithContentsOfFile:`
+  (real XML/binary plist parsing), NSString `stringWithString:`,
+  `compare:options:`(range:), `stringByReplacingOccurrencesOfString:...`,
+  `isAbsolutePath`, `sizeWithFont:constrainedToSize:` (real metrics),
+  `drawInRect:withFont:lineBreakMode:alignment:` (embedded 5x7 stroke font
+  rasterized into the image context), NSValue `valueWithPointer:`/
+  `pointerValue`, `applicationState`, `performSelectorInBackground:withObject:`,
+  CADisplayLink `addToRunLoop:forMode:`, and real UIGraphics image contexts
+  (the current-context/image pair now round-trips actual pixels instead of
+  returning empty objects).
+- **Present log gate fixed**: presents logged exactly once because the gate
+  shared the frame counter with the compositor; a dedicated counter now logs
+  every 300 presents.
+
+## 2026-12-12 — Round 44: dispatch forensics tooling + launch safety
+
+- **Silent-override audit**: every NSString class factory now prefers the
+  guest's own implementation when present (`log_missing_objc_method` names
+  the ones we still fill in), matching the instance-side policy.
+- **RawCall framing**: every call-frame snapshot carries the text callee and
+  tid, so the LAST OBJC SENDS export can be attributed per thread.
+- **Launch safety**: the emulator binds to the fastest CPU cluster and gives
+  worker threads elevated scheduling priority (matches the device's big-core
+  game threads).
+
 ## 2026-12-13 — Round 44: frozen-splash root causes (host-method shadowing) + thread-attributed call capture + fast-core pinning
 
 - **Why games froze at the splash with a live loop (GD, and likely
