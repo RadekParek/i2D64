@@ -266,38 +266,42 @@ public final class EmulatorActivity extends Activity {
         }
     }
 
-    /** Continuous AudioTrack stream of the guest's rendered PCM (44.1 kHz stereo s16). */
+    /**
+     * Continuous AudioTrack stream of the guest's rendered PCM (44.1 kHz
+     * stereo s16). Failure here used to be swallowed by a bare
+     * catch-and-ignore, which silenced every game on devices where the
+     * low-latency builder throws; now every failure is logged and the
+     * stream retries, with a classic AudioTrack as the fallback.
+     */
     private void startAudioStream() {
         if (audioRunning) return;
-        try {
-            int rate = 44100;
-            int minBuf = AudioTrack.getMinBufferSize(
-                    rate, AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT);
-            audioTrack = new AudioTrack.Builder()
-                    .setAudioAttributes(new AudioAttributes.Builder()
-                            .setUsage(AudioAttributes.USAGE_GAME)
-                            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                            .build())
-                    .setAudioFormat(new AudioFormat.Builder()
-                            .setSampleRate(rate)
-                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                            .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
-                            .build())
-                    .setBufferSizeInBytes(Math.max(minBuf, 8192) * 2)
-                    .setTransferMode(AudioTrack.MODE_STREAM)
-                    .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
-                    .build();
-            audioTrack.play();
+        if (buildAudioTrack()) {
             audioRunning = true;
             audioThread = new Thread(() -> {
                 short[] buf = new short[4096]; // 2048 frames ≈ 46 ms
                 while (audioRunning) {
                     pollGuestAudio();
+                    AudioTrack t = audioTrack;
+                    if (t == null || t.getState() != AudioTrack.STATE_INITIALIZED) {
+                        // Track construction failed or was released: retry
+                        // once a second until it succeeds.
+                        try { Thread.sleep(1000); } catch (InterruptedException e) { break; }
+                        if (!audioRunning) break;
+                        if (buildAudioTrack()) {
+                            t = audioTrack;
+                        } else {
+                            continue;
+                        }
+                    }
                     int n = NativeBridge.pullAudio(buf);
-                    if (n > 0 && audioTrack != null) {
+                    if (n > 0) {
                         try {
-                            audioTrack.write(buf, 0, n);
-                        } catch (Throwable ignored) {}
+                            t.write(buf, 0, n);
+                        } catch (Throwable e) {
+                            android.util.Log.e("i2D64", "AudioTrack.write failed", e);
+                            try { t.release(); } catch (Throwable ignored) {}
+                            audioTrack = null;
+                        }
                     } else {
                         try {
                             Thread.sleep(10);
@@ -308,7 +312,62 @@ public final class EmulatorActivity extends Activity {
                 }
             }, "i2d64-audio");
             audioThread.start();
-        } catch (Throwable ignored) {}
+        }
+    }
+
+    /** Create the AudioTrack, preferring low latency with a plain fallback. */
+    private boolean buildAudioTrack() {
+        if (audioTrack != null && audioTrack.getState() == AudioTrack.STATE_INITIALIZED) {
+            return true;
+        }
+        int rate = 44100;
+        int minBuf = AudioTrack.getMinBufferSize(
+                rate, AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT);
+        if (minBuf <= 0) {
+            android.util.Log.e("i2D64", "AudioTrack.getMinBufferSize failed: " + minBuf);
+            return false;
+        }
+        int bufferBytes = Math.max(minBuf, 8192) * 2;
+        try {
+            audioTrack = new AudioTrack.Builder()
+                    .setAudioAttributes(new AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_GAME)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                            .build())
+                    .setAudioFormat(new AudioFormat.Builder()
+                            .setSampleRate(rate)
+                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                            .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
+                            .build())
+                    .setBufferSizeInBytes(bufferBytes)
+                    .setTransferMode(AudioTrack.MODE_STREAM)
+                    .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+                    .build();
+        } catch (Throwable e) {
+            android.util.Log.w("i2D64", "low-latency AudioTrack failed, using plain: " + e);
+            try {
+                audioTrack = new AudioTrack(android.media.AudioManager.STREAM_MUSIC,
+                        rate, AudioFormat.CHANNEL_OUT_STEREO,
+                        AudioFormat.ENCODING_PCM_16BIT, bufferBytes,
+                        AudioTrack.MODE_STREAM);
+            } catch (Throwable e2) {
+                android.util.Log.e("i2D64", "AudioTrack construction failed", e2);
+                audioTrack = null;
+                return false;
+            }
+        }
+        if (audioTrack == null || audioTrack.getState() != AudioTrack.STATE_INITIALIZED) {
+            android.util.Log.e("i2D64", "AudioTrack not initialized (state="
+                    + (audioTrack == null ? -1 : audioTrack.getState()) + ")");
+            if (audioTrack != null) {
+                try { audioTrack.release(); } catch (Throwable ignored) {}
+                audioTrack = null;
+            }
+            return false;
+        }
+        audioTrack.play();
+        android.util.Log.i("i2D64", "AudioTrack started (" + bufferBytes + " byte buffer)");
+        return true;
     }
 
     private void stopAudioStream() {
@@ -421,11 +480,11 @@ public final class EmulatorActivity extends Activity {
         NativeBridge.stopGame();
         Intent result = new Intent();
         if (crash != null) {
-            result.putExtra(EXTRA_CRASH, crash.substring(0, Math.min(crash.length(), 96_000)));
+            result.putExtra(EXTRA_CRASH, crash.substring(0, Math.min(crash.length(), 512_000)));
         }
         String logs = NativeBridge.getLogs();
         if (logs != null && !logs.isEmpty()) {
-            result.putExtra(EXTRA_LOGS, logs.substring(Math.max(0, logs.length() - 64_000)));
+            result.putExtra(EXTRA_LOGS, logs.substring(Math.max(0, logs.length() - 512_000)));
         }
         setResult(RESULT_OK, result);
         super.finish();

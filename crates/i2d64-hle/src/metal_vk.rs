@@ -95,6 +95,216 @@ pub(crate) fn swizzle_row_to_rgba(dst: &mut [u8], src: &[u8], packed_argb: bool)
     }
 }
 
+/// PCM output format declared by the guest engine via
+/// `AudioUnitSetProperty(kAudioUnitProperty_StreamFormat)` or
+/// `AudioQueueNewOutput(inFormat)`. Engines render into this format; the
+/// AudioTrack ring always stores interleaved stereo s16 at 44.1 kHz, so
+/// ticks convert through [`decode_pcm_frames`] + [`resample_stereo_s16`].
+/// Ignoring this is how FMOD-style float32 output turns into silence or
+/// noise instead of music.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GuestAudioFormat {
+    pub rate: f64,
+    pub float: bool,
+    pub signed: bool,
+    pub bits: u32,
+    pub channels: u32,
+    pub noninterleaved: bool,
+}
+
+impl Default for GuestAudioFormat {
+    fn default() -> Self {
+        GuestAudioFormat {
+            rate: 44_100.0,
+            float: false,
+            signed: true,
+            bits: 16,
+            channels: 2,
+            noninterleaved: false,
+        }
+    }
+}
+
+impl GuestAudioFormat {
+    pub fn bytes_per_sample(&self) -> usize {
+        (self.bits.max(8).div_ceil(8)) as usize
+    }
+
+    pub fn bytes_per_frame(&self) -> usize {
+        self.bytes_per_sample() * self.channels.max(1) as usize
+    }
+
+    /// Parse a 40-byte `AudioStreamBasicDescription` (already read out of
+    /// guest memory). Only uncompressed LPCM is understood; anything else
+    /// returns `None` and callers keep the previous format.
+    pub fn from_asbd(rate_bits: u64, format_id: u32, flags: u32, bytes_per_frame: u32, channels: u32, bits: u32) -> Option<Self> {
+        if format_id != 0x6c70_636d {
+            return None; // 'lpcm'
+        }
+        let rate = f64::from_bits(rate_bits);
+        if !(rate >= 8_000.0 && rate <= 192_000.0) {
+            return None;
+        }
+        let bits = if bits == 0 || bits > 64 {
+            bytes_per_frame.saturating_mul(8).clamp(8, 64)
+        } else {
+            bits
+        };
+        Some(GuestAudioFormat {
+            rate,
+            float: flags & 0x1 != 0,
+            signed: flags & 0x4 != 0 || flags & 0x1 != 0,
+            bits,
+            channels: channels.clamp(1, 8),
+            noninterleaved: flags & 0x20 != 0,
+        })
+    }
+}
+
+/// Decode `frames` frames of guest PCM into interleaved stereo s16 at the
+/// source rate. `src1` carries the second channel when the engine renders
+/// non-interleaved. Unknown layouts decode as silence rather than garbage.
+pub(crate) fn decode_pcm_frames(
+    src0: &[u8],
+    src1: Option<&[u8]>,
+    frames: usize,
+    fmt: &GuestAudioFormat,
+) -> Vec<i16> {
+    let mut out = vec![0i16; frames * 2];
+    let ch = fmt.channels.max(1) as usize;
+    let bps = fmt.bytes_per_sample();
+    let interleaved = !fmt.noninterleaved;
+    for f in 0..frames {
+        for c in 0..2usize {
+            let sample = if interleaved {
+                let idx = (f * ch + c.min(ch - 1)) * bps;
+                read_sample(src0, idx, fmt)
+            } else {
+                let buf = if c == 0 { src0 } else { src1.unwrap_or(src0) };
+                read_sample(buf, f * bps, fmt)
+            };
+            out[f * 2 + c] = sample;
+        }
+    }
+    out
+}
+
+fn read_sample(buf: &[u8], byte: usize, fmt: &GuestAudioFormat) -> i16 {
+    let bps = fmt.bytes_per_sample();
+    if byte + bps > buf.len() {
+        return 0;
+    }
+    let raw = &buf[byte..byte + bps];
+    if fmt.float {
+        let v = match bps {
+            4 => f32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as f64,
+            8 => f64::from_le_bytes([raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7]]),
+            _ => 0.0,
+        };
+        (v.clamp(-1.0, 1.0) * 32767.0) as i16
+    } else {
+        match (bps, fmt.signed) {
+            (2, true) => i16::from_le_bytes([raw[0], raw[1]]),
+            (2, false) => u16::from_le_bytes([raw[0], raw[1]]) as i16,
+            (4, true) => (i32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) >> 16) as i16,
+            (1, true) => ((raw[0] as i8 as i32) << 8) as i16,
+            (1, false) => ((raw[0] as i32) << 8) as i16,
+            _ => 0,
+        }
+    }
+}
+
+/// Linear-resample interleaved stereo s16 from `src_rate` to 44.1 kHz.
+/// A no-op copy at the target rate; one frame in stays >= one frame out.
+pub(crate) fn resample_stereo_s16(input: &[i16], src_rate: f64) -> Vec<i16> {
+    const OUT_RATE: f64 = 44_100.0;
+    let frames_in = input.len() / 2;
+    if frames_in == 0 {
+        return Vec::new();
+    }
+    if (src_rate - OUT_RATE).abs() < 1.0 || src_rate <= 0.0 {
+        return input.to_vec();
+    }
+    let ratio = src_rate / OUT_RATE;
+    let frames_out = ((frames_in as f64 / ratio).floor() as usize).max(1);
+    let mut out = vec![0i16; frames_out * 2];
+    for of in 0..frames_out {
+        let pos = of as f64 * ratio;
+        let i0 = (pos.floor() as usize).min(frames_in - 1);
+        let i1 = (i0 + 1).min(frames_in - 1);
+        let t = (pos - i0 as f64) as f32;
+        for c in 0..2 {
+            let a = input[i0 * 2 + c] as f32;
+            let b = input[i1 * 2 + c] as f32;
+            out[of * 2 + c] = (a + (b - a) * t) as i16;
+        }
+    }
+    out
+}
+
+/// Column-major perspective matrix for `gluPerspective`.
+pub(crate) fn perspective_matrix(fovy_deg: f32, aspect: f32, near: f32, far: f32) -> [f32; 16] {
+    let f = 1.0 / (fovy_deg.to_radians() / 2.0).tan();
+    let mut m = [0.0f32; 16];
+    m[0] = f / aspect;
+    m[5] = f;
+    m[10] = (far + near) / (near - far);
+    m[11] = -1.0;
+    m[14] = (2.0 * far * near) / (near - far);
+    m
+}
+
+/// Column-major orthographic matrix for `gluOrtho2D` / `glOrthof`.
+pub(crate) fn ortho_matrix(l: f32, r: f32, b: f32, t: f32, n: f32, f: f32) -> [f32; 16] {
+    let mut m = [0.0f32; 16];
+    m[0] = 2.0 / (r - l);
+    m[5] = 2.0 / (t - b);
+    m[10] = -2.0 / (f - n);
+    m[12] = -(r + l) / (r - l);
+    m[13] = -(t + b) / (t - b);
+    m[14] = -(f + n) / (f - n);
+    m[15] = 1.0;
+    m
+}
+
+/// Column-major view matrix for `gluLookAt`.
+pub(crate) fn look_at_matrix(eye: [f32; 3], center: [f32; 3], up: [f32; 3]) -> [f32; 16] {
+    let sub = |a: [f32; 3], b: [f32; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    let norm = |a: [f32; 3]| {
+        let l = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt();
+        if l > 0.0 {
+            [a[0] / l, a[1] / l, a[2] / l]
+        } else {
+            a
+        }
+    };
+    let cross = |a: [f32; 3], b: [f32; 3]| {
+        [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ]
+    };
+    let f = norm(sub(center, eye));
+    let s = norm(cross(f, up));
+    let u = cross(s, f);
+    let mut m = [0.0f32; 16];
+    m[0] = s[0];
+    m[4] = s[1];
+    m[8] = s[2];
+    m[1] = u[0];
+    m[5] = u[1];
+    m[9] = u[2];
+    m[2] = -f[0];
+    m[6] = -f[1];
+    m[10] = -f[2];
+    m[12] = -(s[0] * eye[0] + s[1] * eye[1] + s[2] * eye[2]);
+    m[13] = -(u[0] * eye[0] + u[1] * eye[1] + u[2] * eye[2]);
+    m[14] = f[0] * eye[0] + f[1] * eye[1] + f[2] * eye[2];
+    m[15] = 1.0;
+    m
+}
+
 impl DisplayBuffer {
     pub fn new(width: u32, height: u32) -> Self {
         let len = (width * height * 4) as usize;
@@ -500,6 +710,8 @@ pub struct AudioQueueState {
     /// Buffers currently enqueued by the guest, in order.
     pub enqueued: VecDeque<GuestUSize>,
     pub started: bool,
+    /// PCM format declared at `AudioQueueNewOutput(inFormat, ...)`.
+    pub format: GuestAudioFormat,
 }
 
 /// PCM uploaded to an OpenAL buffer with `alBufferData`.
@@ -580,6 +792,11 @@ pub struct GraphicsState {
     pub al_sources: HashMap<u32, AlSourceState>,
     /// Monotonic sample counter fed into `AudioTimeStamp`s.
     pub audio_sample_time: u64,
+    /// Format the guest declared for AudioUnit render callbacks
+    /// (`AudioUnitSetProperty` `kAudioUnitProperty_StreamFormat`).
+    pub audio_out_format: GuestAudioFormat,
+    /// Frames driven through `tick_audio_callbacks` (telemetry).
+    pub audio_ticks: u64,
     /// Object that currently owns the soft keyboard (`becomeFirstResponder`).
     pub first_responder: GuestUSize,
     /// Text stored by emulated `UITextField`/`UITextView` instances.
@@ -651,6 +868,8 @@ impl GraphicsState {
             al_buffers: HashMap::new(),
             al_sources: HashMap::new(),
             audio_sample_time: 0,
+            audio_out_format: GuestAudioFormat::default(),
+            audio_ticks: 0,
             first_responder: 0,
             uitext_fields: HashMap::new(),
         }
@@ -1394,20 +1613,30 @@ fn hm_cametaldrawable_texture(
 fn hm_eaglcontext_init(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
     let backend = env.settings.graphics_backend.clone();
     #[cfg(target_os = "android")]
-    crate::android_gles::set_software_rendering(env.settings.software_rendering);
+    {
+        crate::android_gles::set_software_rendering(env.settings.software_rendering);
+        // The ANGLE program cache lives beside the game's data so every
+        // game keeps its own compiled-pipeline history.
+        crate::android_gles::set_program_cache_dir(std::path::Path::new(&env.sandbox_root));
+    }
     #[cfg(not(target_os = "android"))]
     let _ = &backend;
     let graphics = &mut crate::state(env).graphics;
     #[cfg(target_os = "android")]
     {
-        // ES2 and ES3 both run on the GPU through the native GLES bridge
-        // (ANGLE Vulkan); an ES3 context accepts the whole ES2 API and both
-        // shading-language versions. Only ES1 (fixed-function) stays on the
-        // software rasterizer, and the Software Rendering setting still
-        // forces the CPU backend.
+        // ES1 (fixed-function), ES2, and ES3 all run on the GPU through the
+        // native GLES bridge (ANGLE Vulkan implements every ES version);
+        // the software rasterizer remains the fallback when the bridge
+        // cannot open a context, and the Software Rendering setting forces
+        // the CPU backend.
         let api = regs.x[2];
-        if (api == 2 || api == 3) && (_sel == "initWithAPI:" || regs.x[3] == 0) {
-            if let Some(context) = crate::android_gles::Context::new(&backend) {
+        if (1..=3).contains(&api) && (_sel == "initWithAPI:" || regs.x[3] == 0) {
+            let context = if api == 1 {
+                crate::android_gles::Context::new_es1(&backend)
+            } else {
+                crate::android_gles::Context::new(&backend)
+            };
+            if let Some(context) = context {
                 graphics.android_gles.insert(recv, context);
                 log_info!("Android GLES: created an EAGL ES {api} context ({backend} backend)");
                 regs.set_ret_int(recv);
@@ -1423,7 +1652,7 @@ fn hm_eaglcontext_init(env: &mut Environment, regs: &mut Regs, recv: GuestUSize,
             return;
         }
         log_info!(
-            "EAGLContext initWithAPI:{api} -> software rasterizer (ES2/ES3 use the native GLES bridge)",
+            "EAGLContext initWithAPI:{api} -> software rasterizer (ES1/ES2/ES3 use the native GLES bridge)",
             api = regs.x[2]
         );
     }
@@ -3779,27 +4008,29 @@ fn tick_audio_callbacks(env: &mut Environment) {
         if callbacks.is_empty() {
             continue;
         }
+        // Layout of the shared io block (allocated once):
+        //   0..64    AudioTimeStamp
+        //   64..80   AudioUnitRenderActionFlags
+        //   80..128  AudioBufferList (2 AudioBuffer slots)
+        //   128..32896     plane 0 (32 KiB)
+        //   32896..65664   plane 1 (32 KiB, non-interleaved formats)
+        const PLANE: u64 = 32_768;
+        const IO_TOTAL: u64 = 128 + PLANE * 2;
         let mut io_buf = crate::state(env).graphics.audio_io_buf;
         if io_buf == 0 {
-            // Allocate AudioTimeStamp (64B) + AudioUnitRenderActionFlags (16B)
-            // + AudioBufferList (32B) + PCM (4096B)
-            io_buf = guest_malloc(4352).to_bits();
+            io_buf = guest_malloc(IO_TOTAL).to_bits();
             if io_buf != 0 {
-                unsafe {
-                    crate::guest_zero(io_buf, 4352);
-                    // AudioBufferList at io_buf + 80: mNumberBuffers = 1,
-                    // mNumberChannels = 2, mDataByteSize = 2048, mData = io_buf + 128
-                    guest_write_u32(io_buf + 80, 1);
-                    guest_write_u32(io_buf + 88, 2);
-                    guest_write_u32(io_buf + 92, 2048);
-                    guest_write_u64(io_buf + 96, io_buf + 128);
-                }
+                unsafe { crate::guest_zero(io_buf, IO_TOTAL as usize) };
                 crate::state(env).graphics.audio_io_buf = io_buf;
             }
         }
         if io_buf == 0 {
             return;
         }
+        let fmt = crate::state(env).graphics.audio_out_format;
+        let frames: u64 = 512;
+        let bpf = fmt.bytes_per_frame() as u64;
+        let bps = fmt.bytes_per_sample() as u64;
         for (proc_ptr, ref_con) in callbacks {
             if proc_ptr >= 0x10000 {
                 // OSStatus (*AURenderCallback)(void *inRefCon [x0],
@@ -3807,10 +4038,21 @@ fn tick_audio_callbacks(env: &mut Environment) {
                 //   const AudioTimeStamp *inTimeStamp [x2], UInt32 inBusNumber [x3],
                 //   UInt32 inNumberFrames [x4], AudioBufferList *ioData [x5])
                 unsafe {
-                    guest_write_u32(io_buf + 80, 1);
-                    guest_write_u32(io_buf + 88, 2);
-                    guest_write_u32(io_buf + 92, 2048);
-                    guest_write_u64(io_buf + 96, io_buf + 128);
+                    if fmt.noninterleaved {
+                        // Two single-channel buffers (deinterleaved stereo).
+                        guest_write_u32(io_buf + 80, 2);
+                        guest_write_u32(io_buf + 88, 1);
+                        guest_write_u32(io_buf + 92, (frames * bps).min(PLANE) as u32);
+                        guest_write_u64(io_buf + 96, io_buf + 128);
+                        guest_write_u32(io_buf + 104, 1);
+                        guest_write_u32(io_buf + 108, (frames * bps).min(PLANE) as u32);
+                        guest_write_u64(io_buf + 112, io_buf + 128 + PLANE);
+                    } else {
+                        guest_write_u32(io_buf + 80, 1);
+                        guest_write_u32(io_buf + 88, fmt.channels.max(1));
+                        guest_write_u32(io_buf + 92, (frames * bpf).min(PLANE) as u32);
+                        guest_write_u64(io_buf + 96, io_buf + 128);
+                    }
                     // AudioTimeStamp: mSampleTime, mHostTime,
                     // mFlags = kAudioTimeStampSampleTime|HostTime
                     let sample_time = crate::state(env).graphics.audio_sample_time;
@@ -3827,36 +4069,70 @@ fn tick_audio_callbacks(env: &mut Environment) {
                 regs.x[1] = io_buf + 64;
                 regs.x[2] = io_buf;
                 regs.x[3] = 0;
-                regs.x[4] = 512;
+                regs.x[4] = frames;
                 regs.x[5] = io_buf + 80;
                 let stack_top = env.threads.current_stack_top();
                 let _ =
                     i2d64_core::abi::call_guest_function(env, proc_ptr, &mut regs, &[], stack_top);
+                crate::state(env).graphics.audio_ticks =
+                    crate::state(env).graphics.audio_ticks.wrapping_add(1);
             }
         }
         crate::state(env).graphics.audio_sample_time = crate::state(env)
             .graphics
             .audio_sample_time
-            .wrapping_add(512);
-        // Ship the rendered PCM (512 stereo frames, s16le) to the Android
-        // AudioTrack. The ring is capped at 0.5 s so stale audio never
-        // builds up latency.
+            .wrapping_add(frames);
+        // Convert the rendered PCM to interleaved stereo s16 @ 44.1 kHz
+        // (honoring the format the guest declared) and ship it to the ring.
+        // The ring is capped at 0.5 s so stale audio never builds up latency.
+        let samples = unsafe {
+            let p0len = if fmt.noninterleaved { frames * bps } else { frames * bpf };
+            let plane0 = std::slice::from_raw_parts(
+                (io_buf + 128) as *const u8,
+                p0len.min(PLANE) as usize,
+            );
+            let plane1 = if fmt.noninterleaved {
+                Some(std::slice::from_raw_parts(
+                    (io_buf + 128 + PLANE) as *const u8,
+                    (frames * bps).min(PLANE) as usize,
+                ))
+            } else {
+                None
+            };
+            decode_pcm_frames(plane0, plane1, frames as usize, &fmt)
+        };
+        let out = resample_stereo_s16(&samples, fmt.rate);
         if let Ok(mut fb) = display_buffer().try_lock() {
             const RING_CAP: usize = 44_100;
-            for i in 0..512u64 {
-                if fb.audio_pcm.len() + 2 > RING_CAP {
+            for &s in &out {
+                if fb.audio_pcm.len() + 1 > RING_CAP {
                     break;
                 }
-                let word = unsafe { crate::guest_read_u32(io_buf + 128 + i * 4) };
-                fb.audio_pcm.push_back(word as u16 as i16);
-                fb.audio_pcm.push_back((word >> 16) as u16 as i16);
+                fb.audio_pcm.push_back(s);
             }
+        }
+        // Telemetry: one line every ~5 s of driven callbacks so a silent
+        // device still tells us whether rendering happens at all and in
+        // which format.
+        let ticks = crate::state(env).graphics.audio_ticks;
+        if ticks % 300 == 1 {
+            let ring = display_buffer()
+                .try_lock()
+                .map(|fb| fb.audio_pcm.len())
+                .unwrap_or(0);
+            log_info!(
+                "audio: callbacks={ticks} fmt={rate:.0}Hz {ch}ch {bits}bit{ni} ring={ring} samples",
+                rate = fmt.rate,
+                ch = fmt.channels,
+                bits = fmt.bits,
+                ni = if fmt.noninterleaved { " noninterleaved" } else { if fmt.float { " float" } else { "" } },
+            );
         }
     }
 }
 
 fn tick_audio_queues(env: &mut Environment) {
-    let mut jobs: Vec<(u64, u64, u64, u64)> = Vec::new();
+    let mut jobs: Vec<(u64, u64, u64, u64, GuestAudioFormat)> = Vec::new();
     {
         let graphics = &mut crate::state(env).graphics;
         for (&aq, queue) in graphics.audio_queues.iter_mut() {
@@ -3864,11 +4140,11 @@ fn tick_audio_queues(env: &mut Environment) {
                 continue;
             }
             if let Some(buffer) = queue.enqueued.pop_front() {
-                jobs.push((queue.callback, queue.user_data, aq, buffer));
+                jobs.push((queue.callback, queue.user_data, aq, buffer, queue.format));
             }
         }
     }
-    for (callback, user_data, aq, buffer) in jobs {
+    for (callback, user_data, aq, buffer, fmt) in jobs {
         if callback >= 0x10000 {
             let mut regs = Regs::new();
             regs.x[0] = user_data;
@@ -3885,14 +4161,24 @@ fn tick_audio_queues(env: &mut Environment) {
             )
         };
         if data >= 0x10000 && filled >= 2 {
-            let samples = filled.min(1 << 18) / 2;
+            let filled = filled.min(1 << 18);
+            let bpf = fmt.bytes_per_frame().max(2);
+            let frames = filled / bpf;
+            let samples = unsafe {
+                decode_pcm_frames(
+                    std::slice::from_raw_parts(data as *const u8, frames * bpf),
+                    None,
+                    frames,
+                    &fmt,
+                )
+            };
+            let out = resample_stereo_s16(&samples, fmt.rate);
             if let Ok(mut fb) = display_buffer().try_lock() {
                 const RING_CAP: usize = 44_100;
-                for i in 0..samples {
-                    if fb.audio_pcm.len() + 2 > RING_CAP {
+                for &s in &out {
+                    if fb.audio_pcm.len() + 1 > RING_CAP {
                         break;
                     }
-                    let s = unsafe { *(data as *const u16).add(i) } as i16;
                     fb.audio_pcm.push_back(s);
                 }
             }
@@ -4924,7 +5210,13 @@ pub fn s_alGetSourcei(_env: &mut Environment, regs: &mut Regs) {
 
 // ---- AudioQueue (pull model) -------------------------------------------
 
-fn audio_queue_create(env: &mut Environment, out_ptr: u64, callback: u64, user_data: u64) {
+fn audio_queue_create(
+    env: &mut Environment,
+    out_ptr: u64,
+    callback: u64,
+    user_data: u64,
+    format: GuestAudioFormat,
+) {
     let handle = guest_malloc(8).to_bits();
     if handle == 0 {
         return;
@@ -4937,6 +5229,7 @@ fn audio_queue_create(env: &mut Environment, out_ptr: u64, callback: u64, user_d
             user_data,
             enqueued: VecDeque::new(),
             started: false,
+            format,
         },
     );
     if out_ptr >= 0x1000 {
@@ -4944,17 +5237,36 @@ fn audio_queue_create(env: &mut Environment, out_ptr: u64, callback: u64, user_d
     }
 }
 
+/// Read an `AudioStreamBasicDescription*` out of guest memory.
+fn read_asbd(ptr: u64) -> Option<GuestAudioFormat> {
+    if ptr < 0x1000 {
+        return None;
+    }
+    unsafe {
+        GuestAudioFormat::from_asbd(
+            guest_read_u64(ptr),
+            guest_read_u32(ptr + 8),
+            guest_read_u32(ptr + 12),
+            guest_read_u32(ptr + 24),
+            guest_read_u32(ptr + 28),
+            guest_read_u32(ptr + 32),
+        )
+    }
+}
+
 /// `AudioQueueNewOutput(inFormat, inCallbackProc, inUserData, inRunLoop,
 /// inMode, inFlags, outAQ)`
 pub fn s_AudioQueueNewOutput(env: &mut Environment, regs: &mut Regs) {
-    audio_queue_create(env, regs.arg_int(6), regs.x[1], regs.x[2]);
+    let format = read_asbd(regs.x[0]).unwrap_or_default();
+    audio_queue_create(env, regs.arg_int(6), regs.x[1], regs.x[2], format);
     regs.set_ret_int(0);
 }
 
 /// `AudioQueueNewOutputWithDispatchQueue(outAQ, inFormat, inCallbackProc,
 /// inUserData, inCallbackQueue, inFlags)`
 pub fn s_AudioQueueNewOutputDispatch(env: &mut Environment, regs: &mut Regs) {
-    audio_queue_create(env, regs.x[0], regs.x[2], regs.x[3]);
+    let format = read_asbd(regs.x[1]).unwrap_or_default();
+    audio_queue_create(env, regs.x[0], regs.x[2], regs.x[3], format);
     regs.set_ret_int(0);
 }
 
@@ -4962,13 +5274,15 @@ pub fn s_AudioQueueNewOutputDispatch(env: &mut Environment, regs: &mut Regs) {
 /// inMode, inFlags, outAQ)` — capture is unsupported; hand out a valid
 /// handle so callers proceed.
 pub fn s_AudioQueueNewInput(env: &mut Environment, regs: &mut Regs) {
-    audio_queue_create(env, regs.arg_int(6), 0, 0);
+    let format = read_asbd(regs.x[0]).unwrap_or_default();
+    audio_queue_create(env, regs.arg_int(6), 0, 0, format);
     regs.set_ret_int(0);
 }
 
 /// `AudioQueueNewInputWithDispatchQueue(outAQ, ...)` variant.
 pub fn s_AudioQueueNewInputDispatch(env: &mut Environment, regs: &mut Regs) {
-    audio_queue_create(env, regs.x[0], 0, 0);
+    let format = read_asbd(regs.x[1]).unwrap_or_default();
+    audio_queue_create(env, regs.x[0], 0, 0, format);
     regs.set_ret_int(0);
 }
 
@@ -5501,6 +5815,24 @@ pub fn s_AudioUnitSetProperty(env: &mut Environment, regs: &mut Regs) {
     let prop_id = regs.arg_int(1) as u32;
     let in_data = regs.arg_int(4);
     let in_size = regs.arg_int(5) as usize;
+    // kAudioUnitProperty_StreamFormat = 8 -> AudioStreamBasicDescription.
+    // Remember the PCM layout the engine will render in (FMOD-style engines
+    // use float32); the tick converts it for the AudioTrack ring.
+    if prop_id == 8 && in_data >= 0x1000 && in_size >= 36 {
+        let fmt = unsafe {
+            GuestAudioFormat::from_asbd(
+                guest_read_u64(in_data),
+                guest_read_u32(in_data + 8),
+                guest_read_u32(in_data + 12),
+                guest_read_u32(in_data + 24),
+                guest_read_u32(in_data + 28),
+                guest_read_u32(in_data + 32),
+            )
+        };
+        if let Some(fmt) = fmt {
+            crate::state(env).graphics.audio_out_format = fmt;
+        }
+    }
     // kAudioUnitProperty_SetRenderCallback = 23 (0x17) -> AURenderCallbackStruct { AURenderCallback inputProc; void *inputProcRefCon; }
     if prop_id == 23 && in_data >= 0x1000 && in_size >= 16 {
         let proc_ptr = unsafe { guest_read_u64(in_data) };
@@ -5513,6 +5845,34 @@ pub fn s_AudioUnitSetProperty(env: &mut Environment, regs: &mut Regs) {
             }
         }
     }
+    regs.set_ret_int(0);
+}
+
+/// `AudioUnitAddRenderNotify(inUnit, inCallback, inRefCon)` — the notify
+/// proc has the same signature as a render callback; engines that push
+/// audio through render notifies are driven from the same tick.
+pub fn s_AudioUnitAddRenderNotify(env: &mut Environment, regs: &mut Regs) {
+    let proc_ptr = regs.arg_int(1);
+    let ref_con = regs.arg_int(2);
+    let proc_clean = crate::objc::strip_pac_preserve_scudo(proc_ptr) & !3;
+    if proc_clean >= 0x10000 {
+        let list = &mut crate::state(env).graphics.audio_render_callbacks;
+        if !list.contains(&(proc_clean, ref_con)) {
+            list.push((proc_clean, ref_con));
+        }
+    }
+    regs.set_ret_int(0);
+}
+
+/// `AudioUnitRemoveRenderNotify(inUnit, inCallback, inRefCon)`.
+pub fn s_AudioUnitRemoveRenderNotify(env: &mut Environment, regs: &mut Regs) {
+    let proc_ptr = regs.arg_int(1);
+    let ref_con = regs.arg_int(2);
+    let proc_clean = crate::objc::strip_pac_preserve_scudo(proc_ptr) & !3;
+    crate::state(env)
+        .graphics
+        .audio_render_callbacks
+        .retain(|&(p, r)| !(p == proc_clean && r == ref_con));
     regs.set_ret_int(0);
 }
 
@@ -6112,8 +6472,8 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
         ("AudioUnitRender", s_glNoop),
         ("AudioUnitProcess", s_glNoop),
         ("AudioUnitProcessMultiple", s_glNoop),
-        ("AudioUnitAddRenderNotify", s_glNoop),
-        ("AudioUnitRemoveRenderNotify", s_glNoop),
+        ("AudioUnitAddRenderNotify", s_AudioUnitAddRenderNotify),
+        ("AudioUnitRemoveRenderNotify", s_AudioUnitRemoveRenderNotify),
         ("AudioUnitAddPropertyListener", s_glNoop),
         ("AudioUnitRemovePropertyListenerWithUserData", s_glNoop),
         ("AudioComponentFindNext", s_alcOpenDevice),
@@ -7894,6 +8254,96 @@ mod audio_keyboard_tests {
 
 #[cfg(test)]
 mod bgra_swizzle_tests {
+    use super::{look_at_matrix, ortho_matrix, perspective_matrix};
+
+    #[test]
+    fn ortho_matrix_is_diagonal_for_symmetric_bounds() {
+        let m = ortho_matrix(-1.0, 1.0, -1.0, 1.0, -1.0, 1.0);
+        assert_eq!(m[0], 1.0);
+        assert_eq!(m[5], 1.0);
+        assert_eq!(m[10], -1.0);
+        assert_eq!(m[15], 1.0);
+        assert_eq!(m[12], 0.0);
+    }
+
+    #[test]
+    fn perspective_matrix_places_focal_length() {
+        let m = perspective_matrix(90.0, 1.0, 1.0, 100.0);
+        assert!((m[0] - 1.0).abs() < 1e-5);
+        assert!((m[5] - 1.0).abs() < 1e-5);
+        assert_eq!(m[11], -1.0);
+        // 2*f*n/(n-f) with n=1, f=100 is negative — the standard GL sign.
+        assert!((m[14] - (2.0 * 100.0 / (1.0 - 100.0))).abs() < 1e-4);
+    }
+
+    #[test]
+    fn look_at_matrix_translates_for_eye_offset() {
+        // Looking down -Z from (0,0,5): view = translate(0,0,-5).
+        let m = look_at_matrix([0.0, 0.0, 5.0], [0.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+        assert_eq!(&m[0..4], &[1.0, 0.0, 0.0, 0.0]);
+        assert_eq!(&m[4..8], &[0.0, 1.0, 0.0, 0.0]);
+        assert_eq!(&m[8..12], &[0.0, 0.0, 1.0, 0.0]);
+        assert!((m[14] + 5.0).abs() < 1e-5);
+        assert_eq!(m[15], 1.0);
+    }
+
+    use super::{decode_pcm_frames, resample_stereo_s16, GuestAudioFormat};
+
+    #[test]
+    fn float32_stereo_decodes_clamped() {
+        let fmt = GuestAudioFormat { rate: 44100.0, float: true, signed: true, bits: 32, channels: 2, noninterleaved: false };
+        // frames: (0.5,-0.5) then (2.0,-2.0 -> clamped)
+        let mut src = Vec::new();
+        for v in [0.5f32, -0.5, 2.0, -2.0] {
+            src.extend_from_slice(&v.to_le_bytes());
+        }
+        let out = decode_pcm_frames(&src, None, 2, &fmt);
+        assert_eq!(out[0], 16383); // 0.5 * 32767
+        assert_eq!(out[1], -16383);
+        assert_eq!(out[2], 32767);
+        assert_eq!(out[3], -32767);
+    }
+
+    #[test]
+    fn s16_mono_duplicates_to_stereo() {
+        let fmt = GuestAudioFormat { rate: 44100.0, float: false, signed: true, bits: 16, channels: 1, noninterleaved: false };
+        let src = [7i16, -9].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>();
+        let out = decode_pcm_frames(&src, None, 2, &fmt);
+        assert_eq!(out, vec![7, 7, -9, -9]);
+    }
+
+    #[test]
+    fn noninterleaved_float32_reads_both_planes() {
+        let fmt = GuestAudioFormat { rate: 48000.0, float: true, signed: true, bits: 32, channels: 2, noninterleaved: true };
+        let mut left = Vec::new();
+        let mut right = Vec::new();
+        for v in [0.25f32, -0.25] { left.extend_from_slice(&v.to_le_bytes()); }
+        for v in [0.75f32, -0.75] { right.extend_from_slice(&v.to_le_bytes()); }
+        let out = decode_pcm_frames(&left, Some(&right), 2, &fmt);
+        assert_eq!(out[0], 8191);
+        assert_eq!(out[1], 24575);
+        assert_eq!(out[2], -8191);
+        assert_eq!(out[3], -24575);
+    }
+
+    #[test]
+    fn resample_identity_and_upsample() {
+        let frames = [100i16, -100, 200, -200, 300, -300];
+        let same = resample_stereo_s16(&frames, 44100.0);
+        assert_eq!(same, frames);
+        let up = resample_stereo_s16(&frames, 22050.0);
+        // 3 frames in at half rate -> ~6 frames out
+        assert_eq!(up.len() / 2, 6);
+        assert_eq!(&up[..2], &[100, -100]);
+    }
+
+    #[test]
+    fn asbd_rejects_compressed_and_bad_rates() {
+        assert!(GuestAudioFormat::from_asbd(44100.0f64.to_bits(), 0x6c70_636d, 0xc, 4, 2, 16).is_some());
+        assert!(GuestAudioFormat::from_asbd(48000.0f64.to_bits(), 0x6161_6320, 0, 4, 2, 16).is_none());
+        assert!(GuestAudioFormat::from_asbd(44100.0f64.to_bits(), 0x6c70_636d, 0x1, 8, 2, 32).map(|f| f.float).unwrap_or(false));
+    }
+
     use super::swizzle_row_to_rgba;
 
     #[test]

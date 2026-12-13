@@ -1,5 +1,53 @@
 # Changelog
 
+## 2026-12-14 — Round 37: audio overhaul, loading hang root cause, Metal -> Vulkan top priority, ES1 on GPU
+
+### Fixed
+- **Silent audio** — AudioUnit render callbacks now honor the PCM format the engine
+  declares (`AudioUnitSetProperty` StreamFormat / `AudioQueueNewOutput` inFormat):
+  float32 / s16 / s32, mono/stereo, interleaved or not, with resampling to the
+  44.1 kHz AudioTrack ring. FMOD-style float32 output previously got misread as
+  s16. `AudioUnitAddRenderNotify`/`RemoveRenderNotify` now register real
+  callbacks. The Java AudioTrack no longer swallows construction failures —
+  every failure is logged, retried once a second, and falls back from
+  low-latency to a classic track. A one-line telemetry report (format, callback
+  count, ring depth) logs every ~5 s so silence is diagnosable from the log.
+- **The endless loading screen (root cause found)** — the CA-certificate fallback
+  had two always-false checks (`windows(11)` vs a 12-byte marker, and a DER
+  length mask that matched no real certificate). The bundle always came back
+  empty, the guest's OpenSSL failed to load its cert.pem, the Xbox Live HTTP
+  thread threw `http_exception` and died, and Minecraft 1.17 waited on it
+  forever. Both checks are fixed and regression-tested, more Android CA stores
+  are scanned (`/apex/com.android.conscrypt/cacerts` first), the cache falls
+  back to the temp dir, and a real embedded self-signed CA keeps the file
+  loadable as the absolute last resort.
+- Missing ES2-core forwarders on the GPU path (glFrontFace, glCopyTexImage(Sub)2D,
+  glBlendEquation(Separate), glBlendColor, glLineWidth, glFinish, query calls,
+  glIsEnabled/glIsTexture/glValidateProgram) — same list as round 36.
+
+### Performance
+- **"Metal -> Vulkan" is now the real, top-priority backend** — the default
+  `vulkan` setting previously fell through to the native GLES driver; it now
+  selects the ANGLE driver explicitly on the hardware Vulkan device
+  (MoltenVK-style direct translation) and is the fallback for every other
+  backend. Only an explicit "OpenGL ES 3.2" choice tries the system driver
+  first — and falls back to Metal -> Vulkan if it fails.
+- **ANGLE program cache** (EGL_ANGLE_program_cache_control, verified against
+  ANGLE's eglext_angle.h): compiled programs persist per game across sessions
+  and are seeded at startup, so shader/pipeline compilation is paid once.
+- **ES1 games render on the GPU** — fixed-function engines (Clickteam Fusion /
+  Five Nights at Freddy's, cocos2d-x / Geometry Dash) open GLES 1.1 contexts on
+  ANGLE's Vulkan path: ~45 fixed-function entry points plus real gluPerspective/
+  gluLookAt/gluOrtho2D matrix math, resolved optionally so trimmed drivers fall
+  back to the software rasterizer untouched.
+- **Loading speed** — the libc++ string fast paths return (zero-allocation SSO
+  copies and byte-view compares, the single biggest HLE cost in the loading
+  profile: ~1 s per 2 s window); texture/GL caches from round 34 stay reverted.
+
+### Logging
+- Session logs grow from the 64 KB tail cap to **512 KB** (saved file + crash
+  screen), the line ring is 8x larger and the traced-call ring 4x.
+
 ## 2026-12-14 — Round 36: revert rounds 34-35; GPU everywhere; BGRA color fix
 
 ### Reverted
