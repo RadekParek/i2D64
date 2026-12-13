@@ -284,11 +284,6 @@ impl DisplayBuffer {
             return;
         }
         let inv_denom = 1.0 / denom;
-        // Texture validity does not change during the call: check once
-        // per triangle instead of once per pixel.
-        let tex_ok = tex.filter(|t| {
-            t.width > 0 && t.height > 0 && t.rgba.len() >= (t.width * t.height * 4) as usize
-        });
         for py in min_y..=max_y {
             let fy = py as f32 + 0.5;
             let row_off = (py * fb_w) as usize;
@@ -306,16 +301,21 @@ impl DisplayBuffer {
                 let mut g = (w0 * v0[5] + w1 * v1[5] + w2 * v2[5]).clamp(0.0, 255.0) as u32;
                 let mut b = (w0 * v0[6] + w1 * v1[6] + w2 * v2[6]).clamp(0.0, 255.0) as u32;
                 let mut a = (w0 * v0[7] + w1 * v1[7] + w2 * v2[7]).clamp(0.0, 255.0) as u32;
-                if let Some(t) = tex_ok {
-                    let u = (w0 * v0[2] + w1 * v1[2] + w2 * v2[2]).rem_euclid(1.0);
-                    let v = (w0 * v0[3] + w1 * v1[3] + w2 * v2[3]).rem_euclid(1.0);
-                    let tx = ((u * t.width as f32) as u32).min(t.width - 1);
-                    let ty = ((v * t.height as f32) as u32).min(t.height - 1);
-                    let s_idx = ((ty * t.width + tx) * 4) as usize;
-                    r = (r * (t.rgba[s_idx] as u32)) / 255;
-                    g = (g * (t.rgba[s_idx + 1] as u32)) / 255;
-                    b = (b * (t.rgba[s_idx + 2] as u32)) / 255;
-                    a = (a * (t.rgba[s_idx + 3] as u32)) / 255;
+                if let Some(t) = tex {
+                    if t.width > 0
+                        && t.height > 0
+                        && t.rgba.len() >= (t.width * t.height * 4) as usize
+                    {
+                        let u = (w0 * v0[2] + w1 * v1[2] + w2 * v2[2]).rem_euclid(1.0);
+                        let v = (w0 * v0[3] + w1 * v1[3] + w2 * v2[3]).rem_euclid(1.0);
+                        let tx = ((u * t.width as f32) as u32).min(t.width - 1);
+                        let ty = ((v * t.height as f32) as u32).min(t.height - 1);
+                        let s_idx = ((ty * t.width + tx) * 4) as usize;
+                        r = (r * (t.rgba[s_idx] as u32)) / 255;
+                        g = (g * (t.rgba[s_idx + 1] as u32)) / 255;
+                        b = (b * (t.rgba[s_idx + 2] as u32)) / 255;
+                        a = (a * (t.rgba[s_idx + 3] as u32)) / 255;
+                    }
                 }
                 if a == 0 {
                     continue;
@@ -1372,17 +1372,10 @@ fn hm_eaglcontext_init(env: &mut Environment, regs: &mut Regs, recv: GuestUSize,
     let graphics = &mut crate::state(env).graphics;
     #[cfg(target_os = "android")]
     {
-        // ES2 and ES3 both run on the native GLES bridge (GPU through the
-        // ANGLE Vulkan backend). An ES3 context accepts the whole ES2 API
-        // and both shading-language versions, so ES2 games like
-        // Minecraft 0.10.4 render on the GPU instead of the software
-        // rasterizer. ES1 (fixed-function) stays on the software path;
-        // the Software Rendering setting still forces the CPU backend.
-        let api = regs.x[2];
-        if (api == 2 || api == 3) && (_sel == "initWithAPI:" || regs.x[3] == 0) {
+        if regs.x[2] == 3 && (_sel == "initWithAPI:" || regs.x[3] == 0) {
             if let Some(context) = crate::android_gles::Context::new(&backend) {
                 graphics.android_gles.insert(recv, context);
-                log_info!("Android GLES: created an EAGL ES {api} context ({backend} backend)");
+                log_info!("Android GLES: created an EAGL ES 3 context ({backend} backend)");
                 regs.set_ret_int(recv);
                 return;
             }
@@ -1396,7 +1389,7 @@ fn hm_eaglcontext_init(env: &mut Environment, regs: &mut Regs, recv: GuestUSize,
             return;
         }
         log_info!(
-            "EAGLContext initWithAPI:{api} -> software rasterizer (ES2/ES3 use the native GLES bridge)",
+            "EAGLContext initWithAPI:{api} -> software rasterizer (ES3 would use the native GLES bridge)",
             api = regs.x[2]
         );
     }
@@ -2247,7 +2240,10 @@ fn rasterize_gl_indices(env: &mut Environment, mode: u32, indices: &[usize]) {
         .map(|fb| (fb.width, fb.height))
         .unwrap_or((393, 852));
 
-    let bound_tex = crate::state(env).graphics.bound_gl_tex;
+    let tex_opt = {
+        let gfx = &crate::state(env).graphics;
+        gfx.gl_textures.get(&gfx.bound_gl_tex).cloned()
+    };
     let mut tris: Vec<([f32; 8], [f32; 8], [f32; 8])> = Vec::new();
     let max_tris = 1024usize;
     match mode {
@@ -2294,13 +2290,12 @@ fn rasterize_gl_indices(env: &mut Environment, mode: u32, indices: &[usize]) {
 
     let gfx = &mut crate::state(env).graphics;
     gfx.draw_calls += 1;
-    let tex_opt = gfx.gl_textures.get(&bound_tex);
 
     if let Ok(mut fb) = display_buffer().lock() {
         fb.record_draw();
         if !tris.is_empty() {
             for (v0, v1, v2) in &tris {
-                fb.draw_textured_triangle(*v0, *v1, *v2, tex_opt);
+                fb.draw_textured_triangle(*v0, *v1, *v2, tex_opt.as_ref());
             }
         } else if let Some(tex) = tex_opt {
             let fw = fb.width as i32;
@@ -3281,58 +3276,17 @@ fn hm_uicolor_preset(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, 
     regs.set_ret_int(c);
 }
 
-// ---- Decoded-image cache -------------------------------------------------
-// Decoding PNG/JPEG is the expensive part of every UIImage load (world
-// thumbnails, menus, HUD art). Decoded pixels are deterministic for a
-// given byte payload, so identical loads reuse the previous decode
-// instead of re-inflating the image.
-
-#[derive(Default)]
-struct DecodeCache {
-    map: std::collections::HashMap<u64, (u32, u32, Vec<u8>)>,
-    bytes: usize,
-}
-
-fn decode_cache() -> &'static std::sync::Mutex<DecodeCache> {
-    static CACHE: std::sync::OnceLock<std::sync::Mutex<DecodeCache>> = std::sync::OnceLock::new();
-    CACHE.get_or_init(|| std::sync::Mutex::new(DecodeCache::default()))
-}
-
-fn decode_bytes_cached(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in bytes {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    if let Ok(mut c) = decode_cache().lock() {
-        if let Some(hit) = c.map.get(&h) {
-            return Some((hit.0, hit.1, hit.2.clone()));
-        }
-    }
-    let decoded = i2d64_ipa::png::decode(bytes)
-        .or_else(|_| i2d64_ipa::jpeg::decode(bytes).map_err(|_| i2d64_ipa::png::PngError::NotPng))
-        .ok()?;
-    let entry = (decoded.width, decoded.height, decoded.rgba);
-    if let Ok(mut c) = decode_cache().lock() {
-        if c.bytes + entry.2.len() > 256 * 1024 * 1024 {
-            c.map.clear();
-            c.bytes = 0;
-        }
-        c.bytes += entry.2.len();
-        c.map.insert(h, (entry.0, entry.1, entry.2.clone()));
-    }
-    Some(entry)
-}
-
 fn decode_and_store_texture(env: &mut Environment, img_obj: GuestUSize, bytes: &[u8]) -> bool {
-    if let Some((width, height, rgba)) = decode_bytes_cached(bytes) {
+    if let Ok(decoded) = i2d64_ipa::png::decode(bytes)
+        .or_else(|_| i2d64_ipa::jpeg::decode(bytes).map_err(|_| i2d64_ipa::png::PngError::NotPng))
+    {
         crate::state(env).graphics.textures.insert(
             img_obj,
             GuestTexture {
-                width,
-                height,
+                width: decoded.width,
+                height: decoded.height,
                 pixel_format: 70,
-                rgba,
+                rgba: decoded.rgba,
             },
         );
         return true;
@@ -3342,77 +3296,28 @@ fn decode_and_store_texture(env: &mut Environment, img_obj: GuestUSize, bytes: &
 
 fn load_image_into_obj(env: &mut Environment, img_obj: GuestUSize, name: &str) {
     let bundle = crate::state(env).foundation.bundle_path.clone();
-    // Resolve the file once per (bundle, name): the candidate walk stats
-    // up to seven paths and game menus can request the same art often.
-    type NameCache = std::collections::HashMap<(String, String), Option<String>>;
-    static NAME_CACHE: std::sync::OnceLock<std::sync::Mutex<NameCache>> =
-        std::sync::OnceLock::new();
-    let cache = NAME_CACHE.get_or_init(|| std::sync::Mutex::new(NameCache::new()));
-    let key = (bundle.clone(), name.to_string());
-    let candidates = || {
-        [
-            name.to_string(),
-            format!("{bundle}/{name}"),
-            format!("{bundle}/{name}.png"),
-            format!("{bundle}/{name}@2x.png"),
-            format!("{bundle}/{name}@3x.png"),
-            format!("{bundle}/{name}.jpg"),
-            format!("{bundle}/{name}.jpeg"),
-        ]
-    };
-    // Cached path (or "none found") for this (bundle, name); a path that
-    // stops being readable drops out of the cache and the walk retries.
-    for _ in 0..2 {
-        let cached = cache
-            .lock()
-            .expect("image name cache")
-            .get(&key)
-            .cloned();
-        let mut broken = false;
-        match cached {
-            Some(Some(path)) => match std::fs::read(&path) {
-                Ok(bytes) => {
-                    decode_and_store_texture(env, img_obj, &bytes);
-                    return;
-                }
-                Err(_) => {
-                    cache.lock().expect("image name cache").remove(&key);
-                    broken = true;
-                }
-            },
-            Some(None) => break,
-            None => {}
-        }
-        if broken {
-            continue;
-        }
-        // First time (or entry dropped): walk the candidates, caching the
-        // first file that actually reads.
-        let mut found: Option<Option<String>> = None;
-        for cand in candidates() {
-            if let Ok(bytes) = std::fs::read(&cand) {
-                if decode_and_store_texture(env, img_obj, &bytes) {
-                    found = Some(Some(cand));
-                    break;
-                }
+    let direct_candidates = [
+        name.to_string(),
+        format!("{bundle}/{name}"),
+        format!("{bundle}/{name}.png"),
+        format!("{bundle}/{name}@2x.png"),
+        format!("{bundle}/{name}@3x.png"),
+        format!("{bundle}/{name}.jpg"),
+        format!("{bundle}/{name}.jpeg"),
+    ];
+    for cand in &direct_candidates {
+        if let Ok(bytes) = std::fs::read(cand) {
+            if decode_and_store_texture(env, img_obj, &bytes) {
+                return;
             }
         }
-        if found.is_none() {
-            found = Some(None);
-        }
-        cache
-            .lock()
-            .expect("image name cache")
-            .insert(key.clone(), found.clone().unwrap());
-        if let Some(Some(_)) = found {
-            return;
-        }
-        break;
     }
     let sandbox_root = env.sandbox_root.clone();
     let resolved = crate::state(env).libc.resolve_path(&sandbox_root, name);
     if let Ok(bytes) = std::fs::read(&resolved) {
-        decode_and_store_texture(env, img_obj, &bytes);
+        if decode_and_store_texture(env, img_obj, &bytes) {
+            return;
+        }
     }
 }
 

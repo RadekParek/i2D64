@@ -36,7 +36,6 @@ use i2d64_core::memory::DARWIN_EINVAL;
 #[cfg(target_os = "android")]
 mod android_gles;
 pub mod shader_cache;
-mod gl_state;
 pub mod availability;
 pub mod crypto;
 mod darwin_math;
@@ -327,8 +326,6 @@ pub fn register_all(env: &mut Environment) {
     android_gles::register(&mut tables);
     #[cfg(target_os = "android")]
     shader_cache::register(&mut tables);
-    #[cfg(target_os = "android")]
-    gl_state::register(&mut tables);
     env.dyld.register_all(&tables);
     env.syscall_fn = Some(libc::syscall_dispatch);
     libc::init(env);
