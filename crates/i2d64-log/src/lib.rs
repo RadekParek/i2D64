@@ -29,6 +29,53 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const LOG_RING_CAPACITY: usize = 8192;
 /// How many traced guest->host calls are kept for crash reports.
 pub const CALL_RING_CAPACITY: usize = 1024;
+
+/// A traced guest->host call. `Raw` entries hold the untouched register
+/// file: argument strings are decoded only when the ring is printed
+/// (crash time), because doing it per call cost more than many handlers
+/// themselves at 100k+ calls per second.
+#[derive(Clone)]
+pub enum CallRec {
+    /// Preformatted text (rare call sites: syscalls, unimplemented).
+    Text(String),
+    /// Raw registers captured at dispatch time.
+    Raw(RawCall),
+}
+
+#[derive(Clone)]
+pub struct RawCall {
+    pub sym: String,
+    pub pc: u64,
+    pub x: [u64; 8],
+    pub ret: u64,
+}
+
+impl CallRec {
+    /// Compact one-line form without guest-memory decoding.
+    pub fn compact(&self) -> String {
+        match self {
+            CallRec::Text(t) => {
+                if let Some(at) = t.find(" [x") {
+                    t[..at].to_string()
+                } else {
+                    t.clone()
+                }
+            }
+            CallRec::Raw(r) => {
+                let mut out = String::with_capacity(r.sym.len() + 96);
+                out.push_str(&r.sym);
+                out.push_str(" (pc ");
+                out.push_str(&format!("{:#x}", r.pc));
+                out.push(')');
+                for (i, v) in r.x[..4].iter().enumerate() {
+                    out.push_str(&format!(" x{i}={v:#x}"));
+                }
+                out.push_str(&format!(" -> {:#x}", r.ret));
+                out
+            }
+        }
+    }
+}
 /// How many log lines a crash report includes at most.
 pub const CRASH_LOG_LINES: usize = 200;
 const DEFAULT_TRACE_HLE_CALLS: bool = true;
@@ -100,7 +147,7 @@ struct Logger {
     config: Config,
     file: Option<File>,
     lines: VecDeque<String>,
-    calls: VecDeque<String>,
+    calls: VecDeque<CallRec>,
     last_line: String,
     repeat_count: u32,
     last_call: String,
@@ -195,7 +242,7 @@ fn emit_platform_log(level: Level, line: &str) {
     }
 }
 
-fn push_ring(ring: &mut VecDeque<String>, capacity: usize, value: String) {
+fn push_ring<T>(ring: &mut VecDeque<T>, capacity: usize, value: T) {
     if capacity == 0 {
         return;
     }
@@ -355,13 +402,13 @@ pub fn record_call(description: String) {
                 logger.call_repeat_count = logger.call_repeat_count.saturating_add(1);
                 let coalesced = format!("{description} [x{}]", logger.call_repeat_count + 1);
                 if let Some(back) = logger.calls.back_mut() {
-                    *back = coalesced;
+                    *back = CallRec::Text(coalesced);
                 }
                 return;
             }
             logger.last_call = description.clone();
             logger.call_repeat_count = 0;
-            push_ring(&mut logger.calls, CALL_RING_CAPACITY, description);
+            push_ring(&mut logger.calls, CALL_RING_CAPACITY, CallRec::Text(description));
         }
     });
 }
@@ -380,8 +427,38 @@ pub fn recent_lines(n: usize) -> Vec<String> {
     .unwrap_or_default()
 }
 
-/// The last traced calls, oldest first.
+/// Record one traced call as raw registers (the hot path). The caller has
+/// already applied the noise filter; no text is built here — arguments are
+/// decoded only when the ring is printed. Identical consecutive calls
+/// (same symbol + regs) coalesce like the text ring.
+pub fn record_call_raw(rec: RawCall) {
+    if !TRACE_ANY.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let _ = with_logger(|logger| {
+        if logger.config.trace_hle_calls || logger.config.trace_transitions {
+            if let Some(CallRec::Raw(back)) = logger.calls.back_mut() {
+                if back.sym == rec.sym && back.pc == rec.pc && back.x == rec.x {
+                    logger.call_repeat_count = logger.call_repeat_count.saturating_add(1);
+                    back.ret = rec.ret;
+                    return;
+                }
+            }
+            logger.call_repeat_count = 0;
+            push_ring(&mut logger.calls, CALL_RING_CAPACITY, CallRec::Raw(rec));
+        }
+    });
+}
+
+/// The last traced calls, oldest first (compact text form).
 pub fn recent_calls() -> Vec<String> {
+    with_logger(|logger| logger.calls.iter().map(|c| c.compact()).collect())
+        .unwrap_or_default()
+}
+
+/// The last traced calls with raw registers preserved, oldest first, for
+/// crash-time argument decoding.
+pub fn recent_calls_raw() -> Vec<CallRec> {
     with_logger(|logger| logger.calls.iter().cloned().collect()).unwrap_or_default()
 }
 

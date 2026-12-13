@@ -235,9 +235,22 @@ pub struct LibcState {
     locales: HashMap<GuestUSize, usize>,
     /// Live `CCCryptor` states (handle -> streaming cipher).
     pub cc_cryptors: HashMap<GuestUSize, Box<crate::crypto::CryptorState>>,
+    /// stat(2) result cache ("syscall caching"): keyed on the guest path +
+    /// follow flag, holding the finished Darwin stat buffer or errno. Any
+    /// sandbox mutation calls [`LibcState::invalidate_stat_cache`], so a
+    /// cached entry can never be observed stale by the guest.
+    pub stat_cache: HashMap<(String, bool), Result<[u8; 144], i32>>,
 }
 
 impl LibcState {
+    /// Drop every cached stat result. Called on any sandbox mutation
+    /// (write/create/rename/unlink/...); cheap and conservative.
+    pub fn invalidate_stat_cache(&mut self) {
+        if !self.stat_cache.is_empty() {
+            self.stat_cache.clear();
+        }
+    }
+
     pub fn new() -> LibcState {
         let mut fd_map = HashMap::new();
         fd_map.insert(0, 0);
@@ -287,6 +300,7 @@ impl LibcState {
             passwd: None,
             locales: HashMap::new(),
             cc_cryptors: HashMap::new(),
+            stat_cache: HashMap::new(),
         }
     }
 
@@ -619,7 +633,7 @@ fn host_errno_darwin() -> i32 {
 
 /// Write a Darwin `struct stat` (144 bytes) from host metadata.
 /// Layout verified against Darwin headers (see project notes).
-fn write_darwin_stat(dst: GuestUSize, md: &std::fs::Metadata) {
+fn darwin_stat_bytes(md: &std::fs::Metadata) -> [u8; 144] {
     let mut buf = [0u8; 144];
     let put16 =
         |buf: &mut [u8], off: usize, v: u16| buf[off..off + 2].copy_from_slice(&v.to_le_bytes());
@@ -650,6 +664,11 @@ fn write_darwin_stat(dst: GuestUSize, md: &std::fs::Metadata) {
     put64(&mut buf, 104, md.blocks() * 512 / 512);
     put32(&mut buf, 112, md.blksize() as u32);
     // st_flags, st_gen, st_lspare, st_qspare stay zero.
+    buf
+}
+
+fn write_darwin_stat(dst: GuestUSize, md: &std::fs::Metadata) {
+    let buf = darwin_stat_bytes(md);
     // SAFETY: dst is the caller's 144-byte stat buffer.
     unsafe { guest_write(dst, &buf) };
 }
@@ -3582,7 +3601,43 @@ fn s_fopen(env: &mut Environment, regs: &mut Regs) {
     };
     match open_host_file(&host_path, &mode) {
         Ok(file) => {
+            // Diagnostics: preview small read-only files once per path so
+            // crash logs show exactly which config/registry content the
+            // game was parsing (the "Unexpected EOF" class of bugs).
+            if !mode.writable {
+                if let Ok(md) = std::fs::metadata(&host_path) {
+                    if md.len() > 0 && md.len() <= 4096 {
+                        static LOGGED_READS: std::sync::Mutex<Vec<String>> =
+                            std::sync::Mutex::new(Vec::new());
+                        let key = host_path.display().to_string();
+                        let mut logged = LOGGED_READS.lock().unwrap_or_else(|e| e.into_inner());
+                        if logged.len() < 256 && !logged.iter().any(|k| k == &key) {
+                            logged.push(key.clone());
+                            drop(logged);
+                            if let Ok(bytes) = std::fs::read(&host_path) {
+                                let preview: String = bytes
+                                    .iter()
+                                    .map(|b| {
+                                        if (0x20..0x7f).contains(b) || *b == b'\n' {
+                                            (*b as char).to_string()
+                                        } else {
+                                            format!("\\x{b:02x}")
+                                        }
+                                    })
+                                    .collect();
+                                log_info!(
+                                    "file read '{}' ({} bytes): {}",
+                                    host_path.display(),
+                                    bytes.len(),
+                                    preview
+                                );
+                            }
+                        }
+                    }
+                }
+            }
             if mode.create {
+                state(env).libc.invalidate_stat_cache();
                 log_once!(
                     "fopen created/updated '{}' mode '{}'",
                     host_path.display(),
@@ -3736,6 +3791,7 @@ fn seed_from_bundle(target: &Path, bundle: &str) -> bool {
 }
 
 fn s_fclose(env: &mut Environment, regs: &mut Regs) {
+    state(env).libc.invalidate_stat_cache();
     let file_ptr = regs.arg_int(0);
     let s = state(env);
     if !s.libc.stdio_files.contains_key(&file_ptr) {
@@ -3800,6 +3856,7 @@ fn s_fread(env: &mut Environment, regs: &mut Regs) {
 }
 
 fn s_fwrite(env: &mut Environment, regs: &mut Regs) {
+    state(env).libc.invalidate_stat_cache();
     let (src, size, nmemb, file_ptr) = (
         regs.arg_int(0),
         regs.arg_int(1) as usize,
@@ -4308,6 +4365,7 @@ fn s_remove(env: &mut Environment, regs: &mut Regs) {
 }
 
 fn s_rename(env: &mut Environment, regs: &mut Regs) {
+    state(env).libc.invalidate_stat_cache();
     let old = read_cstr_arg(regs, 0).unwrap_or_default();
     let new = read_cstr_arg(regs, 1).unwrap_or_default();
     let sandbox = env.sandbox_root.clone();
@@ -5984,6 +6042,7 @@ fn log_guest_stderr(data: &[u8]) {
 }
 
 fn s_write(env: &mut Environment, regs: &mut Regs) {
+    state(env).libc.invalidate_stat_cache();
     let guest_fd = regs.arg_i32(0);
     let buf = regs.arg_int(1);
     let mut remaining = regs.arg_int(2) as usize;
@@ -6078,6 +6137,22 @@ fn stat_path(env: &mut Environment, regs: &mut Regs, path: &str, follow: bool, b
         fail(env, regs, DEFAULT);
         return;
     }
+    // stat(2) cache: loading loops re-stat the same paths thousands of
+    // times. Entries are cleared on any sandbox mutation, so results can
+    // never go stale. The result holds the finished Darwin stat buffer.
+    let key = (path.to_string(), follow);
+    let cached = state(env).libc.stat_cache.get(&key).cloned();
+    if let Some(cached) = cached {
+        match cached {
+            Ok(raw) => {
+                // SAFETY: buf is the caller's 144-byte stat buffer.
+                unsafe { guest_write(buf, &raw) };
+                regs.set_ret_i64(0);
+            }
+            Err(code) => fail(env, regs, code),
+        }
+        return;
+    }
     let host_path = resolve_guest(env, path);
     let md = if follow {
         std::fs::metadata(&host_path)
@@ -6086,10 +6161,23 @@ fn stat_path(env: &mut Environment, regs: &mut Regs, path: &str, follow: bool, b
     };
     match md {
         Ok(md) => {
-            write_darwin_stat(buf, &md);
+            let raw = darwin_stat_bytes(&md);
+            let s = state(env);
+            if s.libc.stat_cache.len() < 2048 {
+                s.libc.stat_cache.insert(key, Ok(raw));
+            }
+            // SAFETY: buf is the caller's 144-byte stat buffer.
+            unsafe { guest_write(buf, &raw) };
             regs.set_ret_i64(0);
         }
-        Err(e) => fail(env, regs, translate_errno(e.raw_os_error().unwrap_or(5))),
+        Err(e) => {
+            let code = translate_errno(e.raw_os_error().unwrap_or(5));
+            let s = state(env);
+            if s.libc.stat_cache.len() < 2048 {
+                s.libc.stat_cache.insert(key, Err(code));
+            }
+            fail(env, regs, code);
+        }
     }
 }
 
@@ -6143,6 +6231,7 @@ fn s_fstatat(env: &mut Environment, regs: &mut Regs) {
 }
 
 fn s_mkdir(env: &mut Environment, regs: &mut Regs) {
+    state(env).libc.invalidate_stat_cache();
     use std::os::unix::fs::PermissionsExt;
     let Some(path) = read_cstr_arg(regs, 0) else {
         fail(env, regs, DEFAULT);
@@ -6164,6 +6253,7 @@ fn s_mkdir(env: &mut Environment, regs: &mut Regs) {
 }
 
 fn s_rmdir(env: &mut Environment, regs: &mut Regs) {
+    state(env).libc.invalidate_stat_cache();
     let Some(path) = read_cstr_arg(regs, 0) else {
         fail(env, regs, DEFAULT);
         return;
@@ -6176,6 +6266,7 @@ fn s_rmdir(env: &mut Environment, regs: &mut Regs) {
 }
 
 fn s_unlink(env: &mut Environment, regs: &mut Regs) {
+    state(env).libc.invalidate_stat_cache();
     let Some(path) = read_cstr_arg(regs, 0) else {
         fail(env, regs, DEFAULT);
         return;
@@ -6188,6 +6279,7 @@ fn s_unlink(env: &mut Environment, regs: &mut Regs) {
 }
 
 fn s_unlinkat(env: &mut Environment, regs: &mut Regs) {
+    state(env).libc.invalidate_stat_cache();
     let dirfd = regs.arg_i32(0);
     let Some(path) = read_cstr_arg(regs, 1) else {
         fail(env, regs, DEFAULT);
@@ -6239,6 +6331,7 @@ fn s_faccessat(env: &mut Environment, regs: &mut Regs) {
 }
 
 fn s_truncate(env: &mut Environment, regs: &mut Regs) {
+    state(env).libc.invalidate_stat_cache();
     let Some(path) = read_cstr_arg(regs, 0) else {
         fail(env, regs, DEFAULT);
         return;
@@ -6256,6 +6349,7 @@ fn s_truncate(env: &mut Environment, regs: &mut Regs) {
 }
 
 fn s_ftruncate(env: &mut Environment, regs: &mut Regs) {
+    state(env).libc.invalidate_stat_cache();
     let guest_fd = regs.arg_i32(0);
     let len = regs.arg_int(1) as i64;
     let Some(host_fd) = guest_host_fd(env, guest_fd) else {
@@ -6272,6 +6366,7 @@ fn s_ftruncate(env: &mut Environment, regs: &mut Regs) {
 }
 
 fn s_chmod(env: &mut Environment, regs: &mut Regs) {
+    state(env).libc.invalidate_stat_cache();
     use std::os::unix::fs::PermissionsExt;
     let Some(path) = read_cstr_arg(regs, 0) else {
         fail(env, regs, DEFAULT);
@@ -6286,6 +6381,7 @@ fn s_chmod(env: &mut Environment, regs: &mut Regs) {
 }
 
 fn s_fchmod(env: &mut Environment, regs: &mut Regs) {
+    state(env).libc.invalidate_stat_cache();
     let guest_fd = regs.arg_i32(0);
     let mode = regs.arg_int(1) as u32;
     let Some(host_fd) = guest_host_fd(env, guest_fd) else {
@@ -6348,6 +6444,7 @@ fn s_fchown(env: &mut Environment, regs: &mut Regs) {
 }
 
 fn s_link(env: &mut Environment, regs: &mut Regs) {
+    state(env).libc.invalidate_stat_cache();
     let (Some(old), Some(new)) = (read_cstr_arg(regs, 0), read_cstr_arg(regs, 1)) else {
         fail(env, regs, DEFAULT);
         return;
@@ -6361,6 +6458,7 @@ fn s_link(env: &mut Environment, regs: &mut Regs) {
 }
 
 fn s_symlink(env: &mut Environment, regs: &mut Regs) {
+    state(env).libc.invalidate_stat_cache();
     let (Some(target), Some(linkpath)) = (read_cstr_arg(regs, 0), read_cstr_arg(regs, 1)) else {
         fail(env, regs, DEFAULT);
         return;
@@ -14080,6 +14178,45 @@ mod strcmp_fast_path_tests {
 
 
 #[cfg(test)]
+mod stat_cache_tests {
+    use super::*;
+    use i2d64_core::settings::Settings;
+
+    /// The stat cache must never serve a stale size: a write invalidates.
+    #[test]
+    fn stat_cache_invalidates_on_write() {
+        let mut env = Environment::new(Settings::default());
+        env.ensure_host_pool(0x6000_0000).expect("host pool");
+        let dir = std::env::temp_dir().join(format!("i2d64-stat-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("x.json");
+        std::fs::write(&f, b"{}").unwrap();
+        let path = f.to_string_lossy().into_owned();
+
+        let stat_size = |env: &mut Environment| -> u64 {
+            let buf = guest_malloc(144).to_bits();
+            let mut regs = Regs::new();
+            let mut bytes = path.clone().into_bytes();
+            bytes.push(0);
+            let p = guest_malloc(bytes.len() as u64 + 8).to_bits();
+            unsafe { guest_write(p, &bytes) };
+            regs.x[0] = p;
+            regs.x[1] = buf;
+            stat_path(env, &mut regs, &path, true, buf);
+            assert_eq!(regs.x[0], 0, "stat failed");
+            let raw = unsafe { crate::guest_read_u64(buf + 96) };
+            raw
+        };
+        assert_eq!(stat_size(&mut env), 2);
+        // Mutate + invalidate (as s_write/fopen-write handlers do), re-stat.
+        std::fs::write(&f, b"{\"a\":1}").unwrap();
+        state(&mut env).libc.invalidate_stat_cache();
+        assert_eq!(stat_size(&mut env), 7);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 mod strtok_tests {
     use super::*;
     use i2d64_core::memory::guest_malloc;

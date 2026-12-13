@@ -2758,6 +2758,44 @@ pub fn s_libcpp_string_append_pkcm(_env: &mut Environment, regs: &mut Regs) {
     let this = regs.arg_int(0);
     let s_ptr = regs.arg_int(1);
     let sz = (regs.arg_int(2) as usize).min(16 * 1024 * 1024);
+    // In-place fast path: long string with spare capacity (or SSO with room)
+    // gets a memcpy straight into storage — no Vec round-trip per call.
+    if this >= 0x10000 && s_ptr >= 0x10000 && sz > 0 {
+        unsafe {
+            let tag = *((this + 23) as *const u8);
+            if (tag & 0x80) == 0 {
+                let size = (tag & 0x7f) as usize;
+                if size + sz <= 22 {
+                    std::ptr::copy_nonoverlapping(
+                        s_ptr as *const u8,
+                        (this as usize + size) as *mut u8,
+                        sz,
+                    );
+                    *((this + 23) as *mut u8) = (size + sz) as u8;
+                    regs.set_ret_int(this);
+                    return;
+                }
+            } else {
+                let data_ptr = crate::guest_read_u64(this);
+                let size = crate::guest_read_u64(this + 8) as usize;
+                let cap = (crate::guest_read_u64(this + 16) & !(1u64 << 63)) as usize;
+                if data_ptr >= 0x10000
+                    && size + sz < cap
+                    && cap <= 64 * 1024 * 1024
+                {
+                    std::ptr::copy_nonoverlapping(
+                        s_ptr as *const u8,
+                        (data_ptr as usize + size) as *mut u8,
+                        sz,
+                    );
+                    *((data_ptr as usize + size + sz) as *mut u8) = 0;
+                    crate::guest_write_u64(this + 8, (size + sz) as u64);
+                    regs.set_ret_int(this);
+                    return;
+                }
+            }
+        }
+    }
     let mut bytes = unsafe { libcpp_string_read_bytes(this) };
     if s_ptr >= 0x10000 && sz > 0 {
         let extra = unsafe { std::slice::from_raw_parts(s_ptr as *const u8, sz) };
@@ -2782,6 +2820,34 @@ pub fn s_libcpp_string_append_mc(_env: &mut Environment, regs: &mut Regs) {
 pub fn s_libcpp_string_push_back(_env: &mut Environment, regs: &mut Regs) {
     let this = regs.arg_int(0);
     let ch = (regs.arg_int(1) & 0xff) as u8;
+    // O(1) fast path: append straight into SSO storage or spare heap
+    // capacity. The old round-trip (full Vec copy + rewrite per call) was
+    // O(n) per call and dominated loading-time CPU in games that build
+    // strings char by char.
+    if this >= 0x10000 {
+        unsafe {
+            let tag = *((this + 23) as *const u8);
+            if (tag & 0x80) == 0 {
+                let size = (tag & 0x7f) as usize;
+                if size < 22 {
+                    *((this as usize + size) as *mut u8) = ch;
+                    *((this + 23) as *mut u8) = (size + 1) as u8;
+                    regs.set_ret_int(0);
+                    return;
+                }
+            } else {
+                let data_ptr = crate::guest_read_u64(this);
+                let size = crate::guest_read_u64(this + 8) as usize;
+                let cap = (crate::guest_read_u64(this + 16) & !(1u64 << 63)) as usize;
+                if data_ptr >= 0x10000 && size < cap && cap <= 64 * 1024 * 1024 {
+                    *((data_ptr as usize + size) as *mut u8) = ch;
+                    crate::guest_write_u64(this + 8, (size + 1) as u64);
+                    regs.set_ret_int(0);
+                    return;
+                }
+            }
+        }
+    }
     let mut bytes = unsafe { libcpp_string_read_bytes(this) };
     bytes.push(ch);
     unsafe { libcpp_string_write_bytes(this, &bytes, bytes.len()) };
@@ -8519,5 +8585,45 @@ mod string_fast_path_tests {
         regs.x[1] = cstr;
         s_libcpp_string_ctor_pkc(&mut env, &mut regs);
         assert_eq!(unsafe { libcpp_string_view(dst) }, b"k\x80\x90");
+    }
+}
+
+
+#[cfg(test)]
+mod string_pushback_fastpath_tests {
+    use super::*;
+    use i2d64_core::abi::Regs;
+    use i2d64_core::memory::guest_malloc;
+    use i2d64_core::settings::Settings;
+
+    /// push_back/append fast paths must produce byte-identical strings to
+    /// the slow path, including the SSO -> heap growth boundary.
+    #[test]
+    fn push_back_grows_sso_and_heap() {
+        let mut env = Environment::new(Settings::default());
+        env.ensure_host_pool(0x6000_0000).expect("host pool");
+        let this = guest_malloc(24).to_bits();
+        unsafe { crate::guest_zero(this, 24) };
+        // 30 push_backs: 22 SSO + 8 past the SSO boundary (slow-path grow).
+        for i in 0..30u64 {
+            let mut regs = Regs::new();
+            regs.x[0] = this;
+            regs.x[1] = b'a' as u64 + (i % 26);
+            s_libcpp_string_push_back(&mut env, &mut regs);
+        }
+        let bytes = unsafe { libcpp_string_read_bytes(this) };
+        let expect: Vec<u8> = (0..30u64).map(|i| b'a' as u8 + (i % 26) as u8).collect();
+        assert_eq!(bytes, expect);
+        // append fast path onto the now-heap string with spare capacity.
+        let extra = guest_malloc(8).to_bits();
+        unsafe { crate::guest_write(extra, b"xyz") };
+        let mut regs = Regs::new();
+        regs.x[0] = this;
+        regs.x[1] = extra;
+        regs.x[2] = 3;
+        s_libcpp_string_append_pkcm(&mut env, &mut regs);
+        let mut expect2 = expect.clone();
+        expect2.extend_from_slice(b"xyz");
+        assert_eq!(unsafe { libcpp_string_read_bytes(this) }, expect2);
     }
 }

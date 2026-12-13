@@ -266,6 +266,44 @@ public final class NativeBridge {
 
     public static native String nativeDeviceModels();
 
+    // ---- Custom Vulkan driver (import Turnip-style zips) ----
+    public static String driverStatus(String filesDir) {
+        try {
+            return nativeDriverStatus(filesDir);
+        } catch (Throwable t) {
+            return "System default\t\t";
+        }
+    }
+
+    public static String importDriverZip(String zipPath, String filesDir) {
+        try {
+            return nativeImportDriverZip(zipPath, filesDir);
+        } catch (Throwable t) {
+            return "ERR\t" + t;
+        }
+    }
+
+    public static String selectDriver(String filesDir, String id) {
+        try {
+            return nativeSelectDriver(filesDir, id);
+        } catch (Throwable t) {
+            return "ERR\t" + t;
+        }
+    }
+
+    public static String applyDriver(String filesDir) {
+        try {
+            return nativeApplyDriver(filesDir);
+        } catch (Throwable t) {
+            return "";
+        }
+    }
+
+    public static native String nativeDriverStatus(String filesDir);
+    public static native String nativeImportDriverZip(String zipPath, String filesDir);
+    public static native String nativeSelectDriver(String filesDir, String id);
+    public static native String nativeApplyDriver(String filesDir);
+
     public static native String nativeScanLibrary(String root);
 
     public static native String nativeLoadIcon(String path);

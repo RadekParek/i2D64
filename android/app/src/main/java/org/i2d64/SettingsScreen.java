@@ -3,7 +3,10 @@ package org.i2d64;
 import android.app.Activity;
 import android.app.ActivityManager;
 import android.content.Context;
+import android.content.Intent;
 import android.content.SharedPreferences;
+import android.net.Uri;
+import android.widget.Toast;
 import android.view.View;
 import android.widget.AdapterView;
 import android.widget.ArrayAdapter;
@@ -24,7 +27,57 @@ import java.util.Locale;
  * display and execution switches. Everything applies live.
  */
 public final class SettingsScreen {
-    private static final String PREFS = "i2d64_settings_v2";
+    static final String PREFS = "i2d64_settings_v2";
+    public static final int REQ_PICK_DRIVER_ZIP = 4711;
+    private static TextView drvStatusView;
+
+    static void refreshDriverStatus(Activity a, TextView view) {
+        drvStatusView = view;
+        String raw = NativeBridge.driverStatus(a.getFilesDir().getAbsolutePath());
+        String[] head = raw.split("\n")[0].split("\t");
+        String label;
+        if (head.length > 1 && !head[1].isEmpty()) {
+            label = "Active: " + head[0] + " (" + head[1] + ")";
+        } else {
+            label = "Active: " + head[0];
+        }
+        view.setText(label);
+    }
+
+    /** Forwarded from Activity.onActivityResult for the driver zip picker. */
+    public static void onActivityResult(Activity a, int requestCode, int resultCode, Intent data) {
+        if (requestCode != REQ_PICK_DRIVER_ZIP || resultCode != Activity.RESULT_OK || data == null) {
+            return;
+        }
+        Uri uri = data.getData();
+        if (uri == null) return;
+        try {
+            java.io.File tmp = new java.io.File(a.getCacheDir(), "import-driver.zip");
+            try (java.io.InputStream in = a.getContentResolver().openInputStream(uri);
+                 java.io.OutputStream out = new java.io.FileOutputStream(tmp)) {
+                byte[] buf = new byte[65536];
+                int n;
+                while (in != null && (n = in.read(buf)) > 0) out.write(buf, 0, n);
+            }
+            String result = NativeBridge.importDriverZip(
+                    tmp.getAbsolutePath(), a.getFilesDir().getAbsolutePath());
+            tmp.delete();
+            if (result != null && result.startsWith("OK\t")) {
+                String[] cols = result.split("\t");
+                String id = cols.length > 1 ? cols[1] : "driver";
+                String name = cols.length > 2 ? cols[2] : id;
+                NativeBridge.selectDriver(a.getFilesDir().getAbsolutePath(), id);
+                NativeBridge.applyDriver(a.getFilesDir().getAbsolutePath());
+                Toast.makeText(a, "Driver imported: " + name, Toast.LENGTH_LONG).show();
+            } else {
+                String why = result != null ? result.replace("ERR\t", "") : "unknown error";
+                Toast.makeText(a, "Import failed: " + why, Toast.LENGTH_LONG).show();
+            }
+        } catch (Throwable t) {
+            Toast.makeText(a, "Import failed: " + t, Toast.LENGTH_LONG).show();
+        }
+        if (drvStatusView != null) refreshDriverStatus(a, drvStatusView);
+    }
 
     private static final String[] SCALE_LABELS = {"0.5x", "1x", "2x", "3x"};
     private static final double[] SCALES = {0.5, 1.0, 2.0, 3.0};
@@ -121,6 +174,37 @@ public final class SettingsScreen {
                 prefs.getBoolean("force_composition", false));
         NativeBridge.setDisplayRefreshRate(vsync, refreshHz);
         NativeBridge.setUncappedFps(prefs.getBoolean("uncapped_fps", false));
+    }
+
+    public static String[] deviceIds() {
+        List<String> ids = new ArrayList<>();
+        String raw = NativeBridge.deviceModels();
+        if (raw != null) {
+            for (String line : raw.split("\n")) {
+                String[] cols = line.split("\t");
+                if (cols.length >= 2) ids.add(cols[0]);
+            }
+        }
+        return ids.toArray(new String[0]);
+    }
+
+    public static String[] deviceNames() {
+        List<String> names = new ArrayList<>();
+        String raw = NativeBridge.deviceModels();
+        if (raw != null) {
+            for (String line : raw.split("\n")) {
+                String[] cols = line.split("\t");
+                if (cols.length >= 2) names.add(cols[1]);
+            }
+        }
+        return names.toArray(new String[0]);
+    }
+
+    public static String globalScaleLabel(Context c) {
+        SharedPreferences prefs = c.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        double v = SCALES[scaleChoice(prefs)];
+        if (v == Math.floor(v)) return (int) v + "x";
+        return v + "x";
     }
 
     public static String graphicsBackend(Context c) {
@@ -338,6 +422,72 @@ public final class SettingsScreen {
             }
         });
         root.addView(dispCard);
+
+        // --- CUSTOM DRIVER ---
+        root.addView(Ui.sectionHeader(a, "CUSTOM DRIVER"));
+        LinearLayout drvCard = Ui.card(a);
+        final TextView drvStatus = new TextView(a);
+        drvStatus.setTextColor(Ui.TEXT_PRIMARY);
+        drvStatus.setTextSize(13.5f);
+        drvStatus.setPadding(0, Ui.dp(a, 2), 0, Ui.dp(a, 4));
+        drvCard.addView(drvStatus);
+
+        TextView drvHint = Ui.subtitle(a,
+                "Import a custom Vulkan driver zip (e.g. Turnip v26.2.0 R5). "
+                        + "The driver is validated (loads, Vulkan API version, GPU family) "
+                        + "and gets its own shader cache. Diagnostics appear in the log.");
+        drvHint.setPadding(0, 0, 0, Ui.dp(a, 6));
+        drvCard.addView(drvHint);
+
+        LinearLayout drvBtns = new LinearLayout(a);
+        drvBtns.setOrientation(LinearLayout.HORIZONTAL);
+
+        TextView importBtn = new TextView(a);
+        importBtn.setText("Import driver ZIP");
+        importBtn.setTextColor(0xFFFFFFFF);
+        importBtn.setTextSize(13f);
+        importBtn.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        importBtn.setGravity(android.view.Gravity.CENTER);
+        importBtn.setPadding(Ui.dp(a, 12), Ui.dp(a, 8), Ui.dp(a, 12), Ui.dp(a, 8));
+        importBtn.setBackground(Ui.roundRect(a, Ui.ACCENT, Ui.ACCENT, 8, 0));
+        importBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                intent.addCategory(Intent.CATEGORY_OPENABLE);
+                intent.setType("application/zip");
+                try {
+                    a.startActivityForResult(intent, REQ_PICK_DRIVER_ZIP);
+                } catch (Throwable t) {
+                    Toast.makeText(a, "No file picker available", Toast.LENGTH_SHORT).show();
+                }
+            }
+        });
+        drvBtns.addView(importBtn);
+
+        TextView sysDrvBtn = new TextView(a);
+        sysDrvBtn.setText("Use system default");
+        sysDrvBtn.setTextColor(Ui.TEXT_PRIMARY);
+        sysDrvBtn.setTextSize(13f);
+        sysDrvBtn.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        sysDrvBtn.setGravity(android.view.Gravity.CENTER);
+        sysDrvBtn.setPadding(Ui.dp(a, 12), Ui.dp(a, 8), Ui.dp(a, 12), Ui.dp(a, 8));
+        sysDrvBtn.setBackground(Ui.roundRect(a, Ui.BG_ELEVATED, Ui.BORDER, 8, 1));
+        LinearLayout.LayoutParams sdlp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        sdlp.leftMargin = Ui.dp(a, 8);
+        sysDrvBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                NativeBridge.selectDriver(a.getFilesDir().getAbsolutePath(), "system");
+                NativeBridge.applyDriver(a.getFilesDir().getAbsolutePath());
+                refreshDriverStatus(a, drvStatus);
+            }
+        });
+        drvBtns.addView(sysDrvBtn, sdlp);
+        drvCard.addView(drvBtns);
+        refreshDriverStatus(a, drvStatus);
+        root.addView(drvCard);
 
         // --- EXECUTION ---
         root.addView(Ui.sectionHeader(a, "EXECUTION"));

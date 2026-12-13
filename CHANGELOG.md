@@ -1,5 +1,34 @@
 # Changelog
 
+## 2026-12-13 — Round 39: real C++ exception handling, loading-time CPU fixes, Custom driver import, per-game config
+
+- **Guest C++ exceptions now actually unwind** (the root fix for Minecraft's
+  long loads and the ABSW2/Minecraft crash class): the cxxabi imports
+  (`__cxa_throw`, `__gxx_personality_v0`, catch machinery) used to be stubs
+  that killed the thread/app on every `throw`, so library-internal
+  try/catch (HTTP clients, JSON parsers) never ran. They now resolve to the
+  host's real libc++abi, guest `__eh_frame` sections are registered with the
+  unwinder, and guest `catch` handlers run. A terminate-handler fallback
+  keeps the old crash-report behaviour for truly uncaught exceptions.
+- **Loading-time CPU**: the crash-call ring formatted and cloned argument
+  strings for every traced HLE call (100k+/s) - it now stores raw registers
+  and decodes only at crash time. `string::push_back`/`append` fast paths
+  remove the per-call string round-trip (the #1 CPU sink in MC 1.17's
+  loading phase). `stat(2)` results are cached and invalidated on any
+  sandbox mutation (the "syscall caching" ask).
+- **Custom driver** (new Settings section): import a Vulkan driver zip
+  (e.g. Turnip v26.2.0 R5) with real validation - dlopen check,
+  vkGetInstanceProcAddr, Vulkan API version probe, GPU-family check - shown
+  by name, with a "Use system default" option. Each driver gets its own
+  shader cache namespace, and loader-override + diagnostics go to the log.
+- **Per-game config** (library): each game row now has a Config button
+  (between Play and Log) with device/render-scale/backend/overrides, and a
+  "Reset to global" button that returns the game to the current global
+  settings. The bundle ID only appears when you tap a game open.
+- **ABSW2 diagnostics**: small file reads are previewed in the log and the
+  crash ring decodes binary buffers as hex previews, so the JSON parse
+  failure shows exactly what was parsed.
+
 ## 2026-12-14 — Round 38: game crash fixes (ABSW2, Geometry Dash), offline fast-path, Force Composition setting, tall-screen resolution, audio route
 
 - **Angry Birds Star Wars 2 fix**: fresh installs seeded `fusion.registry` as a

@@ -335,6 +335,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        SettingsScreen.onActivityResult(this, requestCode, resultCode, data);
         if (requestCode == EmulatorActivity.REQUEST_PLAY) {
             if (resultCode == Activity.RESULT_OK && data != null) {
                 LogsScreen.setLastSessionLogs(data.getStringExtra(EmulatorActivity.EXTRA_LOGS));

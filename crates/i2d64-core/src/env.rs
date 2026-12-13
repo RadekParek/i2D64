@@ -642,19 +642,29 @@ impl Environment {
             (
                 keep,
                 ring_wants,
+                dbg_on,
                 if keep { Some(e.name.clone()) } else { None },
                 e.func,
             )
         }) {
-            Some((keep, ring_wants, name, func)) => {
-                let args = if keep {
-                    self.describe_call_args(regs)
-                } else {
-                    String::new()
-                };
+            Some((keep, ring_wants, dbg_on, name, func)) => {
+                // Argument decoding only for the verbose debug log; the
+                // crash ring stores raw registers and decodes at crash
+                // time (decoding per call cost more than many handlers).
+                let args = if dbg_on { self.describe_call_args(regs) } else { String::new() };
                 func(self, regs);
                 if let Some(name) = name {
-                    if keep {
+                    if ring_wants {
+                        let mut x = [0u64; 8];
+                        x.copy_from_slice(&regs.x[..8]);
+                        i2d64_log::record_call_raw(i2d64_log::RawCall {
+                            sym: name.clone(),
+                            pc: regs.pc,
+                            x,
+                            ret: regs.x[0],
+                        });
+                    }
+                    if dbg_on {
                         let mut line = String::with_capacity(name.len() + args.len() + 48);
                         line.push_str(&name);
                         line.push_str(" (pc ");
@@ -663,12 +673,6 @@ impl Environment {
                         line.push_str(&args);
                         line.push_str(" -> ");
                         push_hex(&mut line, regs.x[0]);
-                        // Crash-report ring stays noise-filtered; the
-                        // verbose log gets EVERY call with args and
-                        // return value.
-                        if ring_wants {
-                            i2d64_log::record_call(line.clone());
-                        }
                         i2d64_log::log_dbg!("hle: {line}");
                     }
                 }
@@ -777,6 +781,17 @@ impl Environment {
                     out.push('"');
                     out.push_str(&String::from_utf8_lossy(&bytes[..len]));
                     out.push('"');
+                    continue;
+                }
+                if !ok {
+                    // Binary buffer: show a hex preview instead of a bare
+                    // address so crash logs reveal what was being parsed.
+                    out.push_str("buf{");
+                    for off in 0..(region.end() - untagged).min(24) {
+                        let b = unsafe { *((untagged + off) as *const u8) };
+                        out.push_str(&format!("{b:02x} "));
+                    }
+                    out.push('}');
                     continue;
                 }
             }
@@ -1134,6 +1149,26 @@ impl Environment {
             regs.x[6],
             regs.x[7]
         );
+        // Decode the raw-register call ring now (crash time): the hot
+        // path only stores registers, so argument strings show up here.
+        let decoded: Vec<String> = i2d64_log::recent_calls_raw()
+            .iter()
+            .rev()
+            .take(10)
+            .rev()
+            .map(|rec| match rec {
+                i2d64_log::CallRec::Text(t) => t.clone(),
+                i2d64_log::CallRec::Raw(r) => {
+                    let mut fake = Regs::new();
+                    fake.x.copy_from_slice(&r.x);
+                    let args = self.describe_call_args(&fake);
+                    format!("{} (pc {:#x}){args} -> {:#x}", r.sym, r.pc, r.ret)
+                }
+            })
+            .collect();
+        if !decoded.is_empty() {
+            log_error!("LAST HLE CALLS (decoded): {}", decoded.join(" -> "));
+        }
         report.capture_buffers();
         let full_text = report.to_text();
         *self

@@ -109,6 +109,16 @@ static EGL_LIB: std::sync::atomic::AtomicPtr<c_void> =
 /// Per-game directory for the persistent ANGLE program cache.
 static PROGRAM_CACHE_DIR: OnceLock<std::path::PathBuf> = OnceLock::new();
 
+/// Per-driver cache namespace: a custom driver (Turnip &c.) compiles
+/// programs differently from the system driver, so its cache must be kept
+/// separate ("driver cache separation").
+static PROGRAM_CACHE_VARIANT: OnceLock<String> = OnceLock::new();
+
+/// Set the driver cache namespace (e.g. "system", "turnip-v26-2-0-r5").
+pub fn set_program_cache_variant(variant: &str) {
+    let _ = PROGRAM_CACHE_VARIANT.set(variant.to_string());
+}
+
 /// Where to keep the driver's compiled-program cache across sessions.
 pub(crate) fn set_program_cache_dir(path: &std::path::Path) {
     let _ = PROGRAM_CACHE_DIR.set(path.to_path_buf());
@@ -367,9 +377,10 @@ fn program_cache_api() -> Option<&'static ProgramCacheApi> {
 }
 
 fn program_cache_path() -> Option<std::path::PathBuf> {
-    PROGRAM_CACHE_DIR
-        .get()
-        .map(|d| d.join("i2d64-angle-program-cache.bin"))
+    PROGRAM_CACHE_DIR.get().map(|d| {
+        let variant = PROGRAM_CACHE_VARIANT.get().map(String::as_str).unwrap_or("system");
+        d.join(format!("i2d64-angle-program-cache-{variant}.bin"))
+    })
 }
 
 /// Seed the driver's compiled-program cache from the previous session so

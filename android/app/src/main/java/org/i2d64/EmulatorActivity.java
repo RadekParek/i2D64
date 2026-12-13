@@ -55,11 +55,13 @@ public final class EmulatorActivity extends Activity {
     static final String EXTRA_LOGS = "logs";
     private static final String EXTRA_SOURCE_PATH = "source_path";
     private static final String EXTRA_TITLE = "title";
+    private static final String EXTRA_BUNDLE_ID = "bundle_id";
 
     static void launch(Activity launcher, AppEntry entry) {
         Intent intent = new Intent(launcher, EmulatorActivity.class);
         intent.putExtra(EXTRA_SOURCE_PATH, entry.sourcePath);
         intent.putExtra(EXTRA_TITLE, entry.title);
+        intent.putExtra(EXTRA_BUNDLE_ID, entry.bundleId);
         launcher.startActivityForResult(intent, REQUEST_PLAY);
     }
 
@@ -513,6 +515,12 @@ public final class EmulatorActivity extends Activity {
     }
 
     @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        SettingsScreen.onActivityResult(this, requestCode, resultCode, data);
+    }
+
+    @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         requestWindowFeature(Window.FEATURE_NO_TITLE);
@@ -521,6 +529,10 @@ public final class EmulatorActivity extends Activity {
         // The keyboard must never resize/pan the GL surface.
         getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING);
         SettingsScreen.loadPersisted(this);
+        // Per-game config overrides on top of the globals (no-op when the
+        // game has none), then the custom driver selection.
+        GameConfig.applyOverrides(this, getIntent().getStringExtra(EXTRA_BUNDLE_ID));
+        NativeBridge.applyDriver(getFilesDir().getAbsolutePath());
         configureHighRefreshRateAndVsync();
         final int mainTid = Process.myTid();
         acquireLaunchBoosts();
