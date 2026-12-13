@@ -14,6 +14,7 @@ type EglHandle = usize;
 const EGL_NONE: i32 = 0x3038;
 const EGL_HEIGHT: i32 = 0x3056;
 const EGL_WIDTH: i32 = 0x3057;
+const EGL_OPENGL_ES_BIT: i32 = 0x1;
 const EGL_SURFACE_TYPE: i32 = 0x3033;
 const EGL_PBUFFER_BIT: i32 = 0x0001;
 const EGL_RENDERABLE_TYPE: i32 = 0x3040;
@@ -83,11 +84,34 @@ const EGL_PLATFORM_ANGLE_ANGLE: u32 = 0x3202;
 const EGL_PLATFORM_ANGLE_TYPE_ANGLE: u32 = 0x3203;
 const EGL_PLATFORM_ANGLE_TYPE_VULKAN_ANGLE: u32 = 0x3450;
 const EGL_PLATFORM_ANGLE_DEVICE_TYPE_ANGLE: u32 = 0x3209;
+const EGL_PLATFORM_ANGLE_DEVICE_TYPE_HARDWARE_ANGLE: u32 = 0x320A;
 const EGL_PLATFORM_ANGLE_DEVICE_TYPE_SWIFTSHADER_ANGLE: u32 = 0x3487;
+/// `EGL_ANGLE_program_cache_control` (verified against ANGLE's
+/// `include/EGL/eglext_angle.h`): the driver's compiled-program cache.
+const EGL_CONTEXT_PROGRAM_BINARY_CACHE_ENABLED_ANGLE: u32 = 0x3459;
+const EGL_PROGRAM_CACHE_SIZE_ANGLE: u32 = 0x3455;
 
 /// Record the software-rendering preference from the settings screen.
 pub(crate) fn set_software_rendering(on: bool) {
     WANT_SOFTWARE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Non-zero when the "Metal -> Vulkan" backend is active: the ANGLE display
+/// is created explicitly on the Vulkan platform instead of the driver
+/// default, so the setting is literal and not dependent on ANGLE defaults.
+static PREFER_VULKAN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Handle of the loaded EGL library (ANGLE), for optional extension entry
+/// points such as the program-cache control.
+static EGL_LIB: std::sync::atomic::AtomicPtr<c_void> =
+    std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
+/// Per-game directory for the persistent ANGLE program cache.
+static PROGRAM_CACHE_DIR: OnceLock<std::path::PathBuf> = OnceLock::new();
+
+/// Where to keep the driver's compiled-program cache across sessions.
+pub(crate) fn set_program_cache_dir(path: &std::path::Path) {
+    let _ = PROGRAM_CACHE_DIR.set(path.to_path_buf());
 }
 
 /// `eglGetPlatformDisplay` / `eglGetPlatformDisplayEXT` signature.
@@ -168,13 +192,19 @@ fn egl_api() -> &'static EglApi {
 /// next session. Returns true when a driver is available.
 pub(crate) fn ensure_driver(backend: &str) -> bool {
     use std::sync::atomic::Ordering;
+    // "Metal -> Vulkan" (the `vulkan` default) runs on the ANGLE driver
+    // translating to Vulkan — it has top priority over the native GLES
+    // driver and is the fallback for every other choice. Only an explicit
+    // "OpenGL ES 3.2" selection tries the system driver first.
     // Software rendering rasterizes through ANGLE's SwiftShader display,
-    // so it routes to the ANGLE driver (with the built-in native fallback).
-    let want = if backend == "angle" || WANT_SOFTWARE.load(Ordering::Relaxed) {
-        DRIVER_ANGLE
-    } else {
+    // so it routes to the ANGLE driver too.
+    let prefer_system = backend == "gles" && !WANT_SOFTWARE.load(Ordering::Relaxed);
+    let want = if prefer_system {
         DRIVER_SYSTEM
+    } else {
+        DRIVER_ANGLE
     };
+    PREFER_VULKAN.store(backend == "vulkan", Ordering::Relaxed);
     let current = ACTIVE_DRIVER.load(Ordering::Relaxed);
     if current == want && driver::ready() {
         return true;
@@ -205,6 +235,7 @@ pub(crate) fn ensure_driver(backend: &str) -> bool {
                 match (load_egl_api(egl_lib), driver::load(gl_lib)) {
                     (Some(egl), Some(gl)) => {
                         let _ = ANGLE_EGL.set(egl);
+                        EGL_LIB.store(egl_lib, std::sync::atomic::Ordering::Relaxed);
                         GL_LIB.store(gl_lib, std::sync::atomic::Ordering::Relaxed);
                         driver::install_angle(gl);
                     }
@@ -246,6 +277,15 @@ pub(crate) fn ensure_driver(backend: &str) -> bool {
         }
         driver::select_system();
         ACTIVE_DRIVER.store(DRIVER_SYSTEM, Ordering::Release);
+        if driver::ready() {
+            return true;
+        }
+    }
+    // The preferred driver failed to load: give the other one a turn rather
+    // than dying — Metal -> Vulkan stays the top fallback priority.
+    if current != DRIVER_ANGLE && want == DRIVER_SYSTEM {
+        log_info!("Android GLES: native GLES driver unavailable; falling back to Metal -> Vulkan (ANGLE)");
+        return ensure_driver("vulkan");
     }
     driver::ready()
 }
@@ -256,33 +296,180 @@ unsafe fn eglGetDisplay(native_display: EglHandle) -> EglHandle {
     (egl_api().get_display)(native_display)
 }
 
-/// Pick the EGL display for context creation. With software rendering
-/// requested on the ANGLE driver, prefer the SwiftShader (CPU Vulkan)
-/// display and fall back to the default display when this ANGLE build
-/// does not provide it. Otherwise this is exactly `eglGetDisplay(0)`.
+/// Pick the EGL display for context creation. "Metal -> Vulkan" asks ANGLE
+/// for the Vulkan platform on the hardware device explicitly (MoltenVK-style
+/// direct translation, no driver defaults involved). Software rendering
+/// requests the SwiftShader (CPU Vulkan) device instead, and everything
+/// falls back to the plain default display when this ANGLE build does not
+/// provide the platform.
 unsafe fn egl_select_display() -> EglHandle {
-    if WANT_SOFTWARE.load(std::sync::atomic::Ordering::Relaxed)
-        && ACTIVE_DRIVER.load(std::sync::atomic::Ordering::Relaxed) == DRIVER_ANGLE
-    {
+    let on_angle = ACTIVE_DRIVER.load(std::sync::atomic::Ordering::Relaxed) == DRIVER_ANGLE;
+    if on_angle && (PREFER_VULKAN.load(std::sync::atomic::Ordering::Relaxed) || WANT_SOFTWARE.load(std::sync::atomic::Ordering::Relaxed)) {
         if let Some(get_platform_display) = egl_api().get_platform_display {
+            let device = if WANT_SOFTWARE.load(std::sync::atomic::Ordering::Relaxed) {
+                EGL_PLATFORM_ANGLE_DEVICE_TYPE_SWIFTSHADER_ANGLE
+            } else {
+                EGL_PLATFORM_ANGLE_DEVICE_TYPE_HARDWARE_ANGLE
+            };
             let attrs = [
                 EGL_PLATFORM_ANGLE_TYPE_ANGLE as i32,
                 EGL_PLATFORM_ANGLE_TYPE_VULKAN_ANGLE as i32,
                 EGL_PLATFORM_ANGLE_DEVICE_TYPE_ANGLE as i32,
-                EGL_PLATFORM_ANGLE_DEVICE_TYPE_SWIFTSHADER_ANGLE as i32,
+                device as i32,
                 EGL_NONE,
             ];
             let display = get_platform_display(EGL_PLATFORM_ANGLE_ANGLE, 0, attrs.as_ptr());
             if display != 0 && eglInitialize(display, ptr::null_mut(), ptr::null_mut()) != 0 {
-                log_info!("Android GLES: software rendering via ANGLE SwiftShader (CPU)");
+                if WANT_SOFTWARE.load(std::sync::atomic::Ordering::Relaxed) {
+                    log_info!("Android GLES: software rendering via ANGLE SwiftShader (CPU)");
+                } else {
+                    log_info!("Android GLES: Metal -> Vulkan via ANGLE (hardware Vulkan device)");
+                }
                 return display;
             }
             log_info!(
-                "Android GLES: SwiftShader display unavailable; software rendering falls back to the default display"
+                "Android GLES: requested Vulkan platform unavailable; falling back to the default display"
             );
         }
     }
     eglGetDisplay(0)
+}
+
+/// Optional `EGL_ANGLE_program_cache_control` entry points (present on the
+/// ANGLE driver; resolved late so a trimmed build simply skips caching).
+struct ProgramCacheApi {
+    get_attrib: unsafe extern "C" fn(EglHandle, u32) -> i32,
+    query: unsafe extern "C" fn(EglHandle, i32, *mut c_void, *mut i32, *mut c_void, *mut i32),
+    populate: unsafe extern "C" fn(EglHandle, *const c_void, i32, *const c_void, i32),
+}
+
+static PROGRAM_CACHE_API: OnceLock<Option<ProgramCacheApi>> = OnceLock::new();
+
+fn program_cache_api() -> Option<&'static ProgramCacheApi> {
+    PROGRAM_CACHE_API.get_or_init(|| {
+        let lib = EGL_LIB.load(std::sync::atomic::Ordering::Relaxed);
+        if lib.is_null() {
+            return None;
+        }
+        // SAFETY: the EGL library stays loaded for the process lifetime.
+        unsafe {
+            let get_attrib = dlsym_fn(lib, b"eglProgramCacheGetAttribANGLE\0")?;
+            let query = dlsym_fn(lib, b"eglProgramCacheQueryANGLE\0")?;
+            let populate = dlsym_fn(lib, b"eglProgramCachePopulateANGLE\0")?;
+            Some(ProgramCacheApi {
+                get_attrib,
+                query,
+                populate,
+            })
+        }
+    })
+    .as_ref()
+}
+
+fn program_cache_path() -> Option<std::path::PathBuf> {
+    PROGRAM_CACHE_DIR
+        .get()
+        .map(|d| d.join("i2d64-angle-program-cache.bin"))
+}
+
+/// Seed the driver's compiled-program cache from the previous session so
+/// the Metal -> Vulkan path stops paying shader-compile cost twice.
+fn program_cache_populate(display: EglHandle) {
+    static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if DONE.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let (Some(api), Some(path)) = (program_cache_api(), program_cache_path()) else {
+        return;
+    };
+    let Ok(bytes) = std::fs::read(&path) else {
+        return;
+    };
+    if bytes.len() < 12 || &bytes[..4] != b"I2PC" {
+        return;
+    }
+    let count = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+    let mut off = 8usize;
+    let mut loaded = 0usize;
+    for _ in 0..count {
+        if off + 8 > bytes.len() {
+            break;
+        }
+        let klen = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap()) as usize;
+        let blen = u32::from_le_bytes(bytes[off + 4..off + 8].try_into().unwrap()) as usize;
+        off += 8;
+        if klen > 1 << 20 || blen > 1 << 25 || off + klen + blen > bytes.len() {
+            break;
+        }
+        let key = &bytes[off..off + klen];
+        let bin = &bytes[off + klen..off + klen + blen];
+        off += klen + blen;
+        // SAFETY: display is a live ANGLE display; the buffers outlive the call.
+        unsafe {
+            (api.populate)(
+                display,
+                key.as_ptr() as *const c_void,
+                klen as i32,
+                bin.as_ptr() as *const c_void,
+                blen as i32,
+            );
+        }
+        loaded += 1;
+    }
+    log_info!("ANGLE program cache: loaded {loaded} compiled programs from disk");
+}
+
+/// Persist the driver's compiled-program cache (called periodically and at
+/// session end).
+pub(crate) fn program_cache_save(display: EglHandle) {
+    let (Some(api), Some(path)) = (program_cache_api(), program_cache_path()) else {
+        return;
+    };
+    // SAFETY: display is a live ANGLE display.
+    let entries = unsafe { (api.get_attrib)(display, EGL_PROGRAM_CACHE_SIZE_ANGLE) };
+    if entries <= 0 {
+        return;
+    }
+    let mut out = Vec::with_capacity(1 << 16);
+    out.extend_from_slice(b"I2PC");
+    out.extend_from_slice(&(entries as u32).to_le_bytes());
+    let mut saved = 0u32;
+    for index in 0..entries {
+        let (mut klen, mut blen) = (0i32, 0i32);
+        // SAFETY: the two-pass query protocol is the documented ANGLE API.
+        unsafe {
+            (api.query)(display, index, ptr::null_mut(), &mut klen, ptr::null_mut(), &mut blen);
+        }
+        if klen <= 0 || blen <= 0 || klen > 1 << 20 || blen > 1 << 25 {
+            continue;
+        }
+        let mut key = vec![0u8; klen as usize];
+        let mut bin = vec![0u8; blen as usize];
+        unsafe {
+            (api.query)(
+                display,
+                index,
+                key.as_mut_ptr() as *mut c_void,
+                &mut klen,
+                bin.as_mut_ptr() as *mut c_void,
+                &mut blen,
+            );
+        }
+        if out.len() + klen as usize + blen as usize + 8 > 32 << 20 {
+            break;
+        }
+        out.extend_from_slice(&(klen as u32).to_le_bytes());
+        out.extend_from_slice(&(blen as u32).to_le_bytes());
+        out.extend_from_slice(&key[..klen as usize]);
+        out.extend_from_slice(&bin[..blen as usize]);
+        saved += 1;
+    }
+    if saved > 0 {
+        out[4..8].copy_from_slice(&saved.to_le_bytes());
+        if std::fs::write(&path, &out).is_ok() {
+            log_info!("ANGLE program cache: saved {saved} compiled programs to disk");
+        }
+    }
 }
 #[inline(always)]
 #[allow(non_snake_case)]
@@ -384,7 +571,20 @@ impl Context {
         ];
         // The GLES 3.2 and ANGLE backends request an ES 3.2 context; if the
         // driver cannot create one, fall back to ES 3 and then ES 2.
-        let want_es32 = backend == "gles" || backend == "angle";
+        let want_es32 = backend != "gles";
+        // Program-binary-cache-enabled variants first (ANGLE
+        // EGL_ANGLE_program_cache_control); drivers that reject the
+        // attribute fall through to the plain tries below, so a trimmed
+        // build or the system driver never loses the context.
+        let attr_es32c = [
+            EGL_CONTEXT_MAJOR_VERSION,
+            3,
+            EGL_CONTEXT_MINOR_VERSION,
+            2,
+            EGL_CONTEXT_PROGRAM_BINARY_CACHE_ENABLED_ANGLE as i32,
+            1,
+            EGL_NONE,
+        ];
         let attr_es32 = [
             EGL_CONTEXT_MAJOR_VERSION,
             3,
@@ -392,7 +592,21 @@ impl Context {
             2,
             EGL_NONE,
         ];
+        let attr_es3c = [
+            EGL_CONTEXT_MAJOR_VERSION,
+            3,
+            EGL_CONTEXT_PROGRAM_BINARY_CACHE_ENABLED_ANGLE as i32,
+            1,
+            EGL_NONE,
+        ];
         let attr_es3 = [EGL_CONTEXT_MAJOR_VERSION, 3, EGL_NONE];
+        let attr_es2c = [
+            EGL_CONTEXT_MAJOR_VERSION,
+            2,
+            EGL_CONTEXT_PROGRAM_BINARY_CACHE_ENABLED_ANGLE as i32,
+            1,
+            EGL_NONE,
+        ];
         let attr_es2 = [EGL_CONTEXT_MAJOR_VERSION, 2, EGL_NONE];
         let mut config = 0;
         let mut count = 0;
@@ -417,10 +631,18 @@ impl Context {
             if surface == 0 {
                 return None;
             }
+            program_cache_populate(display);
             let tries: &[&[i32]] = if want_es32 {
-                &[&attr_es32, &attr_es3, &attr_es2]
+                &[
+                    &attr_es32c,
+                    &attr_es32,
+                    &attr_es3c,
+                    &attr_es3,
+                    &attr_es2c,
+                    &attr_es2,
+                ]
             } else {
-                &[&attr_es3, &attr_es2]
+                &[&attr_es3c, &attr_es3, &attr_es2c, &attr_es2]
             };
             let mut context = 0;
             for attrs in tries {
@@ -430,6 +652,81 @@ impl Context {
                 }
             }
             if context == 0 {
+                eglDestroySurface(display, surface);
+                return None;
+            }
+            LIVE_CONTEXTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Some(Self {
+                display,
+                surface,
+                context,
+                read_framebuffer: 0,
+                output_framebuffer: 0,
+                output_renderbuffer: 0,
+                output_size: (0, 0),
+                display_size: (0, 0),
+                pixels: Vec::new(),
+                draws: 0,
+                logged_present_failure: false,
+                logged_driver_info: std::cell::Cell::new(false),
+            })
+        }
+    }
+
+    /// Open a GLES 1.1 context for fixed-function engines (Clickteam
+    /// Fusion / FNAF, cocos2d-x / Geometry Dash). ANGLE implements ES 1.1
+    /// on top of the same Vulkan backend, so these games render on the GPU
+    /// too; if the bundled driver lacks ES 1 entry points this returns
+    /// `None` and the software rasterizer stays in charge.
+    pub(crate) fn new_es1(backend: &str) -> Option<Self> {
+        if !ensure_driver(backend) {
+            return None;
+        }
+        let configs = [
+            EGL_SURFACE_TYPE,
+            EGL_PBUFFER_BIT,
+            EGL_RENDERABLE_TYPE,
+            EGL_OPENGL_ES_BIT,
+            EGL_NONE,
+        ];
+        let attr_es1c = [
+            EGL_CONTEXT_MAJOR_VERSION,
+            1,
+            EGL_CONTEXT_PROGRAM_BINARY_CACHE_ENABLED_ANGLE as i32,
+            1,
+            EGL_NONE,
+        ];
+        let attr_es1 = [EGL_CONTEXT_MAJOR_VERSION, 1, EGL_NONE];
+        let mut config = 0;
+        let mut count = 0;
+        unsafe {
+            let display = egl_select_display();
+            if display == 0
+                || eglInitialize(display, ptr::null_mut(), ptr::null_mut()) == 0
+                || eglBindAPI(EGL_OPENGL_ES_API) == 0
+                || eglChooseConfig(display, configs.as_ptr(), &mut config, 1, &mut count) == 0
+                || count == 0
+            {
+                return None;
+            }
+            let surface = eglCreatePbufferSurface(
+                display,
+                config,
+                [EGL_WIDTH, 1, EGL_HEIGHT, 1, EGL_NONE].as_ptr(),
+            );
+            if surface == 0 {
+                return None;
+            }
+            program_cache_populate(display);
+            let mut context = eglCreateContext(display, config, 0, attr_es1c.as_ptr());
+            if context == 0 {
+                context = eglCreateContext(display, config, 0, attr_es1.as_ptr());
+            }
+            if context == 0 {
+                eglDestroySurface(display, surface);
+                return None;
+            }
+            if !es1::ensure_loaded() {
                 eglDestroySurface(display, surface);
                 return None;
             }
@@ -505,6 +802,14 @@ impl Context {
     }
 
     pub(super) fn publish(&mut self, target: u32) -> bool {
+        // Keep the Metal -> Vulkan pipeline cache on disk as it grows so a
+        // killed session still pays for shader compilation only once.
+        static PUBLISH_COUNT: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(0);
+        let frames = PUBLISH_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if frames % 2000 == 1999 {
+            program_cache_save(self.display);
+        }
         let Some((width, height)) = self.read_drawable(target) else {
             if !self.logged_present_failure {
                 log_info!("Android GLES: presentRenderbuffer could not read a complete drawable");
@@ -1129,6 +1434,204 @@ pub(crate) fn register_texture_overrides(tables: &mut [(&'static str, HostFn)]) 
     .collect();
     for (name, handler) in tables {
         if let Some(native) = overrides.get(name) {
+            *handler = *native;
+        }
+    }
+}
+
+// ---- GLES 1.1 fixed-function entry points ------------------------------
+//
+// These resolve *optionally* from the same driver library: a missing ES1
+// symbol must never break the ES2/ES3 API load the way `Api::load`'s `?`
+// chain would. When the driver provides them (ANGLE implements ES 1.1),
+// fixed-function engines — Clickteam Fusion (FNAF), cocos2d-x (Geometry
+// Dash) — render on the GPU; otherwise their calls fall through to the
+// software rasterizer handlers untouched.
+
+macro_rules! gles1 {
+    ($(fn $name:ident($($param:ident: $ty:ty = $bank:ident $slot:literal),*) $(-> $ret:ty)?;)*) => {
+        pub(crate) mod es1 {
+            use super::c_void;
+            use std::sync::OnceLock;
+
+            pub(super) struct Es1Api {
+                $(pub $name: Option<unsafe extern "C" fn($($param: $ty),*) $(-> $ret)?>,)*
+            }
+
+            static ES1: OnceLock<Es1Api> = OnceLock::new();
+
+            impl Es1Api {
+                unsafe fn load(lib: *mut c_void) -> Es1Api {
+                    Es1Api {
+                        $($name: super::dlsym_fn(lib, concat!(stringify!($name), "\0").as_bytes()),)*
+                    }
+                }
+            }
+
+            /// Resolve the ES1 entry points once. Returns false when the
+            /// driver exposes no fixed-function API at all.
+            pub(crate) unsafe fn ensure_loaded() -> bool {
+                let api = ES1.get_or_init(|| Es1Api::load(super::gl_lib_handle()));
+                api.glMatrixMode.is_some() || api.glVertexPointer.is_some()
+            }
+
+            fn active() -> Option<&'static Es1Api> {
+                ES1.get()
+            }
+
+            $(
+                #[allow(non_snake_case)]
+                pub(crate) fn $name($($param: $ty),*) $(-> $ret)? {
+                    let Some(f) = active().and_then(|a| a.$name) else {
+                        // Not resolved: behave like the old no-op stubs.
+                        $(let _ = stringify!($param);)*
+                        $(let _ = $param;)*
+                        return $(default_ret!($ret))?;
+                    };
+                    unsafe { f($($param),*) }
+                }
+            )*
+        }
+
+        $(
+            #[allow(non_snake_case)]
+            fn $name(env: &mut Environment, regs: &mut Regs) {
+                let Some(_context) = current(env) else {
+                    software(stringify!($name), env, regs);
+                    return;
+                };
+                let result = es1::$name($(argument!(regs, $bank, $slot, $ty)),*);
+                return_value!(regs, result $(, $ret)?);
+            }
+        )*
+
+        pub(crate) fn register_es1(tables: &mut [(&'static str, HostFn)]) {
+            let native: HashMap<&str, HostFn> = [
+                $((stringify!($name), $name as HostFn),)*
+            ].into_iter().collect();
+            for (name, handler) in tables {
+                if let Some(native) = native.get(name) {
+                    *handler = *native;
+                }
+            }
+        }
+    };
+}
+
+macro_rules! default_ret {
+    (u8) => { 0u8 };
+    (i32) => { 0i32 };
+    (u32) => { 0u32 };
+    () => {};
+}
+
+gles1! {
+    fn glAlphaFunc(func: u32 = x 0, ref_: f32 = v 0);
+    fn glClipPlanef(plane: u32 = x 0, equation: *const f32 = x 1);
+    fn glColor4f(red: f32 = v 0, green: f32 = v 1, blue: f32 = v 2, alpha: f32 = v 3);
+    fn glColor4ub(red: u8 = x 0, green: u8 = x 1, blue: u8 = x 2, alpha: u8 = x 3);
+    fn glColorPointer(size: i32 = x 0, value_type: u32 = x 1, stride: i32 = x 2, pointer: *const c_void = x 3);
+    fn glDisableClientState(array: u32 = x 0);
+    fn glEnableClientState(array: u32 = x 0);
+    fn glFrustumf(left: f32 = v 0, right: f32 = v 1, bottom: f32 = v 2, top: f32 = v 3, near: f32 = v 4, far: f32 = v 5);
+    fn glGetLightfv(light: u32 = x 0, pname: u32 = x 1, params: *mut f32 = x 2);
+    fn glGetMaterialfv(face: u32 = x 0, pname: u32 = x 1, params: *mut f32 = x 2);
+    fn glGetPointerv(pname: u32 = x 0, params: *mut *mut c_void = x 1);
+    fn glGetTexEnvfv(target: u32 = x 0, pname: u32 = x 1, params: *mut f32 = x 2);
+    fn glGetTexEnviv(target: u32 = x 0, pname: u32 = x 1, params: *mut i32 = x 2);
+    fn glLightModelf(pname: u32 = x 0, param: f32 = v 0);
+    fn glLightModelfv(pname: u32 = x 0, params: *const f32 = x 1);
+    fn glLightf(light: u32 = x 0, pname: u32 = x 1, param: f32 = v 0);
+    fn glLightfv(light: u32 = x 0, pname: u32 = x 1, params: *const f32 = x 2);
+    fn glLoadIdentity();
+    fn glLoadMatrixf(m: *const f32 = x 0);
+    fn glLogicOp(opcode: u32 = x 0);
+    fn glMaterialf(face: u32 = x 0, pname: u32 = x 1, param: f32 = v 0);
+    fn glMaterialfv(face: u32 = x 0, pname: u32 = x 1, params: *const f32 = x 2);
+    fn glMatrixMode(mode: u32 = x 0);
+    fn glMultMatrixf(m: *const f32 = x 0);
+    fn glMultiTexCoord4f(target: u32 = x 0, s: f32 = v 0, t: f32 = v 1, r: f32 = v 2, q: f32 = v 3);
+    fn glNormal3f(nx: f32 = v 0, ny: f32 = v 1, nz: f32 = v 2);
+    fn glNormalPointer(value_type: u32 = x 0, stride: i32 = x 1, pointer: *const c_void = x 2);
+    fn glOrthof(left: f32 = v 0, right: f32 = v 1, bottom: f32 = v 2, top: f32 = v 3, near: f32 = v 4, far: f32 = v 5);
+    fn glPointParameterf(pname: u32 = x 0, param: f32 = v 0);
+    fn glPointSize(size: f32 = v 0);
+    fn glPopMatrix();
+    fn glPushMatrix();
+    fn glRotatef(angle: f32 = v 0, x: f32 = v 1, y: f32 = v 2, z: f32 = v 3);
+    fn glSampleCoverage(value: f32 = v 0, invert: u8 = x 0);
+    fn glScalef(x: f32 = v 0, y: f32 = v 1, z: f32 = v 2);
+    fn glShadeModel(mode: u32 = x 0);
+    fn glTexEnvf(target: u32 = x 0, pname: u32 = x 1, param: f32 = v 0);
+    fn glTexEnvfv(target: u32 = x 0, pname: u32 = x 1, params: *const f32 = x 2);
+    fn glTexEnvi(target: u32 = x 0, pname: u32 = x 1, param: i32 = x 2);
+    fn glTexEnviv(target: u32 = x 0, pname: u32 = x 1, params: *const i32 = x 2);
+    fn glTexParameterf(target: u32 = x 0, pname: u32 = x 1, param: f32 = v 0);
+    fn glTranslatef(x: f32 = v 0, y: f32 = v 1, z: f32 = v 2);
+    fn glVertexPointer(size: i32 = x 0, value_type: u32 = x 1, stride: i32 = x 2, pointer: *const c_void = x 3);
+}
+
+// ---- GLU helpers (OpenGLES ES1 library on iOS) --------------------------
+//
+// Real matrix math: build the matrix and hand it to glMultMatrixf exactly
+// like the fixed-function pipeline expects. Fixed-function engines (cocos2d-x,
+// Clickteam) call these from the OpenGLES framework.
+
+#[allow(non_snake_case)]
+fn gluPerspective(env: &mut Environment, regs: &mut Regs) {
+    let Some(_context) = current(env) else {
+        software("gluPerspective", env, regs);
+        return;
+    };
+    let fovy = regs.arg_f32(0);
+    let aspect = regs.arg_f32(1);
+    let near = regs.arg_f32(2);
+    let far = regs.arg_f32(3);
+    let m = crate::metal_vk::perspective_matrix(fovy, aspect, near, far);
+    es1::glMultMatrixf(m.as_ptr());
+}
+
+#[allow(non_snake_case)]
+fn gluOrtho2D(env: &mut Environment, regs: &mut Regs) {
+    let Some(_context) = current(env) else {
+        software("gluOrtho2D", env, regs);
+        return;
+    };
+    let l = regs.arg_f32(0);
+    let r = regs.arg_f32(1);
+    let b = regs.arg_f32(2);
+    let t = regs.arg_f32(3);
+    let m = crate::metal_vk::ortho_matrix(l, r, b, t, -1.0, 1.0);
+    es1::glMultMatrixf(m.as_ptr());
+}
+
+#[allow(non_snake_case)]
+fn gluLookAt(env: &mut Environment, regs: &mut Regs) {
+    let Some(_context) = current(env) else {
+        software("gluLookAt", env, regs);
+        return;
+    };
+    // Nine floats: d0..d7 then the packed 32-bit stack slot.
+    let eye = [regs.arg_f32(0), regs.arg_f32(1), regs.arg_f32(2)];
+    let center = [regs.arg_f32(3), regs.arg_f32(4), regs.arg_f32(5)];
+    // The ninth float arrives in the packed stack slot (d0..d7 hold eight).
+    let up_z = unsafe { argument!(regs, stack, 0, f32) };
+    let up = [regs.arg_f32(6), regs.arg_f32(7), up_z];
+    let m = crate::metal_vk::look_at_matrix(eye, center, up);
+    es1::glMultMatrixf(m.as_ptr());
+}
+
+/// Register the GLU helpers over the fixed-function tables.
+pub(crate) fn register_glu(tables: &mut [(&'static str, HostFn)]) {
+    let native: HashMap<&str, HostFn> = [
+        ("gluPerspective", gluPerspective as HostFn),
+        ("gluOrtho2D", gluOrtho2D as HostFn),
+        ("gluLookAt", gluLookAt as HostFn),
+    ]
+    .into_iter()
+    .collect();
+    for (name, handler) in tables {
+        if let Some(native) = native.get(name) {
             *handler = *native;
         }
     }

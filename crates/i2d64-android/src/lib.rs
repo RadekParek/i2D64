@@ -1866,9 +1866,9 @@ pub extern "system" fn Java_org_i2d64_NativeBridge_nativeGetLogs(
 ) -> jstring {
     ensure_logger();
     let mut out = String::from("== RUNTIME LOG ==\n");
-    let mut lines = i2d64_log::recent_lines(2048);
+    let mut lines = i2d64_log::recent_lines(8192);
     if lines.is_empty() {
-        if let Some(file_lines) = read_session_log_file(2048) {
+        if let Some(file_lines) = read_session_log_file(8192) {
             out.push_str("(the game process has ended; showing the last session's file)\n");
             lines = file_lines.lines().map(str::to_string).collect();
             out.push_str(&lines.join("\n"));

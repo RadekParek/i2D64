@@ -3433,26 +3433,39 @@ fn open_host_file(path: &Path, mode: &OpenMode) -> std::io::Result<std::fs::File
 /// closer to real iOS than ENOENT and keeps the HTTP stack from unwinding
 /// a worker thread on a cert load failure.
 fn host_ca_bundle(sandbox: &Path) -> Option<PathBuf> {
-    if sandbox.as_os_str().is_empty() {
-        return None;
-    }
-    let cache = sandbox.join("cacert.pem");
-    if let Ok(meta) = std::fs::metadata(&cache) {
-        if meta.len() >= 256 {
-            return Some(cache);
+    // Cache locations: the sandbox first (matches guest-visible layout),
+    // then the process temp dir — a sandbox write failure used to drop the
+    // whole fallback and kill the guest's HTTP thread on startup.
+    let primary = if sandbox.as_os_str().is_empty() {
+        std::env::temp_dir().join("i2d64-cacert.pem")
+    } else {
+        sandbox.join("cacert.pem")
+    };
+    for cache in [primary, std::env::temp_dir().join("i2d64-cacert.pem")] {
+        if let Ok(meta) = std::fs::metadata(&cache) {
+            if meta.len() >= 256 {
+                return Some(cache);
+            }
         }
+        let pem = collect_host_ca_pem().unwrap_or_else(|| FALLBACK_CA_PEM.as_bytes().to_vec());
+        if pem.len() < 256 {
+            continue;
+        }
+        if let Err(e) = std::fs::write(&cache, &pem) {
+            log_once!("CA bundle: writing {} failed: {e}", cache.display());
+            continue;
+        }
+        log_once!("CA bundle: served {} bytes as {}", pem.len(), cache.display());
+        return Some(cache);
     }
-    let pem = collect_host_ca_pem()?;
-    if pem.len() < 256 {
-        return None;
-    }
-    if let Err(e) = std::fs::write(&cache, &pem) {
-        log_once!("CA bundle: writing {} failed: {e}", cache.display());
-        return None;
-    }
-    log_once!("CA bundle: served {} bytes as {}", pem.len(), cache.display());
-    Some(cache)
+    None
 }
+
+/// Embedded last resort: a real (self-signed) CA certificate so the guest's
+/// OpenSSL can always *load* a bundle. Offline play never validates it; if
+/// the host certificate stores are unreadable this keeps the HTTP stack from
+/// unwinding a worker thread on a missing file.
+const FALLBACK_CA_PEM: &str = include_str!("fallback_ca.pem");
 
 fn base64_encode(input: &[u8]) -> String {
     const TBL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -3489,11 +3502,17 @@ fn der_to_pem(der: &[u8]) -> Vec<u8> {
 }
 
 fn pem_cert_bytes(b: &[u8]) -> Option<Vec<u8>> {
-    if b.windows(11).any(|w| w == b"BEGIN CERTIF") {
+    // "BEGIN CERTIF" is 12 bytes — the old windows(11) slice could never
+    // equal it, which made every PEM bundle look empty (the silent CA
+    // fallback failure that killed the guest HTTP thread on startup).
+    if b.windows(12).any(|w| w == b"BEGIN CERTIF") {
         return Some(b.to_vec());
     }
-    // DER-encoded certificate (Android hashed stores ship both flavours).
-    if b.len() >= 256 && b[0] == 0x30 && (b[1] & 0xe0) == 0x20 {
+    // DER-encoded certificate (Android hashed stores ship both flavours):
+    // a SEQUENCE (0x30) whose length uses the 0x81/0x82/0x83 long form —
+    // real certificates are hundreds of bytes. The old mask check matched
+    // nothing for the same reason.
+    if b.len() >= 256 && b[0] == 0x30 && matches!(b[1], 0x81 | 0x82 | 0x83) {
         return Some(der_to_pem(b));
     }
     None
@@ -3517,8 +3536,9 @@ fn collect_host_ca_pem() -> Option<Vec<u8>> {
     }
     // Hashed certificate directories (Android and desktop Linux).
     for d in [
-        "/system/etc/security/cacerts",
         "/apex/com.android.conscrypt/cacerts",
+        "/system/etc/security/cacerts",
+        "/data/misc/keychain/cacerts-added",
         "/etc/ssl/certs",
         "/etc/pki/ca-trust/extracted/pem",
     ] {
@@ -13921,6 +13941,22 @@ mod zlib_forwarding_tests {
 
 #[cfg(test)]
 mod strcmp_fast_path_tests {
+    #[test]
+    fn pem_cert_bytes_recognizes_pem_and_der() {
+        // PEM text (the check that used a wrong window length).
+        let pem = b"-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n";
+        assert!(pem_cert_bytes(pem).is_some());
+        // DER with a 0x82 long-form length (the check whose mask never matched).
+        let mut der = vec![0u8; 600];
+        der[0] = 0x30;
+        der[1] = 0x82;
+        der[2] = 0x02;
+        der[3] = 0x58;
+        assert!(pem_cert_bytes(&der).is_some());
+        // Not a certificate.
+        assert!(pem_cert_bytes(b"just some text").is_none());
+    }
+
     use super::*;
     use i2d64_core::settings::Settings;
 
@@ -13991,17 +14027,28 @@ mod strcmp_fast_path_tests {
 
     #[test]
     fn host_ca_bundle_cached() {
-        assert!(host_ca_bundle(Path::new("")).is_none());
+        // Empty sandbox no longer disables the fallback: the cache falls
+        // back to the process temp dir so the guest's OpenSSL always finds
+        // a loadable bundle.
+        assert!(host_ca_bundle(Path::new("")).is_some());
         let dir = std::env::temp_dir().join(format!("i2d64-ca-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        if let Some(p) = host_ca_bundle(&dir) {
-            assert!(p.ends_with("cacert.pem"));
-            let len1 = std::fs::metadata(&p).unwrap().len();
-            assert!(len1 >= 256);
-            let p2 = host_ca_bundle(&dir).unwrap();
-            assert_eq!(p, p2);
-            assert_eq!(std::fs::metadata(&p2).unwrap().len(), len1);
-        }
+        let p = host_ca_bundle(&dir).expect("CA bundle must materialize");
+        assert!(p.ends_with("cacert.pem"));
+        let len1 = std::fs::metadata(&p).unwrap().len();
+        assert!(len1 >= 256);
+        let p2 = host_ca_bundle(&dir).unwrap();
+        assert_eq!(p, p2);
+        assert_eq!(std::fs::metadata(&p2).unwrap().len(), len1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn embedded_fallback_ca_is_a_real_certificate() {
+        let pem = FALLBACK_CA_PEM;
+        assert!(pem.contains("-----BEGIN CERTIFICATE-----"));
+        assert!(pem.contains("-----END CERTIFICATE-----"));
+        let der = pem_cert_bytes(pem.as_bytes()).expect("fallback parses as PEM cert");
+        assert!(der.len() > 256);
     }
 }

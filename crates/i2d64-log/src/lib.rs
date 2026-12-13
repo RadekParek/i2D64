@@ -26,9 +26,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// How many log lines are kept for crash reports.
-pub const LOG_RING_CAPACITY: usize = 1024;
+pub const LOG_RING_CAPACITY: usize = 8192;
 /// How many traced guest->host calls are kept for crash reports.
-pub const CALL_RING_CAPACITY: usize = 256;
+pub const CALL_RING_CAPACITY: usize = 1024;
 /// How many log lines a crash report includes at most.
 pub const CRASH_LOG_LINES: usize = 200;
 const DEFAULT_TRACE_HLE_CALLS: bool = true;

@@ -326,6 +326,8 @@ pub fn register_all(env: &mut Environment) {
     {
         android_gles::register(&mut tables);
         android_gles::register_texture_overrides(&mut tables);
+        android_gles::register_es1(&mut tables);
+        android_gles::register_glu(&mut tables);
     }
     #[cfg(target_os = "android")]
     shader_cache::register(&mut tables);
