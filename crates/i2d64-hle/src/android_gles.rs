@@ -849,8 +849,7 @@ impl Context {
     }
 
     fn read_drawable(&mut self, target: u32) -> Option<(u32, u32)> {
-        let (width, height) = self.display_size;
-        if target != GL_RENDERBUFFER || width == 0 || height == 0 {
+        if target != GL_RENDERBUFFER {
             return None;
         }
         // SAFETY: the context is current and the byte vector is sized for
@@ -861,6 +860,24 @@ impl Context {
                 return None;
             }
             let source_size = renderbuffer_size();
+            let (mut width, mut height) = self.display_size;
+            // Some engines (Cocos2d-x and friends) size the renderbuffer
+            // themselves and never call renderbufferStorage:fromDrawable:.
+            // Adopt the bound renderbuffer as the drawable in that case -
+            // otherwise every present fails and the splash screen freezes
+            // while the game happily renders behind it.
+            if width == 0 || height == 0 {
+                if source_size.0 > 0 && source_size.1 > 0 {
+                    width = source_size.0;
+                    height = source_size.1;
+                    self.display_size = (width, height);
+                    log_info!(
+                        "Android GLES: drawable {width}x{height} adopted from the game's own renderbuffer"
+                    );
+                } else {
+                    return None;
+                }
+            }
             if self.read_framebuffer == 0 {
                 driver::glGenFramebuffers(1, &mut self.read_framebuffer);
                 if self.read_framebuffer == 0 {

@@ -1846,6 +1846,131 @@ fn hm_nsthread_main(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _
     regs.set_ret_int(t);
 }
 
+/// Spawn a host worker thread that performs `sel` on `target` with
+/// `object` (after an optional delay). The worker self-registers its
+/// guest stack through `call_guest_function`, exactly like a pthread
+/// worker, so guest code (and any HLE it calls) runs with normal
+/// semantics.
+fn nsthread_run_selector(env: &mut Environment, sel_ptr: u64, target: u64, object: u64, delay: f64) {
+    static NEXT_TID: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0x7000_0080);
+    if target == 0 || sel_ptr == 0 {
+        return;
+    }
+    if !(delay.is_finite() && delay >= 0.0) {
+        return;
+    }
+    let delay = delay.min(3600.0);
+    let Some(session) = env.worker_session() else {
+        // No native worker support in this configuration: perform inline.
+        if delay > 0.0 {
+            std::thread::sleep(std::time::Duration::from_secs_f64(delay));
+        }
+        let mut call = Regs::new();
+        call.x[0] = target;
+        call.x[1] = sel_ptr;
+        call.x[2] = object;
+        let _ = crate::objc::s_objc_msgSend(env, &mut call);
+        return;
+    };
+    let handle = NEXT_TID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    match std::thread::Builder::new()
+        .name("ios-nsthread".to_string())
+        .spawn(move || {
+            if delay > 0.0 {
+                std::thread::sleep(std::time::Duration::from_secs_f64(delay));
+            }
+            let env_ptr = session.as_ptr();
+            let lock = unsafe { (*env_ptr).lock.clone() };
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let guard = lock.lock();
+                let env = unsafe { &mut *env_ptr };
+                let mut call = Regs::new();
+                call.x[0] = target;
+                call.x[1] = sel_ptr;
+                call.x[2] = object;
+                let _ = crate::objc::s_objc_msgSend(env, &mut call);
+                drop(guard);
+            }));
+            if outcome.is_err() {
+                i2d64_log::log_error!("NSThread worker {handle:#x} panicked");
+            }
+            // Same thread-exit destructors as pthread workers.
+            {
+                let lock = unsafe { (*env_ptr).lock.clone() };
+                let _guard = lock.lock();
+                let env = unsafe { &mut *env_ptr };
+                crate::dispatch_pthread::run_thread_destructors(env, handle);
+            }
+            Ok(0u64)
+        }) {
+        Ok(worker) => {
+            crate::dispatch_pthread::register_host_worker(env, handle, worker);
+        }
+        Err(_) => {
+            i2d64_log::log_warn!("NSThread detach failed to spawn; running inline");
+            let mut call = Regs::new();
+            call.x[0] = target;
+            call.x[1] = sel_ptr;
+            call.x[2] = object;
+            let _ = crate::objc::s_objc_msgSend(env, &mut call);
+        }
+    }
+}
+
+fn hm_nsthread_detach(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
+    // detachNewThreadSelector:toTarget:withObject:
+    let selector = regs.x[2];
+    let target = regs.x[3];
+    let object = regs.x[4];
+    regs.set_ret_int(0);
+    nsthread_run_selector(env, selector, target, object, 0.0);
+}
+
+fn hm_perform_selector_thread(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
+    // performSelector:onThread:withObject:waitUntilDone:
+    let selector = regs.x[2];
+    let object = regs.x[4];
+    let wait = regs.x[5] != 0;
+    let recv = regs.x[0];
+    regs.set_ret_int(0);
+    if wait {
+        // Blocking contract: perform it here so the work is complete
+        // before returning, exactly as waitUntilDone promises.
+        let mut call = Regs::new();
+        call.x[0] = recv;
+        call.x[1] = selector;
+        call.x[2] = object;
+        let _ = crate::objc::s_objc_msgSend(env, &mut call);
+    } else {
+        nsthread_run_selector(env, selector, recv, object, 0.0);
+    }
+}
+
+fn hm_perform_selector_delay(
+    env: &mut Environment,
+    regs: &mut Regs,
+    _recv: GuestUSize,
+    _sel: &str,
+) {
+    // performSelector:withObject:afterDelay:
+    let selector = regs.x[2];
+    let object = regs.x[3];
+    let delay = f64::from_bits(regs.x[4]);
+    let recv = regs.x[0];
+    regs.set_ret_int(0);
+    nsthread_run_selector(env, selector, recv, object, delay);
+}
+
+fn hm_nsthread_sleep(_env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
+    // sleepForTimeInterval:
+    let secs = f64::from_bits(regs.x[2]);
+    if secs.is_finite() && secs > 0.0 {
+        std::thread::sleep(std::time::Duration::from_secs_f64(secs.min(60.0)));
+    }
+    regs.set_ret_int(0);
+}
+
 fn hm_nsthread_is_main(_env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
     regs.set_ret_int(1);
 }
@@ -4922,6 +5047,26 @@ pub fn init(env: &mut Environment) {
         "NSThread",
         "isMainThread",
         MethodImp::Host(hm_nsthread_is_main),
+    );
+    objc.add_class_method(
+        "NSThread",
+        "detachNewThreadSelector:toTarget:withObject:",
+        MethodImp::Host(hm_nsthread_detach),
+    );
+    objc.add_class_method(
+        "NSThread",
+        "sleepForTimeInterval:",
+        MethodImp::Host(hm_nsthread_sleep),
+    );
+    objc.add_instance_method(
+        "NSObject",
+        "performSelector:onThread:withObject:waitUntilDone:",
+        MethodImp::Host(hm_perform_selector_thread),
+    );
+    objc.add_instance_method(
+        "NSObject",
+        "performSelector:withObject:afterDelay:",
+        MethodImp::Host(hm_perform_selector_delay),
     );
     objc.add_class_method(
         "NSProcessInfo",

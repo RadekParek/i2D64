@@ -1052,7 +1052,21 @@ pub fn s_Block_object_dispose(env: &mut Environment, regs: &mut Regs) {
 // ---------------------------------------------------------------------------
 
 const MAIN_PTHREAD: u64 = 0x7000_0001;
-const DEFAULT_PRIORITY: i32 = 31;
+pub(crate) const DEFAULT_PRIORITY: i32 = 31;
+
+/// Register a host-spawned worker (e.g. an NSThread body) so thread
+/// bookkeeping (priorities + join handles) matches pthread workers.
+pub(crate) fn register_host_worker(
+    env: &mut Environment,
+    handle: u64,
+    worker: std::thread::JoinHandle<Result<u64, String>>,
+) {
+    crate::state(env)
+        .dispatch
+        .thread_priorities
+        .insert(handle, DEFAULT_PRIORITY);
+    native::insert_worker(env, handle, worker);
+}
 const DARWIN_SCHED_OTHER: i32 = 1;
 
 pub(crate) fn pthread_handle(env: &Environment) -> u64 {

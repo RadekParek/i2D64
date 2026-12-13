@@ -754,6 +754,57 @@ impl Environment {
     /// text when the pointer looks like one, everything else as hex. This
     /// is what makes the verbose log enough to reconstruct every call a
     /// game made and what it saw back.
+    /// Decode a libc++ string object at `addr` (SSO or long form) and
+    /// return a bounded preview of its characters. Crash-time diagnostics
+    /// only; malformed objects return None.
+    fn peek_string_object(&self, addr: u64, region: &crate::memory::Region) -> Option<String> {
+        if !region.contains(addr, 24) {
+            return None;
+        }
+        let read64 = |off: u64| -> u64 { unsafe { *((addr + off) as *const u64) } };
+        let tag = unsafe { *((addr + 23) as *const u8) };
+        let (data, size) = if tag & 0x80 != 0 {
+            let ptr = read64(0);
+            let size = read64(8);
+            if size > 4096 || size == 0 {
+                return None;
+            }
+            (ptr, size as usize)
+        } else {
+            let size = (tag & 0x7f) as usize;
+            if size == 0 || size > 22 {
+                return None;
+            }
+            (addr, size)
+        };
+        let region = self.memory.region_containing(data)?.clone();
+        if region.prot & crate::memory::PROT_READ == 0 || !region.contains(data, size as u64)
+        {
+            return None;
+        }
+        let mut out = String::from("str<");
+        let printable = (0..size)
+            .take(96)
+            .map(|i| unsafe { *((data + i as u64) as *const u8) })
+            .all(|b| (0x20..0x7f).contains(&b) || b == b'\n' || b == b'\t');
+        if printable {
+            for i in 0..size.min(96) {
+                out.push(unsafe { *((data + i as u64) as *const u8) } as char);
+            }
+        } else {
+            for i in 0..size.min(24) {
+                out.push_str(&format!("{:02x} ", unsafe {
+                    *((data + i as u64) as *const u8)
+                }));
+            }
+        }
+        if size > 96 {
+            out.push_str(&format!("..({size}B)"));
+        }
+        out.push('>');
+        Some(out)
+    }
+
     fn describe_call_args(&self, regs: &Regs) -> String {
         const KEYS: [&str; 4] = [" x0=", " x1=", " x2=", " x3="];
         let mut out = String::with_capacity(64);
@@ -796,6 +847,16 @@ impl Environment {
                     }
                     out.push('}');
                     continue;
+                }
+                if len == 0 {
+                    // Not a C string at the address. For C++ string methods
+                    // the argument is the string OBJECT (24 bytes) - decode
+                    // it and preview the actual characters, which is what
+                    // was being parsed/formatted when things went wrong.
+                    if let Some(text) = self.peek_string_object(untagged, region) {
+                        out.push_str(&text);
+                        continue;
+                    }
                 }
             }
             push_hex(&mut out, *val);
@@ -1171,6 +1232,13 @@ impl Environment {
             .collect();
         if !decoded.is_empty() {
             log_error!("LAST HLE CALLS (decoded): {}", decoded.join(" -> "));
+        }
+        let objc_sends: Vec<String> = i2d64_log::recent_objc_sends()
+            .into_iter()
+            .map(|(c, sel)| format!("[{c} {sel}]"))
+            .collect();
+        if !objc_sends.is_empty() {
+            log_error!("LAST OBJC SENDS: {}", objc_sends.join(" -> "));
         }
         report.capture_buffers();
         let full_text = report.to_text();
