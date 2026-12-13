@@ -2025,8 +2025,6 @@ fn hm_nsurl_path(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel:
 /// Substitute the common Foundation format specifiers using Darwin ARM64
 /// variadic argument slots on the caller's stack.
 fn format_nslog(env: &mut Environment, regs: &Regs, fmt: &str) -> String {
-    let mut out = String::with_capacity(fmt.len() + 32);
-    let mut chars = fmt.chars().peekable();
     let mut slot = 0usize;
     let stack_end = env
         .memory
@@ -2035,15 +2033,27 @@ fn format_nslog(env: &mut Environment, regs: &Regs, fmt: &str) -> String {
             region.contains(regs.sp, 1) && region.prot & i2d64_core::memory::PROT_READ != 0
         })
         .map_or(0, |region| region.end());
-    let next_arg = |slot: &mut usize| -> u64 {
-        let address = regs.sp.saturating_add(*slot as u64 * 8);
-        *slot += 1;
+    let mut next = || -> u64 {
+        let address = regs.sp.saturating_add(slot as u64 * 8);
+        slot += 1;
         if address.saturating_add(8) <= stack_end {
             unsafe { guest_read_u64(address) }
         } else {
             0
         }
     };
+    format_nslog_with(env, fmt, &mut next)
+}
+
+/// NSLog-family formatter with a pluggable argument source (register/
+/// stack varargs for NSLog, a `va_list` cursor for NSLogv).
+fn format_nslog_with(
+    env: &mut Environment,
+    fmt: &str,
+    next_arg: &mut dyn FnMut() -> u64,
+) -> String {
+    let mut out = String::with_capacity(fmt.len() + 32);
+    let mut chars = fmt.chars().peekable();
     while let Some(c) = chars.next() {
         if c != '%' {
             out.push(c);
@@ -2056,7 +2066,7 @@ fn format_nslog(env: &mut Environment, regs: &Regs, fmt: &str) -> String {
                 spec.push(c2);
                 chars.next();
                 if c2 == '*' {
-                    let _ = next_arg(&mut slot); // width from an arg
+                    let _ = next_arg(); // width from an arg
                 }
             } else {
                 break;
@@ -2078,16 +2088,16 @@ fn format_nslog(env: &mut Environment, regs: &Regs, fmt: &str) -> String {
         match conv {
             '%' => out.push('%'),
             's' => {
-                let p = next_arg(&mut slot);
+                let p = next_arg();
                 out.push_str(&crate::guest_cstring(env, p).unwrap_or_default());
             }
             '@' => {
-                let p = next_arg(&mut slot);
+                let p = next_arg();
                 let s = crate::state(env).objc.read_nsstring(p);
                 out.push_str(&s.unwrap_or_else(|| format!("<{p:#x}>")));
             }
             'd' | 'i' => {
-                let v = next_arg(&mut slot);
+                let v = next_arg();
                 let v = match len.as_str() {
                     "l" | "ll" | "z" | "t" | "q" => v as i64,
                     "h" => v as i16 as i64,
@@ -2096,7 +2106,7 @@ fn format_nslog(env: &mut Environment, regs: &Regs, fmt: &str) -> String {
                 out.push_str(&v.to_string());
             }
             'u' => {
-                let v = next_arg(&mut slot);
+                let v = next_arg();
                 let v = match len.as_str() {
                     "l" | "ll" | "z" | "t" | "q" => v,
                     "h" => v as u16 as u64,
@@ -2105,17 +2115,17 @@ fn format_nslog(env: &mut Environment, regs: &Regs, fmt: &str) -> String {
                 out.push_str(&v.to_string());
             }
             'x' | 'X' => {
-                let v = next_arg(&mut slot);
+                let v = next_arg();
                 if conv == 'x' {
                     out.push_str(&format!("{v:x}"));
                 } else {
                     out.push_str(&format!("{v:X}"));
                 }
             }
-            'p' => out.push_str(&format!("{:#x}", next_arg(&mut slot))),
-            'c' => out.push(next_arg(&mut slot) as u8 as char),
+            'p' => out.push_str(&format!("{:#x}", next_arg())),
+            'c' => out.push(next_arg() as u8 as char),
             'f' | 'g' | 'e' | 'G' | 'E' => {
-                let v = f64::from_bits(next_arg(&mut slot));
+                let v = f64::from_bits(next_arg());
                 out.push_str(&format!("{v}"));
                 let _ = (spec, conv);
             }
@@ -2136,6 +2146,32 @@ pub fn s_NSLog(env: &mut Environment, regs: &mut Regs) {
         .unwrap_or_else(|| "<NSLog>".to_string());
     let msg = if msg.contains('%') {
         format_nslog(env, regs, &msg)
+    } else {
+        msg
+    };
+    log_info!("[NSLog] {}", msg);
+    regs.set_ret_int(0);
+}
+
+/// `NSLogv(NSString *format, va_list args)`: the variadic-list sibling
+/// of NSLog. Unity engines call this from their C logging bridge.
+pub fn s_NSLogv(env: &mut Environment, regs: &mut Regs) {
+    let fmt_ptr = regs.arg_int(0);
+    let mut cursor = regs.arg_int(1);
+    let msg = crate::state(env)
+        .objc
+        .read_nsstring(fmt_ptr)
+        .unwrap_or_else(|| "<NSLogv>".to_string());
+    let msg = if msg.contains('%') {
+        let mut next = move || -> u64 {
+            if cursor == 0 {
+                return 0;
+            }
+            let v = unsafe { guest_read_u64(cursor) };
+            cursor += 8;
+            v
+        };
+        format_nslog_with(env, &msg, &mut next)
     } else {
         msg
     };
@@ -3954,6 +3990,7 @@ fn hm_nsjson_is_valid(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize,
 pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
     let entries: &[(&'static str, HostFn)] = &[
         ("NSLog", s_NSLog),
+        ("NSLogv", s_NSLogv),
         (
             "NSSetUncaughtExceptionHandler",
             s_NSSetUncaughtExceptionHandler,

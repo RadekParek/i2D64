@@ -1,5 +1,36 @@
 # Changelog
 
+## 2026-12-14 — Round 42: NSLogv (Unity), present backstop for self-rendered frames, string decode fix
+
+### Fixed
+- **NSLogv implemented** (with the full ObjC format handling: %@ objects,
+  %d/%u/%x/%f families, va_list argument source). Unity engines call this
+  from their C logging bridge - Angry Birds Reloaded (also a Unity game)
+  hard-crashed on `missing:_NSLogv`.
+- **presentRenderbuffer backstop**: when a game presents without any
+  usable renderbuffer (Geometry Dash renders into its own framebuffer and
+  never binds one), the present path now reads whatever framebuffer the
+  game is rendering into - using the game's viewport as the size - and
+  grows the EGL surface when the game renders into the default one.
+  Present failures also log the exact reason once instead of a generic
+  message.
+- **Crash decode now shows C++ string contents for long strings too**
+  (the earlier version only decoded short/empty string objects; long-form
+  objects were shown as raw header bytes).
+- The last Objective-C sends are now recorded in normal session exits
+  too, not just crash reports - silent hangs become visible even when the
+  user closes the game by hand.
+
+### Notes
+- Round 41's fixes were in the tested build (the sysctl probes show as
+  answered in these logs). Geometry Dash presents with no bound
+  renderbuffer at all, which is why the r41 adopt path could not fire -
+  the new backstop covers exactly that case.
+- Angry Birds Star Wars 2's JSON parse input will be visible verbatim in
+  the next crash log thanks to the string decode fix.
+- ABSW3 (Unity) remains a longer engine project; its next exit log now
+  carries the message trace needed to localize its startup stall.
+
 ## 2026-12-14 — Round 41: Geometry Dash presents again, crash logs show real strings, NSThread, sysctls, notch fix
 
 ### Fixed

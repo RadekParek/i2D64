@@ -1633,6 +1633,13 @@ fn report_crash(app_title: &str, reason: &str, full_report: Option<String>) {
     i2d64_log::log_error!("CRASH HANDLER: {} crashed", app_title);
     i2d64_log::log_error!("WHY IT CRASHED: {}", reason);
     i2d64_log::log_error!("LAST HLE CALLS: {}", last_calls_summary);
+    let objc_sends: Vec<String> = i2d64_log::recent_objc_sends()
+        .into_iter()
+        .map(|(c, sel)| format!("[{c} {sel}]"))
+        .collect();
+    if !objc_sends.is_empty() {
+        i2d64_log::log_error!("LAST OBJC SENDS: {}", objc_sends.join(" -> "));
+    }
     i2d64_log::log_error!("==================================================");
 
     let details = full_report.unwrap_or_else(|| {

@@ -34,6 +34,9 @@ const GL_SCISSOR_TEST: u32 = 0x0c11;
 const GL_COLOR_BUFFER_BIT: u32 = 0x4000;
 const GL_LINEAR: u32 = 0x2601;
 const GL_READ_FRAMEBUFFER_BINDING: u32 = 0x8caa;
+const GL_FRAMEBUFFER_BINDING: u32 = 0x8d40;
+const GL_FRAMEBUFFER: u32 = 0x8d40;
+const GL_VIEWPORT: u32 = 0x0ba2;
 const GL_FRAMEBUFFER_COMPLETE: u32 = 0x8cd5;
 const GL_COLOR_ATTACHMENT0: u32 = 0x8ce0;
 const GL_RGBA: u32 = 0x1908;
@@ -556,6 +559,8 @@ unsafe fn eglGetError() -> i32 {
 pub(super) struct Context {
     display: EglHandle,
     surface: EglHandle,
+    surface_size: (i32, i32),
+    config: EglHandle,
     context: EglHandle,
     read_framebuffer: u32,
     output_framebuffer: u32,
@@ -670,6 +675,8 @@ impl Context {
             Some(Self {
                 display,
                 surface,
+                surface_size: (1, 1),
+                config,
                 context,
                 read_framebuffer: 0,
                 output_framebuffer: 0,
@@ -745,6 +752,8 @@ impl Context {
             Some(Self {
                 display,
                 surface,
+                surface_size: (1, 1),
+                config,
                 context,
                 read_framebuffer: 0,
                 output_framebuffer: 0,
@@ -822,10 +831,7 @@ impl Context {
             program_cache_save(self.display);
         }
         let Some((width, height)) = self.read_drawable(target) else {
-            if !self.logged_present_failure {
-                log_info!("Android GLES: presentRenderbuffer could not read a complete drawable");
-                self.logged_present_failure = true;
-            }
+            self.log_present_failure_once("could not read a complete drawable");
             return false;
         };
         // The Android blitter expects the top row first.
@@ -848,6 +854,70 @@ impl Context {
         true
     }
 
+    /// Grow the EGL pbuffer so the default framebuffer (FB0) can hold
+    /// the game's rendering. The context and its GL objects survive the
+    /// surface swap.
+    fn resize_surface(&mut self, width: i32, height: i32) -> bool {
+        unsafe {
+            eglMakeCurrent(self.display, 0, 0, 0);
+            eglDestroySurface(self.display, self.surface);
+            let surface = eglCreatePbufferSurface(
+                self.display,
+                self.config,
+                [EGL_WIDTH, width, EGL_HEIGHT, height, EGL_NONE].as_ptr(),
+            );
+            if surface == 0
+                || eglMakeCurrent(self.display, surface, surface, self.context) == 0
+            {
+                Self::log_egl_failure("resize pbuffer");
+                return false;
+            }
+            self.surface = surface;
+            self.surface_size = (width, height);
+            log_info!("Android GLES: EGL surface resized to {width}x{height}");
+            true
+        }
+    }
+
+    fn log_present_failure_once(&mut self, reason: &str) {
+        if !self.logged_present_failure {
+            log_info!("Android GLES: presentRenderbuffer: {reason}");
+            self.logged_present_failure = true;
+        }
+    }
+
+    /// Backstop for engines that render into their own framebuffer (or
+    /// the default one) and still call `presentRenderbuffer:`. Reads
+    /// whatever framebuffer is bound for reading; the viewport is the
+    /// game's own render size.
+    fn read_framebuffer_backstop(&mut self) -> Option<(u32, u32)> {
+        unsafe {
+            let fb = integer(GL_FRAMEBUFFER_BINDING) as u32;
+            if driver::glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE {
+                self.log_present_failure_once("bound framebuffer is incomplete");
+                return None;
+            }
+            let mut vp = [0i32; 4];
+            driver::glGetIntegerv(GL_VIEWPORT, vp.as_mut_ptr());
+            let (width, height) = (vp[2], vp[3]);
+            if width <= 0 || height <= 0 {
+                self.log_present_failure_once("no drawable size (empty viewport)");
+                return None;
+            }
+            if fb == 0 && (width, height) != self.surface_size {
+                if !self.resize_surface(width, height) {
+                    self.log_present_failure_once("could not resize the EGL surface");
+                    return None;
+                }
+                // The resize cleared the surface; the next frame draws
+                // into the grown one. Nothing to publish yet.
+                return None;
+            }
+            self.read_rgba(width, height);
+            Some((width as u32, height as u32))
+        }
+    }
+
     fn read_drawable(&mut self, target: u32) -> Option<(u32, u32)> {
         if target != GL_RENDERBUFFER {
             return None;
@@ -856,9 +926,6 @@ impl Context {
         // the tightly packed RGBA read below.
         unsafe {
             let renderbuffer = integer(GL_RENDERBUFFER_BINDING) as u32;
-            if renderbuffer == 0 {
-                return None;
-            }
             let source_size = renderbuffer_size();
             let (mut width, mut height) = self.display_size;
             // Some engines (Cocos2d-x and friends) size the renderbuffer
@@ -875,8 +942,13 @@ impl Context {
                         "Android GLES: drawable {width}x{height} adopted from the game's own renderbuffer"
                     );
                 } else {
-                    return None;
+                    // No usable renderbuffer at all: read whatever the
+                    // game is rendering into instead of dropping frames.
+                    return self.read_framebuffer_backstop();
                 }
+            }
+            if renderbuffer == 0 {
+                return self.read_framebuffer_backstop();
             }
             if self.read_framebuffer == 0 {
                 driver::glGenFramebuffers(1, &mut self.read_framebuffer);
@@ -897,10 +969,11 @@ impl Context {
                 driver::glCheckFramebufferStatus(GL_READ_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
             if !complete {
                 driver::glBindFramebuffer(GL_READ_FRAMEBUFFER, previous_read);
-                return None;
+                return self.read_framebuffer_backstop();
             }
             if source_size != (width, height) && !self.downsample(source_size, renderbuffer) {
                 driver::glBindFramebuffer(GL_READ_FRAMEBUFFER, previous_read);
+                self.log_present_failure_once("downsample blit failed");
                 return None;
             }
             self.read_rgba(width, height);

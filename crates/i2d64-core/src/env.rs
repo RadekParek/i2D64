@@ -837,6 +837,18 @@ impl Environment {
                     out.push('"');
                     continue;
                 }
+                if !ok || len == 0 {
+                    // Not a C string at the address. For C++ string methods
+                    // the argument is the string OBJECT (24 bytes) - decode
+                    // it and preview the actual characters, which is what
+                    // was being parsed/formatted when things went wrong. Long
+                    // objects start with pointer bytes (non-printable), so
+                    // this must run before the raw-bytes fallback too.
+                    if let Some(text) = self.peek_string_object(untagged, region) {
+                        out.push_str(&text);
+                        continue;
+                    }
+                }
                 if !ok {
                     // Binary buffer: show a hex preview instead of a bare
                     // address so crash logs reveal what was being parsed.
@@ -847,16 +859,6 @@ impl Environment {
                     }
                     out.push('}');
                     continue;
-                }
-                if len == 0 {
-                    // Not a C string at the address. For C++ string methods
-                    // the argument is the string OBJECT (24 bytes) - decode
-                    // it and preview the actual characters, which is what
-                    // was being parsed/formatted when things went wrong.
-                    if let Some(text) = self.peek_string_object(untagged, region) {
-                        out.push_str(&text);
-                        continue;
-                    }
                 }
             }
             push_hex(&mut out, *val);

@@ -1775,6 +1775,11 @@ fn hm_eaglcontext_storage(_env: &mut Environment, regs: &mut Regs, _recv: GuestU
             log_warn!(
                 "renderbufferStorage:fromDrawable: got a null drawable, so the software rasterizer keeps its fixed size"
             );
+        } else {
+            log_info!(
+                "renderbufferStorage:fromDrawable: EAGLContext {:#x} has no native context; ignoring (drawable {:#x})",
+                _recv, regs.x[2]
+            );
         }
     }
     regs.set_ret_int(1);
