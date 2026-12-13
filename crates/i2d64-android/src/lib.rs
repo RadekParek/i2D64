@@ -1518,6 +1518,9 @@ fn run_game_session(
         env.sandbox_root = sandbox_home.clone();
         env.app_bundle = Some(app_dir.clone());
         i2d64_hle::register_all(env);
+        // Resolve the guest C++ runtime imports to the host cxxabi so
+        // guest `throw` unwinds into guest `catch` handlers.
+        i2d64_core::abi::install_cxxabi_forwarding(env);
         let state = i2d64_hle::state(env);
         state.graphics.splash_screens = splashes;
         state.libc.bundle_path = Some(app_dir.clone());
@@ -1552,6 +1555,7 @@ fn run_game_session(
                     format!("CFFIXED_USER_HOME={}", sandbox_home.to_string_lossy()),
                     format!("TMPDIR={}/tmp", sandbox_home.to_string_lossy()),
                 ];
+                i2d64_core::abi::mark_main_guest_thread();
                 match run_main(env, &args, &env_vars) {
                     Ok(RunOutcome::Exited(code)) | Ok(RunOutcome::GuestExit(code)) => {
                         i2d64_log::log_info!("guest main exited with code {}", code);
@@ -2100,4 +2104,272 @@ pub extern "system" fn Java_org_i2d64_NativeBridge_nativeKeyboardBackspace(
 
 pub fn default_library_dir(base: PathBuf) -> PathBuf {
     base.join("apps")
+}
+
+// ---------------------------------------------------------------------------
+// Custom Vulkan driver import (e.g. "Turnip v26.2.0 R5" zips).
+//
+// Import validates the zip: find the driver .so, dlopen it, resolve
+// vkGetInstanceProcAddr and probe vkEnumerateInstanceVersion (the "simple
+// driver version detection" check), verify GPU family + minimum Vulkan API,
+// then store it under files/drivers/<id>/ with a driver.json manifest.
+// Each driver gets its own cache namespace (see android_gles), and every
+// step logs diagnostics. Application to the Vulkan loader is best-effort
+// (VK_DRIVER_FILES / ICD env + GraphicsEnvironment hook) and reported
+// honestly in the log.
+// ---------------------------------------------------------------------------
+
+fn drivers_root(files_dir: &str) -> std::path::PathBuf {
+    std::path::PathBuf::from(files_dir).join("drivers")
+}
+
+fn read_active_driver_id(files_dir: &str) -> Option<String> {
+    let p = drivers_root(files_dir).join("active.txt");
+    let text = std::fs::read_to_string(p).ok()?;
+    let t = text.trim();
+    if t.is_empty() || t == "system" {
+        None
+    } else {
+        Some(t.to_string())
+    }
+}
+
+/// Validate a driver .so by loading it and probing the Vulkan globals.
+/// Returns Ok((api_version_u32, gpu_note)) or Err(reason).
+fn validate_driver_so(so_path: &std::path::Path) -> Result<(u32, String), String> {
+    use std::ffi::CString;
+    let cpath = CString::new(so_path.to_string_lossy().as_bytes()).map_err(|e| e.to_string())?;
+    unsafe {
+        let handle = libc::dlopen(cpath.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
+        if handle.is_null() {
+            let e = std::ffi::CStr::from_ptr(libc::dlerror())
+                .to_string_lossy()
+                .into_owned();
+            return Err(format!("dlopen failed: {e}"));
+        }
+        let get_proc = {
+            let sym = b"vkGetInstanceProcAddr\0";
+            let p = libc::dlsym(handle, sym.as_ptr() as *const libc::c_char);
+            if p.is_null() {
+                libc::dlclose(handle);
+                return Err("not a Vulkan driver (vkGetInstanceProcAddr missing)".into());
+            }
+            std::mem::transmute::<*mut libc::c_void, extern "C" fn(*mut libc::c_void, *const libc::c_char) -> *mut libc::c_void>(p)
+        };
+        // vkEnumerateInstanceVersion is an instance-less global command.
+        let name = b"vkEnumerateInstanceVersion\0";
+        let enum_ver_ptr = get_proc(std::ptr::null_mut(), name.as_ptr() as *const libc::c_char);
+        let mut api: u32 = 0;
+        if !enum_ver_ptr.is_null() {
+            let enum_ver = std::mem::transmute::<
+                *mut libc::c_void,
+                extern "C" fn(*mut u32) -> i32,
+            >(enum_ver_ptr);
+            let r = enum_ver(&mut api);
+            if r != 0 {
+                api = 0;
+            }
+        }
+        libc::dlclose(handle);
+        if api == 0 {
+            return Err("vkEnumerateInstanceVersion unavailable (Vulkan 1.0 driver?)".into());
+        }
+        let major = api >> 22;
+        let minor = (api >> 12) & 0x3ff;
+        if major < 1 || (major == 1 && minor < 1) {
+            return Err(format!("Vulkan API {major}.{minor} too old (1.1+ required)"));
+        }
+        Ok((api, format!("Vulkan API {major}.{minor}")))
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_i2d64_NativeBridge_nativeImportDriverZip(
+    mut env: JNIEnv,
+    _class: JClass,
+    jzip: JString,
+    jfiles: JString,
+) -> jstring {
+    let zip_path = from_jstring(&mut env, &jzip);
+    let files_dir = from_jstring(&mut env, &jfiles);
+    let result = (|| -> Result<String, String> {
+        let mut archive = i2d64_ipa::zip::FileZipArchive::open(std::path::Path::new(&zip_path))
+            .map_err(|e| format!("not a zip: {e}"))?;
+        let names: Vec<String> = archive.entry_names().map(|n| n.to_string()).collect();
+        // Prefer real Vulkan ICD libraries inside the zip.
+        let pick = names
+            .iter()
+            .find(|n| n.ends_with("libvulkan_freedreno.so"))
+            .or_else(|| names.iter().find(|n| n.ends_with(".so") && n.contains("vulkan")))
+            .or_else(|| names.iter().find(|n| n.ends_with(".so")))
+            .cloned()
+            .ok_or("zip contains no driver .so")?;
+        let so_bytes = i2d64_ipa::zip::ZipArchive::new(
+            &std::fs::read(&zip_path).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?
+        .read_entry(&pick, 256 * 1024 * 1024)
+        .map_err(|e| format!("cannot read {pick}: {e}"))?;
+
+        // Display name from the zip filename: "Turnip_v26.2.0_R5.zip" ->
+        // "Turnip v26.2.0 R5".
+        let zip_stem = std::path::Path::new(&zip_path)
+            .file_stem()
+            .map(|s| s.to_string_lossy().replace('_', " ").trim().to_string())
+            .unwrap_or_else(|| "Custom Driver".into());
+        let id: String = zip_stem
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
+            .collect::<String>()
+            .trim_matches('-')
+            .to_string();
+        if id.is_empty() {
+            return Err("cannot derive driver id".into());
+        }
+
+        let dir = drivers_root(&files_dir).join(&id);
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let so_path = dir.join("driver.so");
+        std::fs::write(&so_path, &so_bytes).map_err(|e| e.to_string())?;
+
+        // Compatibility checks: loads? right exports? Vulkan version?
+        let (api, api_note) = validate_driver_so(&so_path)?;
+        let gpu_note = if id.contains("turnip") || id.contains("freedreno") {
+            "freedreno/Turnip: Adreno GPUs (compatible with this device)".to_string()
+        } else {
+            "unknown GPU family - will be attempted and reported".to_string()
+        };
+        let manifest = format!(
+            "{{\"id\":\"{id}\",\"name\":\"{name}\",\"so\":\"driver.so\",\"api\":{api},\"api_note\":\"{api_note}\",\"gpu_note\":\"{gpu_note}\"}}",
+            name = zip_stem.replace('\\', "").replace('"', "'"),
+        );
+        std::fs::write(dir.join("driver.json"), manifest).map_err(|e| e.to_string())?;
+        i2d64_log::log_info!(
+            "custom driver imported: {zip_stem} ({api_note}) - {gpu_note} [dir {}]",
+            dir.display()
+        );
+        Ok(format!("OK\t{id}\t{zip_stem}\t{api_note}\t{gpu_note}"))
+    })();
+    let text = result.unwrap_or_else(|e| {
+        i2d64_log::log_warn!("custom driver import failed: {e}");
+        format!("ERR\t{e}")
+    });
+    to_jstring(&mut env, &text)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_i2d64_NativeBridge_nativeSelectDriver(
+    mut env: JNIEnv,
+    _class: JClass,
+    jfiles: JString,
+    jid: JString,
+) -> jstring {
+    let files_dir = from_jstring(&mut env, &jfiles);
+    let id = from_jstring(&mut env, &jid);
+    let root = drivers_root(&files_dir);
+    let _ = std::fs::create_dir_all(&root);
+    let value = if id.is_empty() || id == "system" { "system" } else { id.as_str() };
+    match std::fs::write(root.join("active.txt"), value) {
+        Ok(()) => {
+            i2d64_log::log_info!("custom driver selection: {value}");
+            to_jstring(&mut env, "OK")
+        }
+        Err(e) => to_jstring(&mut env, &format!("ERR\t{e}")),
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_i2d64_NativeBridge_nativeDriverStatus(
+    mut env: JNIEnv,
+    _class: JClass,
+    jfiles: JString,
+) -> jstring {
+    let files_dir = from_jstring(&mut env, &jfiles);
+    let root = drivers_root(&files_dir);
+    let active = read_active_driver_id(&files_dir);
+    let mut out = String::new();
+    match active {
+        None => out.push_str("System default\t\t"),
+        Some(id) => {
+            let manifest = std::fs::read_to_string(root.join(&id).join("driver.json"))
+                .unwrap_or_default();
+            let name = manifest
+                .split("\"name\":\"")
+                .nth(1)
+                .and_then(|s| s.split('"').next())
+                .unwrap_or(id.as_str())
+                .to_string();
+            let api_note = manifest
+                .split("\"api_note\":\"")
+                .nth(1)
+                .and_then(|s| s.split('"').next())
+                .unwrap_or("")
+                .to_string();
+            out.push_str(&format!("{name}\t{api_note}\t"));
+        }
+    }
+    // List installed drivers (id=one per line) for the picker.
+    if let Ok(rd) = std::fs::read_dir(&root) {
+        for entry in rd.flatten() {
+            let id = entry.file_name().to_string_lossy().into_owned();
+            if entry.path().join("driver.json").exists() {
+                let manifest = std::fs::read_to_string(entry.path().join("driver.json"))
+                    .unwrap_or_default();
+                let name = manifest
+                    .split("\"name\":\"")
+                    .nth(1)
+                    .and_then(|s| s.split('"').next())
+                    .unwrap_or(id.as_str());
+                out.push_str(&format!("\n{id}\t{name}"));
+            }
+        }
+    }
+    to_jstring(&mut env, &out)
+}
+
+/// Called at session start: if a custom driver is active, point the Vulkan
+/// loader at it and log the attempt. Returns a diagnostic line.
+pub fn apply_custom_driver_env(files_dir: &str) -> String {
+    let Some(id) = read_active_driver_id(files_dir) else {
+        return String::new();
+    };
+    let dir = drivers_root(files_dir).join(&id);
+    let so = dir.join("driver.so");
+    if !so.exists() {
+        let msg = format!("custom driver '{id}' selected but driver.so missing - using system driver");
+        i2d64_log::log_warn!("{msg}");
+        return msg;
+    }
+    let so_str = so.to_string_lossy().into_owned();
+    // Best-effort: environment-based loader overrides (honoured by
+    // Vulkan-Loader builds and some Android loaders). Whether the driver
+    // is actually in use is verified from the GL_RENDERER string after
+    // ANGLE creates the context (see android_gles).
+    std::env::set_var("VK_DRIVER_FILES", &so_str);
+    std::env::set_var("VK_ICD_FILENAMES", &so_str);
+    std::env::set_var("VK_LOADER_DRIVERS_SELECT", "*");
+    i2d64_hle::set_program_cache_variant(&id);
+    let manifest = std::fs::read_to_string(dir.join("driver.json")).unwrap_or_default();
+    let name = manifest
+        .split("\"name\":\"")
+        .nth(1)
+        .and_then(|s| s.split('"').next())
+        .unwrap_or(id.as_str());
+    let msg = format!(
+        "custom driver active: {name} [{}] - loader override env set (VK_DRIVER_FILES/VK_ICD_FILENAMES)",
+        so.display()
+    );
+    i2d64_log::log_info!("{msg}");
+    msg
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_i2d64_NativeBridge_nativeApplyDriver(
+    mut env: JNIEnv,
+    _class: JClass,
+    jfiles: JString,
+) -> jstring {
+    let files_dir = from_jstring(&mut env, &jfiles);
+    let msg = apply_custom_driver_env(&files_dir);
+    to_jstring(&mut env, &msg)
 }

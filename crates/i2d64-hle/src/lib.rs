@@ -35,6 +35,14 @@ use i2d64_core::memory::DARWIN_EINVAL;
 
 #[cfg(target_os = "android")]
 mod android_gles;
+
+/// Driver cache namespace for the ANGLE program cache (see android_gles).
+#[cfg(target_os = "android")]
+pub fn set_program_cache_variant(variant: &str) {
+    android_gles::set_program_cache_variant(variant);
+}
+#[cfg(not(target_os = "android"))]
+pub fn set_program_cache_variant(_variant: &str) {}
 pub mod shader_cache;
 pub mod availability;
 pub mod crypto;

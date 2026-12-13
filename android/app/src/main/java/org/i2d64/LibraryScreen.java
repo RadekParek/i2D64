@@ -334,17 +334,22 @@ public final class LibraryScreen {
         title.setEllipsize(TextUtils.TruncateAt.END);
         meta.addView(title);
 
-        String subText = e.bundleId.isEmpty() ? e.executable : e.bundleId;
-        if (!e.version.isEmpty()) {
-            subText = subText + " (v" + e.version + ")";
-        }
+        // Version always; the bundle ID only appears when the row is
+        // tapped open (per request).
+        String subText = e.version.isEmpty() ? "" : "v" + e.version;
         if (!subText.isEmpty()) {
             TextView sub = Ui.subtitle(a, subText);
             sub.setMaxLines(1);
             sub.setEllipsize(TextUtils.TruncateAt.END);
-            sub.setPadding(0, Ui.dp(a, 1), 0, Ui.dp(a, 4));
+            sub.setPadding(0, Ui.dp(a, 1), 0, Ui.dp(a, 2));
             meta.addView(sub);
         }
+        final TextView bundleIdLine = Ui.subtitle(a, e.bundleId.isEmpty() ? e.executable : e.bundleId);
+        bundleIdLine.setMaxLines(1);
+        bundleIdLine.setEllipsize(TextUtils.TruncateAt.END);
+        bundleIdLine.setPadding(0, 0, 0, Ui.dp(a, 4));
+        bundleIdLine.setVisibility(View.GONE);
+        meta.addView(bundleIdLine);
 
         LinearLayout badges = new LinearLayout(a);
         badges.setOrientation(LinearLayout.HORIZONTAL);
@@ -405,6 +410,26 @@ public final class LibraryScreen {
         });
         btnBox.addView(playBtn, plp);
 
+        TextView cfgBtn = new TextView(a);
+        cfgBtn.setText("Config");
+        cfgBtn.setTextColor(Ui.TEXT_PRIMARY);
+        cfgBtn.setTextSize(13f);
+        cfgBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        cfgBtn.setGravity(Gravity.CENTER);
+        cfgBtn.setPadding(Ui.dp(a, 11), vp, Ui.dp(a, 11), vp);
+        cfgBtn.setBackground(Ui.roundRect(a, Ui.BG_ELEVATED, Ui.BORDER, 8, 1));
+        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+        clp.leftMargin = Ui.dp(a, 6);
+        cfgBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                GameConfig.show(a, e);
+            }
+        });
+        btnBox.addView(cfgBtn, clp);
+
         TextView logBtn = new TextView(a);
         logBtn.setText("Log");
         logBtn.setTextColor(Ui.TEXT_PRIMARY);
@@ -428,6 +453,18 @@ public final class LibraryScreen {
         card.addView(btnBox);
 
         card.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                // Tapping the game expands it to show the bundle ID (and
+                // collapses it again); tap once more on the ID for details.
+                if (bundleIdLine.getVisibility() == View.VISIBLE) {
+                    bundleIdLine.setVisibility(View.GONE);
+                } else {
+                    bundleIdLine.setVisibility(View.VISIBLE);
+                }
+            }
+        });
+        bundleIdLine.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
                 AppDetailsScreen.show(a, e);
