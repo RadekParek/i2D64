@@ -48,6 +48,10 @@ pub struct RawCall {
     pub pc: u64,
     pub x: [u64; 8],
     pub ret: u64,
+    /// First bytes behind x0 at call time (crash decode: the string or
+    /// buffer being parsed is long gone by the time a report runs).
+    pub preview: [u8; 32],
+    pub preview_len: u16,
 }
 
 impl CallRec {
@@ -437,6 +441,12 @@ pub fn recent_lines(n: usize) -> Vec<String> {
 static OBJC_LAST: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
 
 pub fn record_objc_send(class: &str, sel: &str) {
+    // Only when tracing is on at all - the ring exists to localize silent
+    // hangs inside trace exports, and an untraced run should not pay for
+    // the lock and copies on every message send.
+    if !TRACE_ANY.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
     let mut ring = OBJC_LAST.lock().unwrap_or_else(|e| e.into_inner());
     if ring.last().map(|(c, s)| c == class && s == sel).unwrap_or(false) {
         return;
@@ -456,21 +466,42 @@ pub fn recent_objc_sends() -> Vec<(String, String)> {
         .collect()
 }
 
-pub fn record_call_raw(rec: RawCall) {
+/// Record a traced call. `sym` is taken by reference so flood-rate
+/// coalesced calls (same signature in a row) allocate nothing at all;
+/// the `String` is built only when an entry is actually pushed.
+pub fn record_call_raw(
+    sym: &str,
+    pc: u64,
+    x: [u64; 8],
+    ret: u64,
+    preview: [u8; 32],
+    preview_len: u16,
+) {
     if !TRACE_ANY.load(std::sync::atomic::Ordering::Relaxed) {
         return;
     }
     let _ = with_logger(|logger| {
         if logger.config.trace_hle_calls || logger.config.trace_transitions {
             if let Some(CallRec::Raw(back)) = logger.calls.back_mut() {
-                if back.sym == rec.sym && back.pc == rec.pc && back.x == rec.x {
+                if back.sym == sym && back.pc == pc && back.x == x {
                     logger.call_repeat_count = logger.call_repeat_count.saturating_add(1);
-                    back.ret = rec.ret;
+                    back.ret = ret;
                     return;
                 }
             }
             logger.call_repeat_count = 0;
-            push_ring(&mut logger.calls, CALL_RING_CAPACITY, CallRec::Raw(rec));
+            push_ring(
+                &mut logger.calls,
+                CALL_RING_CAPACITY,
+                CallRec::Raw(RawCall {
+                    sym: sym.to_string(),
+                    pc,
+                    x,
+                    ret,
+                    preview,
+                    preview_len,
+                }),
+            );
         }
     });
 }

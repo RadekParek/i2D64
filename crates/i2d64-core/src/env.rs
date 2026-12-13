@@ -639,15 +639,9 @@ impl Environment {
                     && !i2d64_log::trace_is_noise(e.name.trim())
             };
             let keep = ring_wants || dbg_on;
-            (
-                keep,
-                ring_wants,
-                dbg_on,
-                if keep { Some(e.name.clone()) } else { None },
-                e.func,
-            )
+            (keep, ring_wants, dbg_on, e.func)
         }) {
-            Some((keep, ring_wants, dbg_on, name, func)) => {
+            Some((keep, ring_wants, dbg_on, func)) => {
                 // Argument decoding only for the verbose debug log; the
                 // crash ring stores raw registers and decodes at crash
                 // time (decoding per call cost more than many handlers).
@@ -657,19 +651,42 @@ impl Environment {
                 let mut x = [0u64; 8];
                 x.copy_from_slice(&regs.x[..8]);
                 let call_pc = regs.pc;
+                // Snapshot the first bytes behind x0 now - by crash-report
+                // time the caller's buffers are freed or reused.
+                let mut preview = [0u8; 32];
+                let mut preview_len = 0u16;
+                if ring_wants && x[0] >= 0x10000 {
+                    if let Some(region) = self
+                        .memory
+                        .region_containing(x[0])
+                        .filter(|r| r.prot & crate::memory::PROT_READ != 0 && r.contains(x[0], 1))
+                    {
+                        let take = ((region.end() - x[0]).min(32)) as usize;
+                        for (slot, off) in preview.iter_mut().zip(0..take) {
+                            *slot = unsafe { *((x[0] + off as u64) as *const u8) };
+                            preview_len += 1;
+                        }
+                    }
+                }
                 func(self, regs);
-                if let Some(name) = name {
+                if keep {
+                    // Re-lookup for the (static) name: the entry table is
+                    // immutable after registration, and this keeps the hot
+                    // path free of per-call String clones.
+                    if let Some(name) = self.dyld.entry(index).map(|e| e.name.as_str()) {
                     if ring_wants {
-                        i2d64_log::record_call_raw(i2d64_log::RawCall {
-                            sym: name.clone(),
-                            pc: call_pc,
+                        i2d64_log::record_call_raw(
+                            name,
+                            call_pc,
                             x,
-                            ret: regs.x[0],
-                        });
+                            regs.x[0],
+                            preview,
+                            preview_len,
+                        );
                     }
                     if dbg_on {
                         let mut line = String::with_capacity(name.len() + args.len() + 48);
-                        line.push_str(&name);
+                        line.push_str(name);
                         line.push_str(" (pc ");
                         push_hex(&mut line, regs.pc);
                         line.push_str(")");
@@ -677,6 +694,7 @@ impl Environment {
                         line.push_str(" -> ");
                         push_hex(&mut line, regs.x[0]);
                         i2d64_log::log_dbg!("hle: {line}");
+                    }
                     }
                 }
             }
@@ -1228,7 +1246,23 @@ impl Environment {
                     let mut fake = Regs::new();
                     fake.x[..8].copy_from_slice(&r.x);
                     let args = self.describe_call_args(&fake);
-                    format!("{} (pc {:#x}){args} -> {:#x}", r.sym, r.pc, r.ret)
+                    let mut snap = String::new();
+                    if r.preview_len > 0 {
+                        let bytes = &r.preview[..r.preview_len as usize];
+                        let printable = bytes
+                            .iter()
+                            .all(|b| (0x20..0x7f).contains(b) || *b == b'\n' || *b == b'\t');
+                        snap.push_str(" at-call<");
+                        if printable {
+                            snap.push_str(&String::from_utf8_lossy(bytes));
+                        } else {
+                            for b in bytes.iter().take(16) {
+                                snap.push_str(&format!("{b:02x} "));
+                            }
+                        }
+                        snap.push('>');
+                    }
+                    format!("{} (pc {:#x}){snap}{args} -> {:#x}", r.sym, r.pc, r.ret)
                 }
             })
             .collect();
