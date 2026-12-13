@@ -1961,6 +1961,7 @@ pub extern "system" fn Java_org_i2d64_NativeBridge_nativeApplySettings(
     ram_limit_mb: jint,
     graphics_backend: JString,
     software_rendering: jboolean,
+    force_composition: jboolean,
 ) -> jstring {
     let device_id = from_jstring(&mut env, &device_id);
     let logging = from_jstring(&mut env, &logging);
@@ -2006,6 +2007,7 @@ pub extern "system" fn Java_org_i2d64_NativeBridge_nativeApplySettings(
             _ => "vulkan".to_string(),
         };
         guard.software_rendering = software_rendering != 0;
+        guard.force_composition = force_composition != 0;
         guard.clone()
     };
     apply_logger(&effective, None);

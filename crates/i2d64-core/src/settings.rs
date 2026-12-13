@@ -416,6 +416,11 @@ pub struct Settings {
     /// SwiftShader display. Off by default; when on it routes the GLES
     /// path through the ANGLE driver regardless of `graphics_backend`.
     pub software_rendering: bool,
+    /// Force Composition (touchHLE-style): composite UIKit view backgrounds
+    /// over the GL frame every frame instead of skipping them while the
+    /// guest draws GL. Fixes games whose overlays/dialogs disappear behind
+    /// the GL layer; costs fill-rate, so it is off by default.
+    pub force_composition: bool,
 }
 
 impl Default for Settings {
@@ -444,6 +449,7 @@ impl Default for Settings {
             ram_limit_mb: 12 * 1024,
             graphics_backend: "vulkan".to_string(),
             software_rendering: false,
+            force_composition: false,
         }
     }
 }

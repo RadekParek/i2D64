@@ -1203,17 +1203,17 @@ fn s_strtok_r(env: &mut Environment, regs: &mut Regs) {
     let str_arg = regs.arg_int(0);
     let delim_ptr = regs.arg_int(1);
     let save_ptr = regs.arg_int(2);
-    let delims = read_cstr_arg(regs, 1).unwrap_or_default();
-    let is_delim = |b: u8| delims.as_bytes().contains(&b);
+    let delims = raw_cstr_bytes(regs.arg_int(1), 4096);
+    let is_delim = |b: u8| delims.contains(&b);
     // Current position: the string itself, or *saveptr from last call.
     let (start_addr, text) = if str_arg != 0 {
-        (str_arg, read_cstr_arg(regs, 0).unwrap_or_default())
+        (str_arg, raw_cstr_bytes(str_arg, 1 << 20))
     } else {
         // SAFETY: saveptr points to a guest char* cell.
         let cur = unsafe { crate::guest_read_u64(save_ptr) };
-        (cur, unsafe { guest_string(cur) }.unwrap_or_default())
+        (cur, raw_cstr_bytes(cur, 1 << 20))
     };
-    let bytes = text.as_bytes();
+    let bytes = text.as_slice();
     let mut i = 0;
     while i < bytes.len() && is_delim(bytes[i]) {
         i += 1;
@@ -3677,7 +3677,10 @@ fn create_empty_state_registry(target: &Path) -> bool {
     if let Some(parent) = target.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    if std::fs::write(target, b"").is_ok() {
+    // Seed a valid empty JSON object. An empty file made the game's JSON
+    // parser throw "Unexpected EOF" on the read-back (the Angry Birds Star
+    // Wars 2 startup crash).
+    if std::fs::write(target, b"{}").is_ok() {
         log_warn!(
             "created empty state registry '{}' (fresh install)",
             target.display()
@@ -9622,6 +9625,27 @@ fn s_sigsuspend(env: &mut Environment, regs: &mut Regs) {
     fail(env, regs, DARWIN_EINTR);
 }
 
+/// Read raw guest bytes up to NUL (bounded). Never lossy-UTF-8: binary
+/// bytes (>= 0x80) must survive verbatim or token offsets drift and
+/// string slicing panics mid-boundary (the Geometry Dash strtok crash).
+fn raw_cstr_bytes(ptr: GuestUSize, cap: usize) -> Vec<u8> {
+    if ptr == 0 || !i2d64_core::mem::is_valid_guest_ptr(ptr) {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut p = ptr as usize;
+    for _ in 0..cap {
+        // SAFETY: walking mapped guest memory up to NUL or the cap.
+        let b = unsafe { *(p as *const u8) };
+        if b == 0 {
+            break;
+        }
+        out.push(b);
+        p += 1;
+    }
+    out
+}
+
 fn s_strtok(env: &mut Environment, regs: &mut Regs) {
     static STRTOK_SAVE: std::sync::Mutex<GuestUSize> = std::sync::Mutex::new(0);
     let mut save = STRTOK_SAVE.lock().unwrap_or_else(|e| e.into_inner());
@@ -9634,11 +9658,11 @@ fn s_strtok(env: &mut Environment, regs: &mut Regs) {
         regs.set_ret_int(0);
         return;
     }
-    let text = unsafe { guest_string(s_ptr) }.unwrap_or_default();
-    let delims: Vec<char> = read_cstr_arg(regs, 1).unwrap_or_default().chars().collect();
-    let bytes = text.as_bytes();
+    let bytes = raw_cstr_bytes(s_ptr, 1 << 20);
+    let delims = raw_cstr_bytes(regs.arg_int(1), 4096);
+    let is_delim = |b: u8| delims.contains(&b);
     let mut start = 0usize;
-    while start < bytes.len() && delims.iter().any(|d| text[start..].starts_with(*d)) {
+    while start < bytes.len() && is_delim(bytes[start]) {
         start += 1;
     }
     if start >= bytes.len() {
@@ -9647,7 +9671,7 @@ fn s_strtok(env: &mut Environment, regs: &mut Regs) {
         return;
     }
     let mut end = start;
-    while end < bytes.len() && !delims.iter().any(|d| text[end..].starts_with(*d)) {
+    while end < bytes.len() && !is_delim(bytes[end]) {
         end += 1;
     }
     if end < bytes.len() {
@@ -9658,6 +9682,7 @@ fn s_strtok(env: &mut Environment, regs: &mut Regs) {
     } else {
         *save = 0;
     }
+    let _ = env;
     regs.set_ret_int(s_ptr + start as GuestUSize);
 }
 
@@ -13750,7 +13775,7 @@ mod pid_consistency_tests {
     }
 
     #[test]
-    fn missing_registry_is_created_empty() {
+    fn missing_registry_is_created_json() {
         let tmp = std::env::temp_dir().join(format!("i2d64-reg-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         let docs = tmp.join("Documents");
@@ -13759,7 +13784,7 @@ mod pid_consistency_tests {
         let reg = docs.join("fusion.registry");
         assert!(create_empty_state_registry(&reg));
         assert!(reg.exists());
-        assert_eq!(std::fs::read(&reg).unwrap(), b"");
+        assert_eq!(std::fs::read(&reg).unwrap(), b"{}");
 
         // Non-registry files are untouched.
         let save = docs.join("save.dat");
@@ -14050,5 +14075,65 @@ mod strcmp_fast_path_tests {
         assert!(pem.contains("-----END CERTIFICATE-----"));
         let der = pem_cert_bytes(pem.as_bytes()).expect("fallback parses as PEM cert");
         assert!(der.len() > 256);
+    }
+}
+
+
+#[cfg(test)]
+mod strtok_tests {
+    use super::*;
+    use i2d64_core::memory::guest_malloc;
+    use i2d64_core::settings::Settings;
+
+    /// Geometry Dash crash class: strtok over a high-byte string must not
+    /// panic and must split on ASCII delimiters only.
+    #[test]
+    fn strtok_binary_safe_and_continues() {
+        let mut env = Environment::new(Settings::default());
+        env.ensure_host_pool(0x6000_0000).expect("host pool");
+        let s_addr = guest_malloc(64).to_bits();
+        let d_addr = guest_malloc(16).to_bits();
+        // "ab\x80\xff,cd,ef" — bytes >= 0x80 must survive verbatim.
+        unsafe {
+            guest_write(s_addr, &[b'a', b'b', 0x80, 0xff, b',', b'c', b'd', b',', b'e', b'f', 0]);
+            guest_write(d_addr, &[b',', 0]);
+        }
+        let mut regs = Regs::new();
+        regs.x[0] = s_addr;
+        regs.x[1] = d_addr;
+        s_strtok(&mut env, &mut regs);
+        let tok1 = regs.x[0] as GuestUSize;
+        assert_eq!(tok1, s_addr);
+        // First token now "ab\x80\xff" NUL-terminated in place.
+        let read = |addr: GuestUSize, n: usize| -> Vec<u8> {
+            let mut out = Vec::new();
+            for i in 0..n {
+                out.push(unsafe { *((addr + i as GuestUSize) as *const u8) });
+            }
+            out
+        };
+        assert_eq!(&read(tok1, 4), &[b'a', b'b', 0x80, 0xff]);
+
+        // Continuation: strtok(NULL, ",") -> "cd"
+        let mut regs2 = Regs::new();
+        regs2.x[0] = 0;
+        regs2.x[1] = d_addr;
+        s_strtok(&mut env, &mut regs2);
+        let tok2 = regs2.x[0] as GuestUSize;
+        assert_eq!(&read(tok2, 2), &[b'c', b'd']);
+
+        // Third: "ef", then NULL.
+        let mut regs3 = Regs::new();
+        regs3.x[0] = 0;
+        regs3.x[1] = d_addr;
+        s_strtok(&mut env, &mut regs3);
+        let tok3 = regs3.x[0] as GuestUSize;
+        assert_eq!(&read(tok3, 2), &[b'e', b'f']);
+
+        let mut regs4 = Regs::new();
+        regs4.x[0] = 0;
+        regs4.x[1] = d_addr;
+        s_strtok(&mut env, &mut regs4);
+        assert_eq!(regs4.x[0], 0);
     }
 }

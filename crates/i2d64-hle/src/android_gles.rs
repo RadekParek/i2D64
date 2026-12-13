@@ -455,7 +455,7 @@ pub(crate) fn program_cache_save(display: EglHandle) {
                 &mut blen,
             );
         }
-        if out.len() + klen as usize + blen as usize + 8 > 32 << 20 {
+        if out.len() + klen as usize + blen as usize + 8 > 64 << 20 {
             break;
         }
         out.extend_from_slice(&(klen as u32).to_le_bytes());

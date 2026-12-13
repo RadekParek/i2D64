@@ -370,8 +370,10 @@ impl DisplayBuffer {
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
-        let w = width.clamp(64, 2048);
-        let h = height.clamp(64, 2048);
+        // 4096: tall modern panels exceed 2048 (iPhone 18 Pro Max = 2868px
+        // native height) and used to be silently clamped.
+        let w = width.clamp(64, 4096);
+        let h = height.clamp(64, 4096);
         if self.width != w || self.height != h || self.rgba.len() != (w * h * 4) as usize {
             self.width = w;
             self.height = h;
@@ -4120,8 +4122,9 @@ fn tick_audio_callbacks(env: &mut Environment) {
                 .try_lock()
                 .map(|fb| fb.audio_pcm.len())
                 .unwrap_or(0);
+            let peak = out.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
             log_info!(
-                "audio: callbacks={ticks} fmt={rate:.0}Hz {ch}ch {bits}bit{ni} ring={ring} samples",
+                "audio: callbacks={ticks} fmt={rate:.0}Hz {ch}ch {bits}bit{ni} ring={ring} samples peak={peak}",
                 rate = fmt.rate,
                 ch = fmt.channels,
                 bits = fmt.bits,
@@ -4512,6 +4515,8 @@ fn deliver_touch(env: &mut Environment, t: TouchInput) {
 }
 
 pub fn composite_frame(env: &mut Environment) {
+    // Read before the graphics borrow below (E0503).
+    let force_composition = env.settings.force_composition;
     let splash_frames = {
         let gfx = &mut crate::state(env).graphics;
         gfx.splash_frames_elapsed = gfx.splash_frames_elapsed.saturating_add(1);
@@ -4587,7 +4592,11 @@ pub fn composite_frame(env: &mut Environment) {
             if v.hidden {
                 continue;
             }
-            if v.bg_color[3] > 0 && draw_calls == 0 {
+            // Force Composition (settings): paint view backgrounds over the
+            // GL frame too, like real UIKit layer composition — for games
+            // whose HUD panels/dialogs vanish behind the GL layer. Off by
+            // default (skipping the fills saves fill-rate).
+            if v.bg_color[3] > 0 && (draw_calls == 0 || force_composition) {
                 fb.fill_rect(v.x as i32, v.y as i32, v.w as i32, v.h as i32, v.bg_color);
             }
             if let Some(tex_id) = v.image_tex {

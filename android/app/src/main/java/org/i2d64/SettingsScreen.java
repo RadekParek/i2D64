@@ -117,7 +117,8 @@ public final class SettingsScreen {
                 prefs.getBoolean("network_access", false),
                 lang, ramLimitMb(c, prefs),
                 prefs.getString("graphics_backend", "vulkan"),
-                prefs.getBoolean("sw_render", false));
+                prefs.getBoolean("sw_render", false),
+                prefs.getBoolean("force_composition", false));
         NativeBridge.setDisplayRefreshRate(vsync, refreshHz);
         NativeBridge.setUncappedFps(prefs.getBoolean("uncapped_fps", false));
     }
@@ -290,6 +291,17 @@ public final class SettingsScreen {
             @Override
             public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
                 prefs.edit().putBoolean("sw_render", isChecked).apply();
+                applyNow(a);
+            }
+        });
+
+        final Switch forceCompSwitch = new Switch(a);
+        forceCompSwitch.setChecked(prefs.getBoolean("force_composition", false));
+        dispCard.addView(switchRow(a, "Force Composition", forceCompSwitch));
+        forceCompSwitch.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
+            @Override
+            public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
+                prefs.edit().putBoolean("force_composition", isChecked).apply();
                 applyNow(a);
             }
         });

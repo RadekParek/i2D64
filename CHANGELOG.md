@@ -1,5 +1,28 @@
 # Changelog
 
+## 2026-12-14 — Round 38: game crash fixes (ABSW2, Geometry Dash), offline fast-path, Force Composition setting, tall-screen resolution, audio route
+
+- **Angry Birds Star Wars 2 fix**: fresh installs seeded `fusion.registry` as a
+  0-byte file and the game's JSON parser threw "Unexpected EOF" on read-back.
+  Registries are now seeded as valid empty JSON (`{}`).
+- **Geometry Dash fix**: `strtok`/`strtok_r` lossily decoded guest strings as
+  UTF-8 and sliced them by byte offset — panics and corrupted tokens on
+  high-byte (binary) strings. Both are now byte-exact with a binary-safety
+  regression test.
+- **Offline fast-path** (reachability): SCNetworkReachability now reports
+  Reachable/Direct when the network toggle is on and fully unreachable when it
+  is off, so Xbox Live/libHttpClient fail instantly instead of queueing
+  doomed requests that stall loads for minutes.
+- **Force Composition** (new Settings toggle, touchHLE-style, OFF by default):
+  composites UIKit view backgrounds over the GL frame each frame — for games
+  whose HUD panels/dialogs vanish behind the GL layer. Off = old fast path.
+- **Tall-screen resolution**: the guest frame clamp was 2048px, silently
+  shrinking iPhone 18 Pro Max (2868px native). Raised to 4096.
+- **Audio**: AudioTrack moved to USAGE_MEDIA (follows the media volume slider;
+  USAGE_GAME can stay silent on some devices) and the audio telemetry now
+  reports peak sample level to confirm the decode chain is producing sound.
+- **Cache limits** (S23U): ANGLE program-binary cache cap raised 32MB → 64MB.
+
 ## 2026-12-14 — Round 37: audio overhaul, loading hang root cause, Metal -> Vulkan top priority, ES1 on GPU
 
 ### Fixed
