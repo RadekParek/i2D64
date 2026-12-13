@@ -776,9 +776,12 @@ pub struct GraphicsState {
     pub clear_color: [u8; 4],
     pub has_custom_clear: bool,
     pub draw_calls: u64,
+    pub present_count: u64,
     pub textures: HashMap<GuestUSize, GuestTexture>,
     pub mtl_buffers: HashMap<GuestUSize, (GuestUSize, usize)>,
     pub display_links: Vec<DisplayLinkEntry>,
+    /// Active `UIGraphicsBeginImageContext` target (0 = none).
+    pub current_cg_context: GuestUSize,
     pub views: HashMap<GuestUSize, ViewNode>,
     pub mtk_views: Vec<GuestUSize>,
     pub gl_textures: HashMap<u32, GuestTexture>,
@@ -852,9 +855,11 @@ impl GraphicsState {
             clear_color: [0, 0, 0, 255],
             has_custom_clear: false,
             draw_calls: 0,
+            present_count: 0,
             textures: HashMap::new(),
             mtl_buffers: HashMap::new(),
             display_links: Vec::new(),
+            current_cg_context: 0,
             views: HashMap::new(),
             mtk_views: Vec::new(),
             gl_textures: HashMap::new(),
@@ -1809,7 +1814,12 @@ fn hm_eaglcontext_present(env: &mut Environment, regs: &mut Regs, _recv: GuestUS
     }
     let frame = SESSION_FRAME_PROGRESS.fetch_add(1, Ordering::Relaxed) + 1;
     SESSION_GUEST_PRESENTED.store(true, Ordering::Release);
-    if frame == 1 || frame % 300 == 0 {
+    // Dedicated present counter: SESSION_FRAME_PROGRESS is shared with the
+    // compositor, so its stride skipped this log entirely (present logs
+    // stopped after frame 1 even while presents ran).
+    let present_no = crate::state(env).graphics.present_count.wrapping_add(1);
+    crate::state(env).graphics.present_count = present_no;
+    if present_no == 1 || present_no % 300 == 0 {
         let (drawn, size) = {
             let gfx = &crate::state(env).graphics;
             (
@@ -1821,7 +1831,7 @@ fn hm_eaglcontext_present(env: &mut Environment, regs: &mut Regs, _recv: GuestUS
             )
         };
         log_info!(
-            "presentRenderbuffer: frame {frame} ({} draw calls so far, framebuffer {}x{})",
+            "presentRenderbuffer: present {present_no} (frame {frame}, {} draw calls so far, framebuffer {}x{})",
             drawn,
             size.0,
             size.1
@@ -4938,6 +4948,18 @@ pub fn s_CGImageSourceGetCount(_env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(1);
 }
 
+/// `-[CADisplayLink addToRunLoop:forMode:]` / `removeFromRunLoop:` - display
+/// links are live from creation here; attaching/detaching confirms the
+/// registration only.
+pub fn hm_cadisplaylink_add_to_runloop(
+    _env: &mut Environment,
+    regs: &mut Regs,
+    _recv: GuestUSize,
+    _sel: &str,
+) {
+    regs.set_ret_int(0);
+}
+
 pub fn s_UIGraphicsBeginImageContext(env: &mut Environment, regs: &mut Regs) {
     let w = (f64::from_bits(regs.v[0][0]).max(1.0) as u64).min(2048);
     let h = (f64::from_bits(regs.v[1][0]).max(1.0) as u64).min(2048);
@@ -4950,16 +4972,55 @@ pub fn s_UIGraphicsBeginImageContext(env: &mut Environment, regs: &mut Regs) {
         o.props.insert("bpr".to_string(), w * 4);
     }
     crate::state(env).graphics.app_delegate = ctx;
+    crate::state(env).graphics.current_cg_context = ctx;
     regs.set_ret_int(ctx);
 }
 
 pub fn s_UIGraphicsGetCurrentContext(env: &mut Environment, regs: &mut Regs) {
+    let ctx = crate::state(env).graphics.current_cg_context;
+    if ctx != 0 {
+        regs.set_ret_int(ctx);
+        return;
+    }
     let ctx = crate::state(env).objc.alloc_object("CGContext");
     regs.set_ret_int(ctx);
 }
 
+pub fn s_UIGraphicsEndImageContext(env: &mut Environment, regs: &mut Regs) {
+    crate::state(env).graphics.current_cg_context = 0;
+    regs.set_ret_int(0);
+}
+
 pub fn s_UIGraphicsGetImageFromCurrentImageContext(env: &mut Environment, regs: &mut Regs) {
+    let ctx = crate::state(env).graphics.current_cg_context;
     let img = crate::state(env).objc.alloc_object("UIImage");
+    let (data, w, h) = {
+        let objs = &crate::state(env).objc.objects;
+        if let Some(o) = objs.get(&ctx) {
+            (
+                o.props.get("data").copied().unwrap_or(0),
+                o.props.get("width").copied().unwrap_or(0),
+                o.props.get("height").copied().unwrap_or(0),
+            )
+        } else {
+            (0, 0, 0)
+        }
+    };
+    if data != 0 && w > 0 && h > 0 {
+        // Hand the context pixels to the image so later texture reads see
+        // what was actually drawn (was: an empty image - blank labels).
+        let len = (w * h * 4) as usize;
+        let bytes: Vec<u8> = unsafe {
+            std::slice::from_raw_parts(data as *const u8, len).to_vec()
+        };
+        let tex = GuestTexture {
+            width: w as u32,
+            height: h as u32,
+            pixel_format: 70,
+            rgba: bytes,
+        };
+        crate::state(env).graphics.textures.insert(img, tex);
+    }
     regs.set_ret_int(img);
 }
 
@@ -6135,7 +6196,7 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
             "UIGraphicsGetImageFromCurrentImageContext",
             s_UIGraphicsGetImageFromCurrentImageContext,
         ),
-        ("UIGraphicsEndImageContext", s_glNoop),
+        ("UIGraphicsEndImageContext", s_UIGraphicsEndImageContext),
         ("UIGraphicsPushContext", s_glNoop),
         ("UIGraphicsPopContext", s_glNoop),
         // QuartzCore
@@ -7285,6 +7346,13 @@ pub fn init(env: &mut Environment) {
         "displayLinkWithTarget:selector:",
         MethodImp::Host(hm_cadisplaylink_create),
     );
+    for runloop_sel in ["addToRunLoop:forMode:", "removeFromRunLoop:forMode:"] {
+        objc.add_instance_method(
+            "CADisplayLink",
+            runloop_sel,
+            MethodImp::Host(hm_cadisplaylink_add_to_runloop),
+        );
+    }
     objc.add_instance_method(
         "CADisplayLink",
         "duration",

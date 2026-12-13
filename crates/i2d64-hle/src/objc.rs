@@ -140,6 +140,14 @@ pub struct ObjCState {
     /// intermatching that keeps per-frame cache probing from minting a fresh
     /// heap object for every number a game touches.
     pub nsnumbers: HashMap<String, GuestUSize>,
+    /// Resolved-method memo: `(class_ptr, sel_ptr, is_class_method)` -> imp.
+    /// The superclass walk costs several string hashes per message send, and
+    /// games send millions of them per second.
+    pub imp_cache: HashMap<(GuestUSize, GuestUSize, bool), Option<MethodImp>>,
+    /// Method-map generation the memo was built against.
+    pub imp_cache_gen: u64,
+    /// Bumped on every method registration; drops the memo.
+    pub method_gen: u64,
 }
 
 /// Strip Mach-O PAC / chained-fixup upper 16-bit tags while preserving
@@ -177,6 +185,9 @@ impl ObjCState {
             active_guest_dispatches: Vec::new(),
             singletons: HashMap::new(),
             nsnumbers: HashMap::new(),
+            imp_cache: HashMap::new(),
+            imp_cache_gen: 0,
+            method_gen: 0,
         }
     }
 
@@ -225,6 +236,9 @@ impl ObjCState {
         if let Some(info) = self.classes.get(name) {
             return info.class_ptr;
         }
+        // Creating a class changes what walks find; drop the memo. Only the
+        // creation path bumps (this fn also runs per object allocation).
+        self.method_gen = self.method_gen.wrapping_add(1);
         let class_mem = guest_malloc(128).to_bits();
         let meta_mem = guest_malloc(128).to_bits();
         unsafe {
@@ -254,6 +268,7 @@ impl ObjCState {
     }
 
     pub fn add_instance_method(&mut self, class_name: &str, sel: &str, imp: MethodImp) {
+        self.method_gen = self.method_gen.wrapping_add(1);
         self.ensure_class(class_name, Some("NSObject"));
         let _ = self.intern_sel(sel);
         if let Some(cls) = self.classes.get_mut(class_name) {
@@ -262,6 +277,7 @@ impl ObjCState {
     }
 
     pub fn add_class_method(&mut self, class_name: &str, sel: &str, imp: MethodImp) {
+        self.method_gen = self.method_gen.wrapping_add(1);
         self.ensure_class(class_name, Some("NSObject"));
         let _ = self.intern_sel(sel);
         if let Some(cls) = self.classes.get_mut(class_name) {
@@ -443,25 +459,24 @@ impl ObjCState {
         sel: &str,
         is_class_method: bool,
     ) -> Option<MethodImp> {
-        let mut cur = Some(start_class.to_string());
-        let mut depth = 0;
-        while let Some(name) = cur {
-            if depth > 32 {
-                break;
-            }
-            depth += 1;
-            if let Some(cls) = self.classes.get(&name) {
-                let table = if is_class_method {
-                    &cls.class_methods
-                } else {
-                    &cls.instance_methods
-                };
-                if let Some(&imp) = table.get(sel) {
-                    return Some(imp);
+        let mut cur: &str = start_class;
+        for _ in 0..33 {
+            match self.classes.get(cur) {
+                Some(cls) => {
+                    let table = if is_class_method {
+                        &cls.class_methods
+                    } else {
+                        &cls.instance_methods
+                    };
+                    if let Some(&imp) = table.get(sel) {
+                        return Some(imp);
+                    }
+                    match cls.superclass.as_deref() {
+                        Some(sup) if !sup.is_empty() => cur = sup,
+                        _ => break,
+                    }
                 }
-                cur = cls.superclass.clone();
-            } else {
-                break;
+                None => break,
             }
         }
         // Fallback to NSObject methods if not yet tried.
@@ -478,6 +493,34 @@ impl ObjCState {
             }
         }
         None
+    }
+
+    /// [Self::lookup_method] with a memo keyed by the guest class pointer and
+    /// SEL pointer, so a repeated send skips the superclass walk. Any method
+    /// registration bumps [Self::method_gen] and drops the memo.
+    pub fn lookup_method_cached(
+        &mut self,
+        class_ptr: GuestUSize,
+        sel_ptr: GuestUSize,
+        class_name: &str,
+        sel: &str,
+        is_class_method: bool,
+    ) -> Option<MethodImp> {
+        if class_ptr < 0x10000 {
+            return self.lookup_method(class_name, sel, is_class_method);
+        }
+        let key = (class_ptr, sel_ptr, is_class_method);
+        if self.imp_cache_gen == self.method_gen {
+            if let Some(&hit) = self.imp_cache.get(&key) {
+                return hit;
+            }
+        } else {
+            self.imp_cache.clear();
+            self.imp_cache_gen = self.method_gen;
+        }
+        let imp = self.lookup_method(class_name, sel, is_class_method);
+        self.imp_cache.insert(key, imp);
+        imp
     }
 }
 
@@ -899,6 +942,10 @@ pub fn run_pending_objc_loads(env: &mut Environment) {
 
 /// Parse an Objective-C 2.0 `category_t` in guest memory and attach its methods.
 fn register_guest_objc_category(env: &mut Environment, cat_ptr: GuestUSize, slide: i64) {
+    {
+        let objc = &mut crate::state(env).objc;
+        objc.method_gen = objc.method_gen.wrapping_add(1);
+    }
     if cat_ptr < 0x10000 || !env.memory.is_mapped(cat_ptr, 32) {
         return;
     }
@@ -930,6 +977,14 @@ fn register_guest_objc_category(env: &mut Environment, cat_ptr: GuestUSize, slid
 fn register_guest_objc_class(env: &mut Environment, cls_ptr: GuestUSize, slide: i64) {
     if cls_ptr < 0x10000 || !env.memory.is_mapped(cls_ptr, 40) {
         return;
+    }
+    // Class entries below mutate superclass/class_ptr without going through
+    // add_*_method; drop the method memo now so nothing resolved through the
+    // old chain can survive this registration (a stale imp here executes the
+    // wrong guest function and takes the whole process down).
+    {
+        let objc = &mut crate::state(env).objc;
+        objc.method_gen = objc.method_gen.wrapping_add(1);
     }
     let (raw_meta_ptr, raw_super_ptr, bits) = unsafe {
         (
@@ -2059,7 +2114,20 @@ pub fn s_objc_msgSend(env: &mut Environment, regs: &mut Regs) {
     let sign = if is_class_method { "+" } else { "-" };
     log_dbg!("objc_msgSend: {sign}[{class_name} {sel_name}] (self={receiver:#x})");
 
-    dispatch_method(env, regs, receiver, &class_name, &sel_name, is_class_method);
+    let class_ptr = crate::state(env)
+        .objc
+        .classes
+        .get(&class_name)
+        .map(|c| c.class_ptr);
+    dispatch_method(
+        env,
+        regs,
+        receiver,
+        &class_name,
+        &sel_name,
+        is_class_method,
+        class_ptr,
+    );
 }
 
 /// `objc_msgSendSuper(objc_super *super, SEL _cmd, ...)`
@@ -2093,6 +2161,7 @@ pub fn s_objc_msgSendSuper(env: &mut Environment, regs: &mut Regs) {
             .cloned()
             .unwrap_or_else(|| ("NSObject".to_string(), recv_is_class))
     };
+    let sup_ptr = crate::state(env).objc.classes.get(&super_name).map(|c| c.class_ptr);
     dispatch_method(
         env,
         regs,
@@ -2100,6 +2169,7 @@ pub fn s_objc_msgSendSuper(env: &mut Environment, regs: &mut Regs) {
         &super_name,
         &sel_name,
         is_meta || recv_is_class,
+        sup_ptr,
     );
 }
 
@@ -2152,6 +2222,11 @@ pub fn s_objc_msgSendSuper2(env: &mut Environment, regs: &mut Regs) {
     if parent_name == cur_name && cur_name != "NSObject" {
         parent_name = "NSObject".to_string();
     }
+    let parent_ptr = crate::state(env)
+        .objc
+        .classes
+        .get(&parent_name)
+        .map(|c| c.class_ptr);
     dispatch_method(
         env,
         regs,
@@ -2159,6 +2234,7 @@ pub fn s_objc_msgSendSuper2(env: &mut Environment, regs: &mut Regs) {
         &parent_name,
         &sel_name,
         is_meta || recv_is_class,
+        parent_ptr,
     );
 }
 
@@ -2252,11 +2328,22 @@ fn dispatch_method(
     class_name: &str,
     sel_name: &str,
     is_class_method: bool,
+    class_ptr: Option<GuestUSize>,
 ) {
     ensure_class_initialized(env, class_name);
-    let imp = crate::state(env)
-        .objc
-        .lookup_method(class_name, sel_name, is_class_method);
+    let sel_ptr = regs.x[1];
+    let imp = match class_ptr {
+        Some(cp) => crate::state(env).objc.lookup_method_cached(
+            cp,
+            sel_ptr,
+            class_name,
+            sel_name,
+            is_class_method,
+        ),
+        None => crate::state(env)
+            .objc
+            .lookup_method(class_name, sel_name, is_class_method),
+    };
     match imp {
         Some(MethodImp::Host(func)) => {
             func(env, regs, receiver, sel_name);

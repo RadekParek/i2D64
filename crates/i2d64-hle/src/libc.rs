@@ -1084,14 +1084,14 @@ fn s_strncat(_env: &mut Environment, regs: &mut Regs) {
 /// arguments into heap `String`s (through a lossy UTF-8 round-trip) on
 /// every call; at Minecraft 1.17's 100k+ calls per second that dominated
 /// loading. Unsigned-byte semantics match libc exactly.
-fn s_strcmp(_env: &mut Environment, regs: &mut Regs) {
+fn s_strcmp(env: &mut Environment, regs: &mut Regs) {
     let (a, b) = (regs.arg_int(0), regs.arg_int(1));
-    regs.set_ret_i32(unsafe { cstr_cmp_mem(a, b, usize::MAX) });
+    regs.set_ret_i32(unsafe { cstr_cmp_mem(env, a, b, usize::MAX) });
 }
 
-fn s_strncmp(_env: &mut Environment, regs: &mut Regs) {
+fn s_strncmp(env: &mut Environment, regs: &mut Regs) {
     let (a, b, n) = (regs.arg_int(0), regs.arg_int(1), regs.arg_int(2) as usize);
-    regs.set_ret_i32(unsafe { cstr_cmp_mem(a, b, n) });
+    regs.set_ret_i32(unsafe { cstr_cmp_mem(env, a, b, n) });
 }
 
 /// `strcmp` (bounded by `n`, `usize::MAX` = unbounded) over guest memory.
@@ -1099,10 +1099,24 @@ fn s_strncmp(_env: &mut Environment, regs: &mut Regs) {
 /// deref, stop at NUL, cap at `MAX_C_STRING`. An unreadable pointer
 /// reads as the empty string - the fallback the old
 /// `guest_string(..).unwrap_or_default()` body had.
-unsafe fn cstr_cmp_mem(a: GuestUSize, b: GuestUSize, n: usize) -> i32 {
+/// Max bytes that may be scanned at `ptr` for a C string: the smaller of
+/// `want` and the end of the mapped region holding `ptr` (tracked memory),
+/// so an unterminated buffer can never read into unmapped pages.
+fn cstr_scan_limit(env: &Environment, ptr: GuestUSize, want: usize) -> usize {
+    let want = want.min(i2d64_core::mem::MAX_C_STRING);
+    if let Some(reg) = env.memory.region_containing(ptr) {
+        if reg.prot & i2d64_core::memory::PROT_READ != 0 && reg.contains(ptr, 1) {
+            return want.min((reg.end().saturating_sub(ptr)) as usize);
+        }
+        return 0;
+    }
+    want
+}
+
+unsafe fn cstr_cmp_mem(env: &Environment, a: GuestUSize, b: GuestUSize, n: usize) -> i32 {
     let a_ok = i2d64_core::mem::is_valid_guest_ptr(a);
     let b_ok = i2d64_core::mem::is_valid_guest_ptr(b);
-    let limit = n.min(i2d64_core::mem::MAX_C_STRING);
+    let limit = cstr_scan_limit(env, a, n).min(cstr_scan_limit(env, b, n));
     let mut i = 0usize;
     loop {
         if i >= limit {
@@ -1156,10 +1170,10 @@ fn contains_nul(word: u64) -> bool {
 /// The old body read both arguments into `String`s, lowercased each one into
 /// a fresh allocation and compared the copies: four heap allocations per
 /// call on a path the load profile lists thousands of times per second.
-unsafe fn cstr_casecmp_mem(a: GuestUSize, b: GuestUSize, n: usize) -> i32 {
+unsafe fn cstr_casecmp_mem(env: &Environment, a: GuestUSize, b: GuestUSize, n: usize) -> i32 {
     let a_ok = i2d64_core::mem::is_valid_guest_ptr(a);
     let b_ok = i2d64_core::mem::is_valid_guest_ptr(b);
-    let limit = n.min(i2d64_core::mem::MAX_C_STRING);
+    let limit = cstr_scan_limit(env, a, n).min(cstr_scan_limit(env, b, n));
     for i in 0..limit {
         let x = if a_ok {
             unsafe { *((a + i as u64) as *const u8) }
@@ -1175,7 +1189,7 @@ unsafe fn cstr_casecmp_mem(a: GuestUSize, b: GuestUSize, n: usize) -> i32 {
         if lx != ly {
             return lx as i32 - ly as i32;
         }
-        if x == 0 {
+        if x == 0 || y == 0 {
             return 0;
         }
     }
@@ -1198,9 +1212,9 @@ fn c_str_cmp(a: &[u8], b: &[u8]) -> i32 {
     0
 }
 
-fn s_strcasecmp(_env: &mut Environment, regs: &mut Regs) {
+fn s_strcasecmp(env: &mut Environment, regs: &mut Regs) {
     let (a, b) = (regs.arg_int(0), regs.arg_int(1));
-    regs.set_ret_i32(unsafe { cstr_casecmp_mem(a, b, usize::MAX) });
+    regs.set_ret_i32(unsafe { cstr_casecmp_mem(env, a, b, usize::MAX) });
 }
 
 fn s_strchr(_env: &mut Environment, regs: &mut Regs) {
