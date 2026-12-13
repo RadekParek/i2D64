@@ -1146,17 +1146,16 @@ fn parse_guest_method_list(
                 // IS the framework being emulated. Losing `presentRenderbuffer:`
                 // to a real-framework stub made presents silently vanish
                 // after the first frame (GD froze at the splash).
-                let table = if is_class_methods {
-                    &objc.classes.get(class_name).map(|c| &c.class_methods)
+                let existing = if is_class_methods {
+                    objc.classes
+                        .get(class_name)
+                        .and_then(|c| c.class_methods.get(&sel))
                 } else {
-                    &objc.classes.get(class_name).map(|c| &c.instance_methods)
+                    objc.classes
+                        .get(class_name)
+                        .and_then(|c| c.instance_methods.get(&sel))
                 };
-                let shadows_host = table
-                    .as_ref()
-                    .and_then(|t| t.as_ref())
-                    .and_then(|t| t.get(&sel))
-                    .map(|imp| matches!(imp, MethodImp::Host(_)))
-                    .unwrap_or(false);
+                let shadows_host = matches!(existing, Some(MethodImp::Host(_)));
                 if shadows_host {
                     log_dbg!(
                         "objc: guest method -[{class_name} {sel}] ignored; host imp kept"
