@@ -63,6 +63,15 @@ fn result(regs: &mut Regs, errno: i32) {
     });
 }
 
+/// Store a host-spawned worker handle (NSThread bodies and friends).
+pub(crate) fn insert_worker(
+    env: &mut Environment,
+    handle: u64,
+    worker: std::thread::JoinHandle<Result<u64, String>>,
+) {
+    native(env).workers.insert(handle, worker);
+}
+
 pub(super) fn create(
     env: &mut Environment,
     regs: &mut Regs,

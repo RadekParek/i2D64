@@ -1,5 +1,48 @@
 # Changelog
 
+## 2026-12-14 — Round 41: Geometry Dash presents again, crash logs show real strings, NSThread, sysctls, notch fix
+
+### Fixed
+- **Geometry Dash stuck on splash despite rendering frames** (the HUD
+  counted 13k frames while the screen froze): games that size their own
+  renderbuffer (Cocos2d-x and friends) never triggered the drawable
+  allocation, so every `presentRenderbuffer` failed and the splash never
+  updated. The present path now adopts the game's own renderbuffer as
+  the drawable.
+- **Crash reports decode C++ string objects**: call arguments that point
+  at a libc++ string object now show the actual characters (or hex) being
+  parsed/formatted, not just the object header. This is the tool that
+  will pin the remaining Angry Birds JSON parse exactly.
+- **CPU/sysctl probes answered** (`hw.cputype`, `hw.cpusubtype`,
+  `hw.cpu64bit_capable`, `hw.optional.*`, `hw.physicalcpu_max`,
+  `hw.logicalcpu_max`, `sysctl.proc_native`, `machdep.cpu.*`): Minecraft
+  1.17 and Unity games hit these during startup and fall through slow
+  fallback paths on ENOENT - they now get fast, correct answers.
+- Notch/cutout: the full-page config and compatibility screens now pad
+  past the status bar and display cutout (the black notch no longer sits
+  on top of the title).
+
+### Added
+- **NSThread** real support: `detachNewThreadSelector:toTarget:withObject:`
+  spawns a genuine worker thread (self-registering its guest stack just
+  like pthread workers), `performSelector:onThread:withObject:waitUntilDone:`
+  honors the blocking contract, `performSelector:withObject:afterDelay:`
+  schedules a delayed perform, `sleepForTimeInterval:` works. The FNAF
+  family's silent startup hangs are the prime target.
+- **Last-Objective-C-sends ring**: when a game stops making calls without
+  crashing, the session report now shows the last 24 messages it sent -
+  silent hangs become diagnosable from a single log.
+- Tapping a game's icon in the library opens its Game Compatibility page.
+
+### Notes
+- Angry Birds Star Wars 2 still fails with the same JSON parse, but the
+  investigation showed its data files are internally encrypted and the
+  %g formatting it uses is correct; the new string-content crash decode
+  will expose the exact parse input in the next log.
+- ABSW3 turns out to be a **Unity** game (UnityFramework) - full Unity
+  support is a large engine project; the sysctl groundwork is in and the
+  next logs will show where its startup stops.
+
 ## 2026-12-14 — Round 40: Minecraft breakage reverted and fixed, config UX, driver import, NEON
 
 ### Fixed

@@ -431,6 +431,31 @@ pub fn recent_lines(n: usize) -> Vec<String> {
 /// already applied the noise filter; no text is built here — arguments are
 /// decoded only when the ring is printed. Identical consecutive calls
 /// (same symbol + regs) coalesce like the text ring.
+/// Most recent Objective-C sends (class, selector). objc_msgSend is far
+/// too noisy for the call ring, but when a game silently stops making
+/// calls this shows exactly which message it was last working on.
+static OBJC_LAST: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+
+pub fn record_objc_send(class: &str, sel: &str) {
+    let mut ring = OBJC_LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if ring.last().map(|(c, s)| c == class && s == sel).unwrap_or(false) {
+        return;
+    }
+    if ring.len() >= 24 {
+        ring.remove(0);
+    }
+    ring.push((class.to_string(), sel.to_string()));
+}
+
+pub fn recent_objc_sends() -> Vec<(String, String)> {
+    OBJC_LAST
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .cloned()
+        .collect()
+}
+
 pub fn record_call_raw(rec: RawCall) {
     if !TRACE_ANY.load(std::sync::atomic::Ordering::Relaxed) {
         return;

@@ -36,6 +36,9 @@ public final class AppDetailsScreen {
         }
 
         LinearLayout outer = new LinearLayout(a);
+
+
+        Ui.padForCutout(outer);
         outer.setOrientation(LinearLayout.VERTICAL);
         outer.setBackgroundColor(Ui.BG_PRIMARY);
 

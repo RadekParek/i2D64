@@ -2022,7 +2022,9 @@ pub fn s_objc_msgSend(env: &mut Environment, regs: &mut Regs) {
     let (class_name, is_class_method) = resolve_receiver_class(env, receiver);
 
     // objc_msgSend is flood noise at the dispatch level (thousands per
-    // second); the trace ring intentionally does not record it.
+    // second); the trace ring intentionally does not record it. The tiny
+    // last-sends ring is coalesced and shows what a silent hang was doing.
+    i2d64_log::record_objc_send(&class_name, &sel_name);
     let sign = if is_class_method { "+" } else { "-" };
     log_dbg!("objc_msgSend: {sign}[{class_name} {sel_name}] (self={receiver:#x})");
 

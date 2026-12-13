@@ -9178,6 +9178,37 @@ fn s_sysctlbyname(env: &mut Environment, regs: &mut Regs) {
         fail(env, regs, DEPERM);
         return;
     }
+    // Startup probes several engines make (Minecraft 1.17, Unity, and
+    // older CPU checks). Answering these directly keeps them off their
+    // slow ENOENT fallback paths - this runs on the loading critical
+    // path, many times per launch.
+    let cpu_type_arm64 = 16777228i32.to_ne_bytes(); // CPU_TYPE_ARM64
+    let cpu_subtype_all = 0i32.to_ne_bytes(); // CPU_SUBTYPE_ARM64_ALL
+    let one = 1i32.to_ne_bytes();
+    let zero = 0i32.to_ne_bytes();
+    let eight = 8i32.to_ne_bytes();
+    let tbf = 24000000i32.to_ne_bytes();
+    let direct: Option<&[u8]> = match name.as_str() {
+        "hw.cputype" => Some(&cpu_type_arm64),
+        "hw.cpusubtype" => Some(&cpu_subtype_all),
+        "hw.cpu64bit_capable" => Some(&one),
+        "hw.optional.x86_64" => Some(&zero),
+        "hw.optional.64bitops" => Some(&one),
+        "hw.optional.arm64" => Some(&one),
+        "hw.optional.armv8" => Some(&one),
+        "hw.optional.arm64_v8" => Some(&one),
+        "hw.physicalcpu_max" => Some(&eight),
+        "hw.logicalcpu_max" => Some(&eight),
+        "hw.tbfrequency" => Some(&tbf),
+        "sysctl.proc_native" => Some(&one),
+        "machdep.cpu.vendor" => Some(b"Apple\0"),
+        "machdep.cpu.brand_string" => Some(b"Apple A17 Pro\0"),
+        _ => None,
+    };
+    if let Some(value) = direct {
+        sysctl_deliver(env, regs, oldp, oldlenp, value);
+        return;
+    }
     let mib: &[i32] = match name.as_str() {
         "kern.ostype" => &[1, 1],
         "kern.osrelease" => &[1, 2],

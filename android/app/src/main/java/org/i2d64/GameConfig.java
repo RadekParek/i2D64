@@ -93,6 +93,7 @@ public final class GameConfig {
         box.setOrientation(LinearLayout.VERTICAL);
         box.setBackgroundColor(Ui.BG);
         box.setPadding(Ui.dp(a, 18), Ui.dp(a, 16), Ui.dp(a, 18), Ui.dp(a, 16));
+        Ui.padForCutout(box);
 
         TextView head = Ui.title(a, "Config: " + e.title, 16f);
         box.addView(head);

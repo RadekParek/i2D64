@@ -115,6 +115,40 @@ final class Ui {
         return sw;
     }
 
+    /** Status-bar height in px (0 when unavailable). */
+    static int statusBarHeight(Context ctx) {
+        int res = ctx.getResources().getIdentifier("status_bar_height", "dimen", "android");
+        return res > 0 ? ctx.getResources().getDimensionPixelSize(res) : dp(ctx, 24);
+    }
+
+    /**
+     * Keep a full-page dialog's content clear of the status bar and the
+     * display cutout (the black notch/punch-hole). Modern Android draws
+     * dialog windows edge-to-edge, which otherwise slides titles under
+     * the cutout.
+     */
+    static void padForCutout(final View root) {
+        final int base = statusBarHeight(root.getContext());
+        View.OnApplyWindowInsetsListener listener = null;
+        if (android.os.Build.VERSION.SDK_INT >= 28) {
+            listener = new View.OnApplyWindowInsetsListener() {
+                @Override
+                public android.view.WindowInsets onApplyWindowInsets(View v, android.view.WindowInsets insets) {
+                    android.view.DisplayCutout cut = insets.getDisplayCutout();
+                    int top = cut != null ? Math.max(base, cut.getSafeInsetTop()) : base;
+                    v.setPadding(v.getPaddingLeft(), top + dp(v.getContext(), 8),
+                            v.getPaddingRight(), v.getPaddingBottom());
+                    return insets;
+                }
+            };
+        }
+        root.setPadding(root.getPaddingLeft(), base + dp(root.getContext(), 8),
+                root.getPaddingRight(), root.getPaddingBottom());
+        if (listener != null) {
+            root.setOnApplyWindowInsetsListener(listener);
+        }
+    }
+
     static int dp(Context ctx, float dp) {
         return Math.round(TypedValue.applyDimension(
                 TypedValue.COMPLEX_UNIT_DIP, dp, ctx.getResources().getDisplayMetrics()));

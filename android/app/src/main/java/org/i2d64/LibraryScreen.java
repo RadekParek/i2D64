@@ -320,6 +320,12 @@ public final class LibraryScreen {
         ilp.rightMargin = Ui.dp(a, 12);
         icon.setLayoutParams(ilp);
         icon.setImageBitmap(buildAppIcon(a, e, iconPx));
+        icon.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                AppDetailsScreen.show(a, e);
+            }
+        });
         card.addView(icon);
 
         // 2. Title + small text showing arm64 or arm32
