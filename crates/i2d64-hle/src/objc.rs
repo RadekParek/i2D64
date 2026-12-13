@@ -1141,6 +1141,27 @@ fn parse_guest_method_list(
         if let Some(sel) = sel_str {
             if !sel.is_empty() && imp_addr >= 0x10000 {
                 let objc = &mut crate::state(env).objc;
+                // A guest image (lazy framework, static lib, or category)
+                // must never shadow a host implementation: the host table
+                // IS the framework being emulated. Losing `presentRenderbuffer:`
+                // to a real-framework stub made presents silently vanish
+                // after the first frame (GD froze at the splash).
+                let existing = if is_class_methods {
+                    objc.classes
+                        .get(class_name)
+                        .and_then(|c| c.class_methods.get(&sel))
+                } else {
+                    objc.classes
+                        .get(class_name)
+                        .and_then(|c| c.instance_methods.get(&sel))
+                };
+                let shadows_host = matches!(existing, Some(MethodImp::Host(_)));
+                if shadows_host {
+                    log_dbg!(
+                        "objc: guest method -[{class_name} {sel}] ignored; host imp kept"
+                    );
+                    continue;
+                }
                 if is_class_methods {
                     objc.add_class_method(class_name, &sel, MethodImp::Guest(imp_addr));
                 } else {
@@ -2304,6 +2325,7 @@ fn dispatch_method(
                 regs.x[0] = singleton;
                 return;
             }
+            i2d64_log::log_missing_objc_method(class_name, sel_name, is_class_method);
             regs.x[0] = 0;
         }
     }

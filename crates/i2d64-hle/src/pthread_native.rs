@@ -103,6 +103,9 @@ pub(super) fn create(
     match std::thread::Builder::new()
         .name("ios-worker".to_string())
         .spawn(move || {
+            // Scheduling hint only: keep emulation workers on the fast
+            // CPU cluster (see perf_cpu).
+            crate::perf_cpu::pin_current_thread_to_fastest_cores();
             let result = session.run_worker(entry, argument, handle, custom_stack);
             if let Err(err) = &result {
                 i2d64_log::log_error!("pthread worker {handle:#x} failed: {err}");

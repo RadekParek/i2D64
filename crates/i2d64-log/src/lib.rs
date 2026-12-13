@@ -52,6 +52,12 @@ pub struct RawCall {
     /// buffer being parsed is long gone by the time a report runs).
     pub preview: [u8; 32],
     pub preview_len: u16,
+    /// If x0 was a libc++ string object, the first bytes of its content
+    /// (the document being parsed is what crash reports could never show).
+    pub content: [u8; 32],
+    pub content_len: u16,
+    /// Guest pthread id at call time - stall triage needs per-thread tails.
+    pub tid: u32,
 }
 
 impl CallRec {
@@ -70,9 +76,24 @@ impl CallRec {
                 out.push_str(&r.sym);
                 out.push_str(" (pc ");
                 out.push_str(&format!("{:#x}", r.pc));
-                out.push(')');
+                out.push_str(&format!(", tid {:#x})", r.tid as u64 | 0x7000_0000));
                 for (i, v) in r.x[..4].iter().enumerate() {
                     out.push_str(&format!(" x{i}={v:#x}"));
+                }
+                if r.content_len > 0 {
+                    let bytes = &r.content[..r.content_len as usize];
+                    let printable = bytes
+                        .iter()
+                        .all(|b| (0x20..0x7f).contains(b) || *b == b'\n' || *b == b'\t');
+                    out.push_str(" content<");
+                    if printable {
+                        out.push_str(&String::from_utf8_lossy(bytes));
+                    } else {
+                        for b in bytes.iter().take(16) {
+                            out.push_str(&format!("{b:02x} "));
+                        }
+                    }
+                    out.push('>');
                 }
                 out.push_str(&format!(" -> {:#x}", r.ret));
                 out
@@ -391,6 +412,26 @@ pub fn trace_is_noise(sym: &str) -> bool {
     false
 }
 
+/// One-time-per-selector log for messages that dispatch to the silent nil
+/// fallback - a missing `-[Class sel]` returning 0 looks exactly like a
+/// working no-op from the guest side and froze games invisibly.
+static MISSING_OBJC: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+
+pub fn log_missing_objc_method(class: &str, sel: &str, is_class_method: bool) {
+    let mut seen = MISSING_OBJC.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.iter().any(|(c, s2)| c == class && s2 == sel) {
+        return;
+    }
+    if seen.len() >= 96 {
+        return;
+    }
+    seen.push((class.to_string(), sel.to_string()));
+    let sign = if is_class_method { "+" } else { "-" };
+    log_info!(
+        "objc: no implementation for {sign}[{class} {sel}] - returning nil (further missing selectors are silent)"
+    );
+}
+
 /// Record one traced guest->host call (symbol name + guest caller).
 pub fn record_call(description: String) {
     if !TRACE_ANY.load(std::sync::atomic::Ordering::Relaxed) {
@@ -476,6 +517,9 @@ pub fn record_call_raw(
     ret: u64,
     preview: [u8; 32],
     preview_len: u16,
+    content: [u8; 32],
+    content_len: u16,
+    tid: u32,
 ) {
     if !TRACE_ANY.load(std::sync::atomic::Ordering::Relaxed) {
         return;
@@ -500,6 +544,9 @@ pub fn record_call_raw(
                     ret,
                     preview,
                     preview_len,
+                    content,
+                    content_len,
+                    tid,
                 }),
             );
         }
