@@ -60,6 +60,7 @@ pub mod availability;
 pub mod crypto;
 mod darwin_math;
 pub mod dispatch_pthread;
+pub mod eh;
 pub mod extra_apis;
 pub mod foundation;
 mod legacy_nib;
@@ -510,6 +511,16 @@ mod tests {
         regs.x[0] = m2;
         objc::s_method_getImplementation(&mut env, &mut regs);
         assert_eq!(regs.x[0], 0x1111_0000);
+    }
+
+    #[test]
+    fn eh_forwarding_resolves_or_falls_back_cleanly() {
+        // Either the host libc++abi resolved (forwarding active) or it
+        // cleanly declined (None, legacy fatal path) - never a panic and
+        // never a half-initialized forwarder.
+        let _ = crate::eh::host_eh();
+        // Out-of-range addresses are ignored.
+        crate::eh::register_eh_frame(0x1000);
     }
 
     #[test]

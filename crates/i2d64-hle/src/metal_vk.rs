@@ -57,9 +57,6 @@ pub struct DisplayBuffer {
     pub status_line: String,
     pub touches: VecDeque<TouchInput>,
     pub audio_commands: VecDeque<String>,
-    /// Interleaved stereo s16 samples rendered by the guest AudioUnit
-    /// callbacks (44.1 kHz), drained by the Android AudioTrack thread.
-    pub audio_pcm: VecDeque<i16>,
     /// Soft-keyboard show/hide commands for the Android UI.
     pub keyboard_commands: VecDeque<String>,
     /// Characters typed on the soft keyboard ('\u{08}' = backspace),
@@ -323,7 +320,6 @@ impl DisplayBuffer {
             status_line: "Initializing...".to_string(),
             touches: VecDeque::new(),
             audio_commands: VecDeque::new(),
-            audio_pcm: VecDeque::new(),
             keyboard_commands: VecDeque::new(),
             keyboard_text: VecDeque::new(),
         }
@@ -608,6 +604,34 @@ static DISPLAY_BUFFER: OnceLock<Mutex<DisplayBuffer>> = OnceLock::new();
 
 pub fn display_buffer() -> &'static Mutex<DisplayBuffer> {
     DISPLAY_BUFFER.get_or_init(|| Mutex::new(DisplayBuffer::new(393, 852)))
+}
+
+/// Guest-rendered PCM ring (interleaved stereo s16 @ 44.1 kHz), drained by
+/// the Android AudioTrack thread. Deliberately a SEPARATE mutex from the
+/// display buffer: sharing that lock made every audio push a `try_lock`
+/// that silently dropped whole batches whenever frame compositing held the
+/// lock - the "no game ever makes a sound" bug. Audio now never competes
+/// with frames and never drops samples (cap still bounds latency).
+static AUDIO_RING: OnceLock<Mutex<VecDeque<i16>>> = OnceLock::new();
+
+pub(crate) fn audio_ring() -> &'static Mutex<VecDeque<i16>> {
+    AUDIO_RING.get_or_init(|| Mutex::new(VecDeque::new()))
+}
+
+/// Push mixed PCM into the delivery ring, honoring the 0.5 s cap (44100
+/// samples/s * 2 ch / 2 = ~22k frames; 44100 samples matches the historic
+/// cap). Blocking lock - a contended frame lock must never drop audio.
+pub(crate) fn push_audio_samples(samples: &[i16]) {
+    const RING_CAP: usize = 44_100;
+    let Ok(mut ring) = audio_ring().lock() else {
+        return;
+    };
+    for &s in samples {
+        if ring.len() + 1 > RING_CAP {
+            break;
+        }
+        ring.push_back(s);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1233,6 +1257,80 @@ fn hm_mtldevice_name(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, 
 
 fn hm_mtldevice_true(_env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
     regs.set_ret_int(1);
+}
+
+/// `...error:`-family setters: return YES AND clear the `NSError **`
+/// out-param. An engine that leaves the error slot as stack garbage and
+/// checks `if (error)` concludes audio setup failed and goes silent.
+fn hm_true_err_x3(_env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
+    let err_out = regs.x[3];
+    if err_out >= 0x1000 {
+        unsafe { guest_write_u64(err_out, 0) };
+    }
+    regs.set_ret_int(1);
+}
+
+fn hm_true_err_x4(_env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
+    let err_out = regs.x[4];
+    if err_out >= 0x1000 {
+        unsafe { guest_write_u64(err_out, 0) };
+    }
+    regs.set_ret_int(1);
+}
+
+/// `AudioUnitRender(inUnit, ioActionFlags, inTimeStamp, inBusNumber,
+/// inNumberFrames, ioData)` - the PULL topology: engines driving the unit
+/// from their own thread read mixed PCM out of `ioData`. Previously a
+/// no-op, so every pull-style engine saw empty buffers and went silent.
+/// Fill with silence first, then let registered render callbacks write.
+pub fn s_AudioUnitRender(env: &mut Environment, regs: &mut Regs) {
+    log_once!("audio: AudioUnitRender pull mode");
+    let flags_ptr = regs.arg_int(1);
+    let ts_ptr = regs.arg_int(2);
+    let bus = regs.arg_int(3);
+    let frames = regs.arg_int(4);
+    let io_data = regs.arg_int(5);
+    if frames == 0 || frames > 8192 || io_data < 0x1000 {
+        regs.set_ret_int(0);
+        return;
+    }
+    // AudioBufferList: u32 mNumberBuffers @0 (pad 4), then AudioBuffer
+    // {u32 channels, u32 bytes, u8* data} at 8 + i*16.
+    unsafe {
+        let num = guest_read_u32(io_data).min(8) as u64;
+        for i in 0..num {
+            let base = io_data + 8 + i * 16;
+            let bytes = guest_read_u32(base + 4) as usize;
+            let data = guest_read_u64(base + 8);
+            if data >= 0x10000 && bytes > 0 {
+                crate::guest_zero(data, bytes.min(1 << 20));
+            }
+        }
+    }
+    let callbacks = crate::state(env).graphics.audio_render_callbacks.clone();
+    for (proc_ptr, ref_con) in callbacks {
+        if proc_ptr >= 0x10000 {
+            let mut r = Regs::new();
+            r.x[0] = ref_con;
+            r.x[1] = flags_ptr;
+            r.x[2] = ts_ptr;
+            r.x[3] = bus;
+            r.x[4] = frames;
+            r.x[5] = io_data;
+            let stack_top = env.threads.current_stack_top();
+            let _ = i2d64_core::abi::call_guest_function(env, proc_ptr, &mut r, &[], stack_top);
+        }
+    }
+    regs.set_ret_int(0);
+}
+
+/// First-use probe so device logs show the guest's audio session setup.
+fn s_AudioSessionSetProperty(_env: &mut Environment, regs: &mut Regs) {
+    log_once!(
+        "audio: AudioSessionSetProperty id {:#x}",
+        regs.arg_int(0) as u32
+    );
+    regs.set_ret_int(0);
 }
 
 fn hm_mtldevice_false(_env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
@@ -4484,9 +4582,9 @@ fn tick_audio_callbacks(env: &mut Environment) {
     // against 44.1k needed = chronic underrun: the thin, broken sound).
     // Pull in a bounded loop until the ring holds ~100 ms of stereo s16.
     for _ in 0..6 {
-        let buffered = display_buffer()
-            .try_lock()
-            .map(|fb| fb.audio_pcm.len())
+        let buffered = audio_ring()
+            .lock()
+            .map(|ring| ring.len())
             .unwrap_or(0);
         if buffered > 8_820 {
             // ~100 ms buffered (44100 samples/s * 2 ch * 0.1 s).
@@ -4597,23 +4695,15 @@ fn tick_audio_callbacks(env: &mut Environment) {
             decode_pcm_frames(plane0, plane1, frames as usize, &fmt)
         };
         let out = resample_stereo_s16(&samples, fmt.rate);
-        if let Ok(mut fb) = display_buffer().try_lock() {
-            const RING_CAP: usize = 44_100;
-            for &s in &out {
-                if fb.audio_pcm.len() + 1 > RING_CAP {
-                    break;
-                }
-                fb.audio_pcm.push_back(s);
-            }
-        }
+        push_audio_samples(&out);
         // Telemetry: one line every ~5 s of driven callbacks so a silent
         // device still tells us whether rendering happens at all and in
         // which format.
         let ticks = crate::state(env).graphics.audio_ticks;
         if ticks % 300 == 1 {
-            let ring = display_buffer()
-                .try_lock()
-                .map(|fb| fb.audio_pcm.len())
+            let ring = audio_ring()
+                .lock()
+                .map(|ring| ring.len())
                 .unwrap_or(0);
             let peak = out.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
             log_info!(
@@ -4669,45 +4759,28 @@ fn tick_audio_queues(env: &mut Environment) {
                 )
             };
             let out = resample_stereo_s16(&samples, fmt.rate);
-            if let Ok(mut fb) = display_buffer().try_lock() {
-                const RING_CAP: usize = 44_100;
-                for &s in &out {
-                    if fb.audio_pcm.len() + 1 > RING_CAP {
-                        break;
-                    }
-                    fb.audio_pcm.push_back(s);
-                }
-            }
+            push_audio_samples(&out);
         }
         unsafe { guest_write_u32(buffer + 16, 0) }; // consumed
     }
 }
 
-/// Fire-and-forget PCM push for OpenAL buffer playback.
+/// PCM push for OpenAL buffer playback (delegates to the shared ring).
 fn push_pcm_samples(samples: &[i16]) {
-    if let Ok(mut fb) = display_buffer().try_lock() {
-        const RING_CAP: usize = 44_100;
-        for &s in samples {
-            if fb.audio_pcm.len() + 2 > RING_CAP {
-                break;
-            }
-            fb.audio_pcm.push_back(s);
-        }
-    }
+    push_audio_samples(samples);
 }
 
 /// Drain up to `out.len()` interleaved s16 samples of rendered guest audio
 /// into `out`; returns how many samples were written (the rest stays
 /// untouched for the caller to zero-fill).
 pub fn pull_audio_pcm(out: &mut [i16]) -> usize {
-    // Blocking lock: a contended try_lock used to hand Java silence for the
-    // whole batch (audible dropout).
-    let Ok(mut fb) = display_buffer().lock() else {
+    // Blocking lock on the dedicated audio ring (never shared with frames).
+    let Ok(mut ring) = audio_ring().lock() else {
         return 0;
     };
-    let n = out.len().min(fb.audio_pcm.len());
+    let n = out.len().min(ring.len());
     for sample in out.iter_mut().take(n) {
-        *sample = fb.audio_pcm.pop_front().unwrap_or(0);
+        *sample = ring.pop_front().unwrap_or(0);
     }
     n
 }
@@ -5832,6 +5905,11 @@ pub fn s_AudioUnitGetProperty(_env: &mut Environment, regs: &mut Regs) {
     };
     if out_data >= 0x1000 && cap > 0 {
         unsafe { crate::guest_zero(out_data, cap) };
+        if prop_id == 14 && cap >= 4 {
+            // kAudioUnitProperty_MaximumFramesPerSlice: engines probe this
+            // and treat 0 as "broken hardware" -> silent fallback.
+            unsafe { guest_write_u32(out_data, 4096) };
+        }
         if prop_id == 8 && cap >= 40 {
             // kAudioUnitProperty_StreamFormat -> AudioStreamBasicDescription (40 bytes):
             // 44100.0 Hz, 'lpcm' (0x6c70636d), flags=0xc (SignedInteger | Packed), 4 B/pkt, 1 frm/pkt, 4 B/frm, 2 ch, 16 bits/ch
@@ -6690,6 +6768,7 @@ pub fn s_AudioUnitSetProperty(env: &mut Environment, regs: &mut Regs) {
             crate::state(env).graphics.audio_out_format = fmt;
         }
     }
+    log_once!("audio: AudioUnitSetProperty id {:#x}", prop_id);
     // kAudioUnitProperty_SetRenderCallback = 23 (0x17) -> AURenderCallbackStruct { AURenderCallback inputProc; void *inputProcRefCon; }
     if prop_id == 23 && in_data >= 0x1000 && in_size >= 16 {
         let proc_ptr = unsafe { guest_read_u64(in_data) };
@@ -7328,7 +7407,7 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
         ("AudioUnitGetPropertyInfo", s_AudioUnitGetPropertyInfo),
         ("AudioUnitSetParameter", s_glNoop),
         ("AudioUnitGetParameter", s_glNoop),
-        ("AudioUnitRender", s_glNoop),
+        ("AudioUnitRender", s_AudioUnitRender),
         ("AudioUnitProcess", s_glNoop),
         ("AudioUnitProcessMultiple", s_glNoop),
         ("AudioUnitAddRenderNotify", s_AudioUnitAddRenderNotify),
@@ -7359,7 +7438,7 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
         ("AudioSessionInitialize", s_glNoop),
         ("AudioSessionSetActive", s_glNoop),
         ("AudioSessionSetActiveWithFlags", s_glNoop),
-        ("AudioSessionSetProperty", s_glNoop),
+        ("AudioSessionSetProperty", s_AudioSessionSetProperty),
         ("AudioSessionGetProperty", s_AudioSessionGetProperty),
         ("AudioSessionGetPropertySize", s_AudioSessionGetPropertySize),
         ("AudioSessionAddPropertyListener", s_glNoop),
@@ -8338,13 +8417,11 @@ pub fn init(env: &mut Environment) {
         "sharedInstance",
         MethodImp::Host(hm_shared_singleton),
     );
-    for sel in [
-        "setCategory:error:",
-        "setCategory:withOptions:error:",
-        "setActive:error:",
-        "setActive:withOptions:error:",
-    ] {
-        objc.add_instance_method("AVAudioSession", sel, MethodImp::Host(hm_mtldevice_true));
+    for sel in ["setCategory:error:", "setActive:error:"] {
+        objc.add_instance_method("AVAudioSession", sel, MethodImp::Host(hm_true_err_x3));
+    }
+    for sel in ["setCategory:withOptions:error:", "setActive:withOptions:error:"] {
+        objc.add_instance_method("AVAudioSession", sel, MethodImp::Host(hm_true_err_x4));
     }
     objc.add_instance_method(
         "AVAudioSession",
@@ -8390,7 +8467,7 @@ pub fn init(env: &mut Environment) {
         "setPreferredIOBufferDuration:error:",
         "setPreferredOutputNumberOfChannels:error:",
     ] {
-        objc.add_instance_method("AVAudioSession", sel, MethodImp::Host(hm_mtldevice_true));
+        objc.add_instance_method("AVAudioSession", sel, MethodImp::Host(hm_true_err_x3));
     }
     // AVAudioPlayer
     objc.add_instance_method(
@@ -8959,10 +9036,10 @@ mod audio_keyboard_tests {
     fn pull_audio_pcm_drains_ring_and_caps() {
         let _guard = RING_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         {
-            let mut fb = display_buffer().lock().unwrap();
-            fb.audio_pcm.clear();
+            let mut ring = audio_ring().lock().unwrap();
+            ring.clear();
             for i in 0..10i16 {
-                fb.audio_pcm.push_back(i);
+                ring.push_back(i);
             }
         }
         let mut out = [0i16; 4];
@@ -8978,8 +9055,8 @@ mod audio_keyboard_tests {
         let _guard = RING_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut env = Environment::new(Settings::default());
         {
-            let mut fb = display_buffer().lock().unwrap();
-            fb.audio_pcm.clear();
+            let mut ring = audio_ring().lock().unwrap();
+            ring.clear();
         }
         // Upload 8 mono frames (AL_FORMAT_MONO16 = 0x1101) at 44.1 kHz
         // through the REAL ABI order: (buffer, format, data, size, freq).
@@ -9049,13 +9126,13 @@ mod audio_keyboard_tests {
         regs.x[0] = 2;
         s_alSourceStop(&mut env, &mut regs);
         {
-            let mut fb = display_buffer().lock().unwrap();
-            fb.audio_pcm.clear();
+            let mut ring = audio_ring().lock().unwrap();
+            ring.clear();
         }
         mix_al_sources(&mut env);
         {
-            let fb = display_buffer().lock().unwrap();
-            assert!(fb.audio_pcm.is_empty());
+            let ring = audio_ring().lock().unwrap();
+            assert!(ring.is_empty());
         }
     }
 

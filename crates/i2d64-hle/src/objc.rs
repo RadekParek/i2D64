@@ -851,6 +851,18 @@ pub fn resolve_dynamic_hle_variable(env: &mut Environment, symbol: &str) -> Opti
 }
 
 pub fn on_image_loaded(env: &mut Environment, image_index: usize) {
+    // Register the image's DWARF EH frames with the host unwinder so guest
+    // C++ exceptions can unwind through this image's frames into guest
+    // catch blocks (see `eh.rs`). One call per image; missing section is
+    // normal for data-only images.
+    if let Some(img) = env.images.get(image_index) {
+        let slide = img.slide as u64;
+        for sect in img.macho.all_sections() {
+            if sect.name == "__eh_frame" && sect.segment == "__TEXT" && sect.size > 0 {
+                crate::eh::register_eh_frame(sect.addr.wrapping_add(slide));
+            }
+        }
+    }
     let (slide, macho_clone) = {
         let Some(img) = env.images.get(image_index) else {
             return;

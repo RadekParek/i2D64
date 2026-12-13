@@ -244,6 +244,16 @@ pub(super) fn mutex_destroy(env: &mut Environment, regs: &mut Regs) {
 
 pub(super) fn mutex_lock(env: &mut Environment, regs: &mut Regs) {
     let mutex = mutex(env, regs.x[0]);
+    // Fast path: an uncontended acquisition completes while we still hold
+    // the environment lock and skips the release_all/reacquire round trip
+    // (that dance exists so a BLOCKING wait does not stall other guest
+    // threads; uncontended locks never block). trylock is only attempted
+    // here - we never block while holding the environment lock, so lock
+    // ordering and the guest-call semantics are unchanged.
+    if unsafe { libc::pthread_mutex_trylock(mutex.0.get()) } == 0 {
+        result(regs, 0);
+        return;
+    }
     let lock = env.lock.clone();
     let depth = lock.release_all();
     let code = unsafe { libc::pthread_mutex_lock(mutex.0.get()) };
@@ -385,8 +395,15 @@ fn rwlock_block(
     env: &mut Environment,
     regs: &mut Regs,
     access: unsafe extern "C" fn(*mut libc::pthread_rwlock_t) -> i32,
+    try_access: unsafe extern "C" fn(*mut libc::pthread_rwlock_t) -> i32,
 ) {
     let lock = rwlock(env, regs.x[0]);
+    // Fast path (same discipline as mutex_lock): try first while holding
+    // the environment lock; release it only for a genuinely blocking wait.
+    if unsafe { try_access(lock.0.get()) } == 0 {
+        result(regs, 0);
+        return;
+    }
     let guard = env.lock.clone();
     let depth = guard.release_all();
     let code = unsafe { access(lock.0.get()) };
@@ -394,20 +411,25 @@ fn rwlock_block(
     result(regs, code);
 }
 
+fn rwlock_try(env: &mut Environment, regs: &mut Regs, try_access: unsafe extern "C" fn(*mut libc::pthread_rwlock_t) -> i32) {
+    let lock = rwlock(env, regs.x[0]);
+    result(regs, unsafe { try_access(lock.0.get()) });
+}
+
 fn rwlock_rdlock(env: &mut Environment, regs: &mut Regs) {
-    rwlock_block(env, regs, libc::pthread_rwlock_rdlock);
+    rwlock_block(env, regs, libc::pthread_rwlock_rdlock, libc::pthread_rwlock_tryrdlock);
 }
 
 fn rwlock_tryrdlock(env: &mut Environment, regs: &mut Regs) {
-    rwlock_block(env, regs, libc::pthread_rwlock_tryrdlock);
+    rwlock_try(env, regs, libc::pthread_rwlock_tryrdlock);
 }
 
 fn rwlock_wrlock(env: &mut Environment, regs: &mut Regs) {
-    rwlock_block(env, regs, libc::pthread_rwlock_wrlock);
+    rwlock_block(env, regs, libc::pthread_rwlock_wrlock, libc::pthread_rwlock_trywrlock);
 }
 
 fn rwlock_trywrlock(env: &mut Environment, regs: &mut Regs) {
-    rwlock_block(env, regs, libc::pthread_rwlock_trywrlock);
+    rwlock_try(env, regs, libc::pthread_rwlock_trywrlock);
 }
 
 fn rwlock_unlock(env: &mut Environment, regs: &mut Regs) {
