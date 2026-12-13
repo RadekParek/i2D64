@@ -1562,6 +1562,9 @@ fn run_game_session(
                     fb.status_line = format!("Running {}", info.title);
                 }
                 i2d64_hle::objc::run_pending_objc_loads(env);
+                // Throughput hint: emulation runs on the fastest CPU
+                // cluster (scheduling only; no semantics change).
+                i2d64_hle::perf_cpu::pin_current_thread_to_fastest_cores();
                 let args = vec![exec_path.to_string_lossy().to_string()];
                 let env_vars = vec![
                     format!("HOME={}", sandbox_home.to_string_lossy()),

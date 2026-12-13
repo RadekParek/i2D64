@@ -668,6 +668,33 @@ impl Environment {
                         }
                     }
                 }
+                // When x0 is a libc++ string object, follow it to the text
+                // it holds: crash reports need the document itself, and by
+                // report time the buffer is freed or reused.
+                let mut content = [0u8; 32];
+                let mut content_len = 0u16;
+                if ring_wants && preview_len >= 24 {
+                    let tag = preview[23];
+                    if tag & 0x80 == 0 {
+                        let size = ((tag & 0x7f) as usize).min(22);
+                        content[..size].copy_from_slice(&preview[..size]);
+                        content_len = size as u16;
+                    } else {
+                        let ptr = u64::from_le_bytes(preview[0..8].try_into().unwrap_or_default());
+                        let size = u64::from_le_bytes(preview[8..16].try_into().unwrap_or_default());
+                        if ptr >= 0x10000 && (1..=16 * 1024 * 1024).contains(&size) {
+                            if let Some(region) = self.memory.region_containing(ptr).filter(|r| {
+                                r.prot & crate::memory::PROT_READ != 0 && r.contains(ptr, 1)
+                            }) {
+                                let take = ((region.end() - ptr).min(32).min(size)) as usize;
+                                for (slot, off) in content.iter_mut().zip(0..take) {
+                                    *slot = unsafe { *((ptr + off as u64) as *const u8) };
+                                    content_len += 1;
+                                }
+                            }
+                        }
+                    }
+                }
                 func(self, regs);
                 if keep {
                     // Re-lookup for the (static) name: the entry table is
@@ -682,6 +709,9 @@ impl Environment {
                             regs.x[0],
                             preview,
                             preview_len,
+                            content,
+                            content_len,
+                            crate::thread::current_guest_thread_id() as u32,
                         );
                     }
                     if dbg_on {
@@ -1262,7 +1292,28 @@ impl Environment {
                         }
                         snap.push('>');
                     }
-                    format!("{} (pc {:#x}){snap}{args} -> {:#x}", r.sym, r.pc, r.ret)
+                    if r.content_len > 0 {
+                        let bytes = &r.content[..r.content_len as usize];
+                        let printable = bytes
+                            .iter()
+                            .all(|b| (0x20..0x7f).contains(b) || *b == b'\n' || *b == b'\t');
+                        snap.push_str(" content<");
+                        if printable {
+                            snap.push_str(&String::from_utf8_lossy(bytes));
+                        } else {
+                            for b in bytes.iter().take(16) {
+                                snap.push_str(&format!("{b:02x} "));
+                            }
+                        }
+                        snap.push('>');
+                    }
+                    format!(
+                        "{} (pc {:#x}, tid {:#x}){snap}{args} -> {:#x}",
+                        r.sym,
+                        r.pc,
+                        r.tid as u64 | 0x7000_0000,
+                        r.ret
+                    )
                 }
             })
             .collect();

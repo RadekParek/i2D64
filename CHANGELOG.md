@@ -1,5 +1,30 @@
 # Changelog
 
+## 2026-12-13 — Round 44: frozen-splash root causes (host-method shadowing) + thread-attributed call capture + fast-core pinning
+
+- **Why games froze at the splash with a live loop (GD, and likely
+  ABSW3/AB Reloaded class stalls)**: guest method lists parsed from images
+  (lazy frameworks, static libs, categories) could **overwrite host
+  implementations** of the same selector. When `-[EAGLContext
+  presentRenderbuffer:]` was shadowed by a real-framework stub after the
+  first frame, every later present silently returned nil - the game loop ran
+  at 13k fps behind a frozen launch image. Guest method lists now never
+  shadow an existing host implementation.
+- Missing `-[Class sel]` dispatches now log once per selector instead of
+  silently returning nil - the next exports name any other selector lost
+  this way.
+- **Call capture upgrades for the stuck/crash reports**: each ring entry
+  now records the guest thread id (per-thread tails for stalls), follows
+  x0 when it is a libc++ string to snapshot the text it holds (the ABSW2
+  JSON document that crash-time decoding could never see), and the decode
+  prints the content beside the raw bytes.
+- **Speed**: emulation threads (session + every guest worker) pin
+  themselves to the fastest CPU cluster and try to raise their priority -
+  scheduling hints only, no locking/threading semantics change. Combined
+  with r43's per-call allocation cuts this is the first slice of the
+  whole-emulator speed pass; ObjC method caching and lock semantics remain
+  untouched by design.
+
 ## 2026-12-13 — Round 43: GD present-path root cause + call-context capture + first safe speed cuts
 
 - **Frozen-frame root cause (GD 12k-fps splash)**: guest GL renders into the

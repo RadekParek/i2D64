@@ -66,6 +66,7 @@ mod legacy_nib;
 pub mod libc;
 pub mod metal_vk;
 pub mod objc;
+pub mod perf_cpu;
 pub mod swift;
 pub mod xml;
 
