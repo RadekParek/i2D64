@@ -984,3 +984,152 @@ gles! {
     fn glVertexAttribPointer(index: u32 = x 0, size: i32 = x 1, value_type: u32 = x 2, normalized: u8 = x 3, stride: i32 = x 4, pointer: *const c_void = x 5);
     fn glViewport(x: i32 = x 0, y: i32 = x 1, width: i32 = x 2, height: i32 = x 3);
 }
+
+/// BGRA texture uploads. iOS games (Minecraft 0.10.4) upload pixels as
+/// `GL_BGRA` (0x80e1); GLES drivers want RGBA for `GL_RGBA`, so the R and B
+/// bytes are swapped here and the driver sees plain RGBA — without this the
+/// colors render with red and blue exchanged (purple / wrong hues).
+fn swizzle_bgra_upload(
+    width: i32,
+    height: i32,
+    value_type: u32,
+    pixels: *const c_void,
+) -> Option<(Vec<u8>, u32, u32)> {
+    if pixels.is_null() || width <= 0 || height <= 0 {
+        return None;
+    }
+    // B,G,R,A memory layout: GL_UNSIGNED_BYTE and GL_UNSIGNED_INT_8_8_8_8_REV
+    // with a BGRA format. A,R,G,B layout: GL_UNSIGNED_INT_8_8_8_8 with BGRA.
+    let packed_argb = match value_type {
+        0x1401 | 0x8368 => false, // GL_UNSIGNED_BYTE, GL_UNSIGNED_INT_8_8_8_8_REV
+        0x8367 => true,           // GL_UNSIGNED_INT_8_8_8_8
+        _ => return None,
+    };
+    // Respect the guest's GL_UNPACK_ROW_LENGTH / GL_UNPACK_ALIGNMENT.
+    let (mut row_len, mut align) = (0i32, 4i32);
+    unsafe {
+        driver::glGetIntegerv(0x0d22, &mut row_len); // GL_UNPACK_ROW_LENGTH
+        driver::glGetIntegerv(0x0cf5, &mut align); // GL_UNPACK_ALIGNMENT
+    }
+    let row_bytes = width as usize * 4;
+    let src_stride = if row_len > 0 {
+        row_len as usize * 4
+    } else {
+        let a = align.max(1) as usize;
+        (row_bytes + a - 1) / a * a
+    };
+    let mut out = vec![0u8; row_bytes * height as usize];
+    let src = unsafe { std::slice::from_raw_parts(pixels as *const u8, src_stride * height as usize) };
+    for y in 0..height as usize {
+        crate::metal_vk::swizzle_row_to_rgba(
+            &mut out[y * row_bytes..(y + 1) * row_bytes],
+            &src[y * src_stride..y * src_stride + row_bytes],
+            packed_argb,
+        );
+    }
+    Some((out, row_len as u32, align as u32))
+}
+
+#[allow(non_snake_case)]
+fn teximage2d_bgra(env: &mut Environment, regs: &mut Regs) {
+    let Some(_context) = current(env) else {
+        software("glTexImage2D", env, regs);
+        return;
+    };
+    let target = regs.arg_int(0) as u32;
+    let level = regs.arg_int(1) as i32;
+    let internalformat = regs.arg_int(2) as i32;
+    let width = regs.arg_int(3) as i32;
+    let height = regs.arg_int(4) as i32;
+    let border = regs.arg_int(5) as i32;
+    let format = regs.arg_int(6) as u32;
+    let value_type = regs.arg_int(7) as u32;
+    let pixels = regs.arg_int(8) as *const c_void;
+    if format == 0x80e1 {
+        if let Some((buf, row_len, align)) = swizzle_bgra_upload(width, height, value_type, pixels) {
+            // The buffer is tightly packed; give the driver matching state.
+            unsafe {
+                driver::glPixelStorei(0x0d22, 0); // GL_UNPACK_ROW_LENGTH
+                driver::glPixelStorei(0x0cf5, 1); // GL_UNPACK_ALIGNMENT
+                driver::glTexImage2D(
+                    target,
+                    level,
+                    0x1908, // GL_RGBA
+                    width,
+                    height,
+                    border,
+                    0x1908, // GL_RGBA
+                    0x1401, // GL_UNSIGNED_BYTE
+                    buf.as_ptr() as *const c_void,
+                );
+                driver::glPixelStorei(0x0d22, row_len as i32);
+                driver::glPixelStorei(0x0cf5, align as i32);
+            }
+            return;
+        }
+    }
+    unsafe {
+        driver::glTexImage2D(
+            target, level, internalformat, width, height, border, format, value_type, pixels,
+        );
+    }
+}
+
+#[allow(non_snake_case)]
+fn texsubimage2d_bgra(env: &mut Environment, regs: &mut Regs) {
+    let Some(_context) = current(env) else {
+        software("glTexSubImage2D", env, regs);
+        return;
+    };
+    let target = regs.arg_int(0) as u32;
+    let level = regs.arg_int(1) as i32;
+    let xoffset = regs.arg_int(2) as i32;
+    let yoffset = regs.arg_int(3) as i32;
+    let width = regs.arg_int(4) as i32;
+    let height = regs.arg_int(5) as i32;
+    let format = regs.arg_int(6) as u32;
+    let value_type = regs.arg_int(7) as u32;
+    let pixels = regs.arg_int(8) as *const c_void;
+    if format == 0x80e1 {
+        if let Some((buf, row_len, align)) = swizzle_bgra_upload(width, height, value_type, pixels) {
+            unsafe {
+                driver::glPixelStorei(0x0d22, 0);
+                driver::glPixelStorei(0x0cf5, 1);
+                driver::glTexSubImage2D(
+                    target,
+                    level,
+                    xoffset,
+                    yoffset,
+                    width,
+                    height,
+                    0x1908,
+                    0x1401,
+                    buf.as_ptr() as *const c_void,
+                );
+                driver::glPixelStorei(0x0d22, row_len as i32);
+                driver::glPixelStorei(0x0cf5, align as i32);
+            }
+            return;
+        }
+    }
+    unsafe {
+        driver::glTexSubImage2D(
+            target, level, xoffset, yoffset, width, height, format, value_type, pixels,
+        );
+    }
+}
+
+/// Install the BGRA-aware texture upload wrappers over the plain forwarders.
+pub(crate) fn register_texture_overrides(tables: &mut [(&'static str, HostFn)]) {
+    let overrides: HashMap<&str, HostFn> = [
+        ("glTexImage2D", teximage2d_bgra as HostFn),
+        ("glTexSubImage2D", texsubimage2d_bgra as HostFn),
+    ]
+    .into_iter()
+    .collect();
+    for (name, handler) in tables {
+        if let Some(native) = overrides.get(name) {
+            *handler = *native;
+        }
+    }
+}

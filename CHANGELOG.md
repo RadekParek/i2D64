@@ -1,53 +1,26 @@
 # Changelog
 
-## 2026-12-13 — Round 35: corruption fix (per-unit GL binds), ES2 games on the GPU
+## 2026-12-14 — Round 36: revert rounds 34-35; GPU everywhere; BGRA color fix
+
+### Reverted
+- Everything from rounds 34 and 35 (PRs #69 and #70) is gone — the workspace is
+  byte-identical to `bc3798c` (round-33, PR #68) again. The draw-call elision cache
+  that caused black boxes and wrong textures, the texture decode cache, the HLE string
+  fast paths, and the IPA extraction identity stamps are all removed.
 
 ### Fixed
-- **Corruption on the draw-elision cache (black boxes, wrong images)** — texture binds were
-  cached per GL *target* only, but GL tracks bindings per (texture unit, target). Games binding
-  one texture on several units lost their second-unit binds and sampled the wrong texture.
-  Binds now cache per unit; vertex-array switches flush cached attribute/enabled state and the
-  element-array binding (VAO state); untracked buffer targets always forward; per-object
-  glTexParameteri filtering is never elided. Regression tests cover each failure mode.
-- **Missing ES2 GL entry points on the native GPU bridge** — glFrontFace (culling ate the wrong
-  faces), glCopyTexImage2D / glCopyTexSubImage2D (texture-from-framebuffer rendered black),
-  glBlendEquation/Separate, glBlendColor, glLineWidth, glFinish, glGetFloatv / glGetBooleanv /
-  glGetBufferParameteriv / glGetAttachedShaders (guests read garbage out-params),
-  glIsEnabled / glIsTexture / glValidateProgram.
+- **Purple / wrong colors (red-blue swap)** — iOS games upload texture pixels as BGRA
+  (`GL_BGRA`); GLES drivers expect RGBA. Texture uploads now swap the bytes and give the
+  driver plain RGBA (honoring the guest's unpack row length/alignment). Unit-tested.
 
 ### Performance
-- **ES2 games now render on the GPU** — Minecraft 0.10.4's ES2 context previously fell back to
-  the software rasterizer; ES2 and ES3 now share the native GLES bridge (ANGLE Vulkan). Expect
-  several times higher frame rates in 0.10.4. The Software Rendering setting (CPU backend)
-  remains the escape hatch.
-
-## 2026-12-13 — Round 34: string fast paths, texture decode cache, GL state elimination
-- libc++ string hot paths no longer heap-allocate per call: copy
-  constructors copy the 24-byte SSO struct verbatim (zero allocations for
-  short strings), operator= and compare work on zero-copy byte views, and
-  C-string ctor/assign/compare read raw bytes (no lossy UTF-8 round-trip —
-  binary keys >= 0x80 now survive intact, same fix class as strcmp in
-  round 32). These ran 13-55k times per second during loading at
-  3-6.5us each purely on allocation churn.
-- Texture decoding cache: UIImage/CGImage PNG+JPEG decodes are memoized by
-  content hash (256 MB budget), and imageNamed-style lookups cache their
-  file resolution instead of stat-ing up to seven candidate paths per
-  call. Repeated menu/world-reload texture loads skip the decode entirely.
-- New GL state-elimination layer (the safe core of draw call batching):
-  redundant `glBind*`, `glEnable/Disable`, blend/depth/cull/mask,
-  `glTexParameteri`, `glVertexAttribPointer`, `glUseProgram` and uniform
-  calls with identical arguments are skipped before they reach the driver.
-  Real draw merging is deliberately not done (it can reorder blending and
-  change pixels); redundant state calls are observably identical. State
-  queries, object deletes, program relinks and program switches flush the
-  remembered values, so the games see exactly the GL state they set.
-- Software rasterizer (the path behind Minecraft 0.10.4's fps fix): draw
-  calls no longer clone the entire bound texture RGBA buffer every call,
-  and per-pixel texture-validity checks are hoisted per triangle
-  (bit-identical output).
-- Persistent extraction cache now stores the archive's identity
-  (size+mtime) in its stamp: a replaced/updated IPA re-extracts instead of
-  silently running against stale assets; legacy stamps stay valid.
+- **GPU rendering on everywhere by default** — ES2 games (Minecraft 0.10.4) now open on
+  the native GLES bridge (ANGLE Vulkan GPU) like ES3 games always did; only ES1
+  (fixed-function) stays on the software rasterizer. ES2-core entry points the forwarder
+  was missing (glFrontFace, glCopyTexImage(Sub)2D, glBlendEquation(Separate), glBlendColor,
+  glLineWidth, glFinish, glGetFloatv/glGetBooleanv/glGetBufferParameteriv/glGetAttachedShaders,
+  glIsEnabled/glIsTexture/glValidateProgram) are forwarded so ES2 games render correctly
+  on the GPU. The Software Rendering setting (CPU backend) remains the escape hatch.
 
 ## 2026-12-13 — Shader precompile screen + persistent shader cache
 - New persistent shader cache in `sandbox/shadercache/`: when a program

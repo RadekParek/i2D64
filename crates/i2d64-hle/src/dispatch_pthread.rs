@@ -2466,91 +2466,6 @@ unsafe fn libcpp_string_construct(this: GuestUSize, bytes: &[u8], min_cap: usize
     }
 }
 
-/// Zero-copy byte view of a libc++ string (SSO or long). Reads only.
-///
-/// # Safety
-/// `this` must point at a live libc++ string object.
-unsafe fn libcpp_string_view<'a>(this: GuestUSize) -> &'a [u8] {
-    if this < 0x10000 {
-        return &[];
-    }
-    let tag = unsafe { *((this + 23) as *const u8) };
-    if (tag & 0x80) != 0 {
-        let data_ptr = unsafe { crate::guest_read_u64(this) };
-        let size = unsafe { crate::guest_read_u64(this + 8) as usize }.min(16 * 1024 * 1024);
-        if data_ptr >= 0x10000 && size > 0 {
-            return unsafe { std::slice::from_raw_parts(data_ptr as *const u8, size) };
-        }
-        &[]
-    } else {
-        let size = (tag & 0x7f).min(22) as usize;
-        unsafe { std::slice::from_raw_parts(this as *const u8, size) }
-    }
-}
-
-/// Zero-copy byte view of a NUL-terminated guest C string (raw bytes, no
-/// UTF-8 round-trip — binary keys survive intact).
-///
-/// # Safety
-/// `ptr` must be a readable guest C string (or null).
-unsafe fn guest_cstr_view<'a>(ptr: GuestUSize) -> &'a [u8] {
-    if ptr < 0x10000 {
-        return &[];
-    }
-    let mut n = 0usize;
-    while n < 16 * 1024 * 1024 {
-        if unsafe { *((ptr + n as u64) as *const u8) } == 0 {
-            break;
-        }
-        n += 1;
-    }
-    unsafe { std::slice::from_raw_parts(ptr as *const u8, n) }
-}
-
-/// Copy a libc++ string object into fresh storage (copy-ctor semantics).
-/// Alias-safe (the source's 24-byte struct is read through the stack) and
-/// allocation-free for SSO strings.
-///
-/// # Safety
-/// Both addresses must be valid guest memory; `this` is fresh storage.
-unsafe fn libcpp_string_copy_struct(this: GuestUSize, other: GuestUSize) {
-    if this < 0x10000 || other < 0x10000 {
-        return;
-    }
-    let mut raw = [0u8; 24];
-    unsafe { std::ptr::copy_nonoverlapping(other as *const u8, raw.as_mut_ptr(), 24) };
-    let tag = raw[23];
-    if (tag & 0x80) == 0 {
-        // Short (SSO): the struct is self-contained — copy it verbatim.
-        unsafe { std::ptr::copy_nonoverlapping(raw.as_ptr(), this as *mut u8, 24) };
-        return;
-    }
-    // Long: fresh buffer plus payload copy (copy-ctor allocates exactly
-    // what the source holds; an empty long source becomes empty SSO, which
-    // is what libc++ produces too).
-    let size = u64::from_le_bytes(raw[8..16].try_into().unwrap_or_default()) as usize;
-    let data_ptr = u64::from_le_bytes(raw[0..8].try_into().unwrap_or_default());
-    let size = size.min(16 * 1024 * 1024);
-    if data_ptr >= 0x10000 && size > 0 {
-        let cap = (size + 16) & !15;
-        let buf = guest_malloc(cap as GuestUSize).to_bits();
-        if buf != 0 {
-            unsafe {
-                std::ptr::copy_nonoverlapping(data_ptr as *const u8, buf as *mut u8, size);
-                *((buf + size as u64) as *mut u8) = 0;
-                crate::guest_write_u64(this, buf);
-                crate::guest_write_u64(this + 8, size as u64);
-                crate::guest_write_u64(this + 16, (cap as u64) | (1u64 << 63));
-            }
-            return;
-        }
-    }
-    unsafe {
-        crate::guest_zero(this, 24);
-        *((this + 23) as *mut u8) = 0;
-    }
-}
-
 fn s_libcpp_string_grow_by(env: &mut Environment, regs: &mut Regs) {
     let [this, old_capacity, extra_capacity, old_size, prefix, removed, inserted] = [
         regs.x[0], regs.x[1], regs.x[2], regs.x[3], regs.x[4], regs.x[5], regs.x[6],
@@ -2608,12 +2523,12 @@ pub fn s_libcpp_string_init_pkcm(_env: &mut Environment, regs: &mut Regs) {
     let this = regs.arg_int(0);
     let s_ptr = regs.arg_int(1);
     let sz = (regs.arg_int(2) as usize).min(16 * 1024 * 1024);
-    let bytes: &[u8] = if s_ptr >= 0x10000 && sz > 0 {
-        unsafe { std::slice::from_raw_parts(s_ptr as *const u8, sz) }
+    let bytes = if s_ptr >= 0x10000 && sz > 0 {
+        unsafe { std::slice::from_raw_parts(s_ptr as *const u8, sz).to_vec() }
     } else {
-        &[]
+        Vec::new()
     };
-    unsafe { libcpp_string_construct(this, bytes, sz) };
+    unsafe { libcpp_string_construct(this, &bytes, sz) };
     regs.set_ret_int(this);
 }
 
@@ -2623,12 +2538,12 @@ pub fn s_libcpp_string_init_pkcmm(_env: &mut Environment, regs: &mut Regs) {
     let s_ptr = regs.arg_int(1);
     let sz = (regs.arg_int(2) as usize).min(16 * 1024 * 1024);
     let reserve = (regs.arg_int(3) as usize).min(16 * 1024 * 1024);
-    let bytes: &[u8] = if s_ptr >= 0x10000 && sz > 0 {
-        unsafe { std::slice::from_raw_parts(s_ptr as *const u8, sz) }
+    let bytes = if s_ptr >= 0x10000 && sz > 0 {
+        unsafe { std::slice::from_raw_parts(s_ptr as *const u8, sz).to_vec() }
     } else {
-        &[]
+        Vec::new()
     };
-    unsafe { libcpp_string_construct(this, bytes, reserve.max(sz)) };
+    unsafe { libcpp_string_construct(this, &bytes, reserve.max(sz)) };
     regs.set_ret_int(this);
 }
 
@@ -2654,7 +2569,8 @@ pub fn s_libcpp_string_assign_mc(_env: &mut Environment, regs: &mut Regs) {
 /// `std::__1::basic_string<char>::basic_string(basic_string const&)`
 fn s_libcpp_string_copy_ctor(_env: &mut Environment, regs: &mut Regs) {
     let this = regs.arg_int(0);
-    unsafe { libcpp_string_copy_struct(this, regs.arg_int(1)) };
+    let bytes = unsafe { libcpp_string_read_bytes(regs.arg_int(1)) };
+    unsafe { libcpp_string_construct(this, &bytes, bytes.len()) };
     regs.set_ret_int(this);
 }
 
@@ -2662,25 +2578,8 @@ fn s_libcpp_string_copy_ctor(_env: &mut Environment, regs: &mut Regs) {
 pub fn s_libcpp_string_copy(_env: &mut Environment, regs: &mut Regs) {
     let this = regs.arg_int(0);
     let other = regs.arg_int(1);
-    if this != other && this >= 0x10000 && other >= 0x10000 {
-        let mut raw = [0u8; 24];
-        unsafe { std::ptr::copy_nonoverlapping(other as *const u8, raw.as_mut_ptr(), 24) };
-        let tag = raw[23];
-        let bytes: &[u8] = if (tag & 0x80) == 0 {
-            &raw[..(tag & 0x7f).min(22) as usize]
-        } else {
-            let size = u64::from_le_bytes(raw[8..16].try_into().unwrap_or_default()) as usize;
-            let data_ptr = u64::from_le_bytes(raw[0..8].try_into().unwrap_or_default());
-            if data_ptr >= 0x10000 && size > 0 {
-                unsafe {
-                    std::slice::from_raw_parts(data_ptr as *const u8, size.min(16 * 1024 * 1024))
-                }
-            } else {
-                &[]
-            }
-        };
-        unsafe { libcpp_string_write_bytes(this, bytes, bytes.len()) };
-    }
+    let bytes = unsafe { libcpp_string_read_bytes(other) };
+    unsafe { libcpp_string_write_bytes(this, &bytes, bytes.len()) };
     regs.set_ret_int(this);
 }
 
@@ -2690,7 +2589,7 @@ pub fn s_libcpp_string_substr_ctor(_env: &mut Environment, regs: &mut Regs) {
     let other = regs.arg_int(1);
     let pos = regs.arg_int(2) as usize;
     let n = regs.arg_int(3) as usize;
-    let bytes = unsafe { libcpp_string_view(other) };
+    let bytes = unsafe { libcpp_string_read_bytes(other) };
     let slice = if pos < bytes.len() {
         let end = pos.saturating_add(n).min(bytes.len());
         &bytes[pos..end]
@@ -2714,16 +2613,16 @@ pub fn s_libcpp_string_dtor(_env: &mut Environment, regs: &mut Regs) {
 pub fn s_libcpp_string_assign_pkc(_env: &mut Environment, regs: &mut Regs) {
     let this = regs.arg_int(0);
     let s_ptr = regs.arg_int(1);
-    let s = unsafe { guest_cstr_view(s_ptr) };
-    unsafe { libcpp_string_write_bytes(this, s, s.len()) };
+    let s = unsafe { crate::guest_string(s_ptr) }.unwrap_or_default();
+    unsafe { libcpp_string_write_bytes(this, s.as_bytes(), s.len()) };
     regs.set_ret_int(this);
 }
 
 pub fn s_libcpp_string_ctor_pkc(_env: &mut Environment, regs: &mut Regs) {
     let this = regs.arg_int(0);
     let s_ptr = regs.arg_int(1);
-    let s = unsafe { guest_cstr_view(s_ptr) };
-    unsafe { libcpp_string_construct(this, s, s.len()) };
+    let s = unsafe { crate::guest_string(s_ptr) }.unwrap_or_default();
+    unsafe { libcpp_string_construct(this, s.as_bytes(), s.len()) };
     regs.set_ret_int(this);
 }
 
@@ -2732,12 +2631,12 @@ pub fn s_libcpp_string_assign_pkcm(_env: &mut Environment, regs: &mut Regs) {
     let this = regs.arg_int(0);
     let s_ptr = regs.arg_int(1);
     let sz = (regs.arg_int(2) as usize).min(16 * 1024 * 1024);
-    let bytes: &[u8] = if s_ptr >= 0x10000 && sz > 0 {
-        unsafe { std::slice::from_raw_parts(s_ptr as *const u8, sz) }
+    let bytes = if s_ptr >= 0x10000 && sz > 0 {
+        unsafe { std::slice::from_raw_parts(s_ptr as *const u8, sz).to_vec() }
     } else {
-        &[]
+        Vec::new()
     };
-    unsafe { libcpp_string_write_bytes(this, bytes, sz) };
+    unsafe { libcpp_string_write_bytes(this, &bytes, sz) };
     regs.set_ret_int(this);
 }
 
@@ -2812,9 +2711,9 @@ pub fn s_libcpp_string_resize(_env: &mut Environment, regs: &mut Regs) {
 pub fn s_libcpp_string_compare_pkc(_env: &mut Environment, regs: &mut Regs) {
     let this = regs.arg_int(0);
     let s_ptr = regs.arg_int(1);
-    let a = unsafe { libcpp_string_view(this) };
-    let b = unsafe { guest_cstr_view(s_ptr) };
-    let ord = match a.cmp(b) {
+    let a = unsafe { libcpp_string_read_bytes(this) };
+    let b = unsafe { crate::guest_string(s_ptr) }.unwrap_or_default();
+    let ord = match a.as_slice().cmp(b.as_bytes()) {
         std::cmp::Ordering::Less => -1i64 as u64,
         std::cmp::Ordering::Equal => 0,
         std::cmp::Ordering::Greater => 1,
@@ -3353,9 +3252,9 @@ pub fn s_libcpp_string_replace_mm_str(_env: &mut Environment, regs: &mut Regs) {
 pub fn s_libcpp_string_compare_str(_env: &mut Environment, regs: &mut Regs) {
     let this = regs.arg_int(0);
     let other = regs.arg_int(1);
-    let a = unsafe { libcpp_string_view(this) };
-    let b = unsafe { libcpp_string_view(other) };
-    let ord = match a.cmp(b) {
+    let a = unsafe { libcpp_string_read_bytes(this) };
+    let b = unsafe { libcpp_string_read_bytes(other) };
+    let ord = match a.cmp(&b) {
         std::cmp::Ordering::Less => -1i64 as u64,
         std::cmp::Ordering::Equal => 0,
         std::cmp::Ordering::Greater => 1,
@@ -3370,7 +3269,7 @@ pub fn s_libcpp_string_compare_mm_pkcm(_env: &mut Environment, regs: &mut Regs) 
     let n1 = regs.arg_int(2) as usize;
     let s_ptr = regs.arg_int(3);
     let n2 = (regs.arg_int(4) as usize).min(16 * 1024 * 1024);
-    let a = unsafe { libcpp_string_view(this) };
+    let a = unsafe { libcpp_string_read_bytes(this) };
     let start = pos1.min(a.len());
     let end = start.saturating_add(n1).min(a.len());
     let b = if s_ptr >= 0x1000 && n2 > 0 {
@@ -3392,11 +3291,11 @@ pub fn s_libcpp_string_compare_mm_pkc(_env: &mut Environment, regs: &mut Regs) {
     let pos1 = regs.arg_int(1) as usize;
     let n1 = regs.arg_int(2) as usize;
     let s_ptr = regs.arg_int(3);
-    let a = unsafe { libcpp_string_view(this) };
+    let a = unsafe { libcpp_string_read_bytes(this) };
     let start = pos1.min(a.len());
     let end = start.saturating_add(n1).min(a.len());
-    let b = unsafe { guest_cstr_view(s_ptr) };
-    let ord = match a[start..end].cmp(b) {
+    let b = unsafe { crate::guest_string(s_ptr) }.unwrap_or_default();
+    let ord = match a[start..end].cmp(b.as_bytes()) {
         std::cmp::Ordering::Less => -1i64 as u64,
         std::cmp::Ordering::Equal => 0,
         std::cmp::Ordering::Greater => 1,
@@ -8399,125 +8298,5 @@ mod thread_struct_tests {
             .get(&this)
             .unwrap()
             .is_empty());
-    }
-}
-
-
-#[cfg(test)]
-mod string_fast_path_tests {
-    use super::*;
-    use i2d64_core::settings::Settings;
-
-    fn setup() -> Environment {
-        let mut env = Environment::new(Settings::default());
-        env.ensure_host_pool(0x6000_0000).expect("trampoline pool");
-        env
-    }
-
-    #[test]
-    fn copy_ctor_short_is_verbatim_struct_copy() {
-        let mut env = setup();
-        let src = guest_malloc(24).to_bits();
-        let dst = guest_malloc(24).to_bits();
-        unsafe {
-            crate::guest_zero(src, 24);
-            std::ptr::copy_nonoverlapping(b"hello".as_ptr(), src as *mut u8, 5);
-            *((src + 23) as *mut u8) = 5; // SSO size tag
-        }
-        let mut regs = Regs::new();
-        regs.x[0] = dst;
-        regs.x[1] = src;
-        s_libcpp_string_copy_ctor(&mut env, &mut regs);
-        assert_eq!(regs.x[0], dst);
-        unsafe {
-            let bytes = libcpp_string_view(dst);
-            assert_eq!(bytes, b"hello");
-            let tag = *((dst + 23) as *const u8);
-            assert_eq!(tag & 0x80, 0, "copy of a short string stays short");
-        }
-    }
-
-    #[test]
-    fn copy_ctor_long_roundtrips_binary_bytes() {
-        let mut env = setup();
-        let payload: Vec<u8> = (0..64u8).map(|i| i | 0x80).collect(); // >= 0x80 bytes
-        let src = guest_malloc(24).to_bits();
-        let dst = guest_malloc(24).to_bits();
-        unsafe { libcpp_string_construct(src, &payload, payload.len()) };
-        let mut regs = Regs::new();
-        regs.x[0] = dst;
-        regs.x[1] = src;
-        s_libcpp_string_copy_ctor(&mut env, &mut regs);
-        unsafe {
-            assert_eq!(libcpp_string_view(dst), payload.as_slice());
-            let tag = *((dst + 23) as *const u8);
-            assert_ne!(tag & 0x80, 0, "copy of a long string is long");
-        }
-    }
-
-    #[test]
-    fn assign_handles_self_and_cross_layout() {
-        let mut env = setup();
-        let long = guest_malloc(24).to_bits();
-        let short = guest_malloc(24).to_bits();
-        unsafe {
-            libcpp_string_construct(long, b"012345678901234567890123456789", 30);
-            libcpp_string_construct(short, b"abc", 3);
-        }
-        // long <- short
-        let mut regs = Regs::new();
-        regs.x[0] = long;
-        regs.x[1] = short;
-        s_libcpp_string_copy(&mut env, &mut regs);
-        assert_eq!(unsafe { libcpp_string_view(long) }, b"abc");
-        // short <- long
-        let mut regs = Regs::new();
-        regs.x[0] = short;
-        regs.x[1] = long;
-        s_libcpp_string_copy(&mut env, &mut regs);
-        assert_eq!(unsafe { libcpp_string_view(short) }, b"abc");
-        // self-assign is a no-op
-        let mut regs = Regs::new();
-        regs.x[0] = short;
-        regs.x[1] = short;
-        s_libcpp_string_copy(&mut env, &mut regs);
-        assert_eq!(unsafe { libcpp_string_view(short) }, b"abc");
-    }
-
-    #[test]
-    fn compare_uses_raw_bytes_not_utf8() {
-        let mut env = setup();
-        let a = guest_malloc(24).to_bits();
-        unsafe {
-            crate::guest_zero(a, 24);
-            std::ptr::copy_nonoverlapping(b"a\xff".as_ptr(), a as *mut u8, 2);
-            *((a + 23) as *mut u8) = 2;
-        }
-        let cstr = guest_malloc(8).to_bits();
-        unsafe {
-            std::ptr::copy_nonoverlapping(b"ab\0".as_ptr(), cstr as *mut u8, 3);
-        }
-        // "a\xff" > "ab" by raw byte order (0xff > 'b'); a lossy UTF-8
-        // round-trip would corrupt the 0xff and change the result.
-        let mut regs = Regs::new();
-        regs.x[0] = a;
-        regs.x[1] = cstr;
-        s_libcpp_string_compare_pkc(&mut env, &mut regs);
-        assert_eq!(regs.x[0], 1);
-    }
-
-    #[test]
-    fn ctor_pkc_preserves_binary_keys() {
-        let mut env = setup();
-        let cstr = guest_malloc(8).to_bits();
-        unsafe {
-            std::ptr::copy_nonoverlapping(b"k\x80\x90\0".as_ptr(), cstr as *mut u8, 4);
-        }
-        let dst = guest_malloc(24).to_bits();
-        let mut regs = Regs::new();
-        regs.x[0] = dst;
-        regs.x[1] = cstr;
-        s_libcpp_string_ctor_pkc(&mut env, &mut regs);
-        assert_eq!(unsafe { libcpp_string_view(dst) }, b"k\x80\x90");
     }
 }
