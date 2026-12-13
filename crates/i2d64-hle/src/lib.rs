@@ -527,6 +527,8 @@ mod tests {
             "_AudioUnitGetProperty",
             "_OSSpinLockLock",
             "_os_unfair_lock_lock",
+            "_sys_icache_invalidate",
+            "_sys_dcache_flush",
         ] {
             assert!(
                 env.dyld.lookup(sym).is_some(),

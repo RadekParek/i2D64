@@ -407,6 +407,12 @@ impl TrampolinePool {
         self.write_words(addr, &words);
         self.write_u64(literal_at, self.host_entry_call);
         self.used += HOST_STUB_SIZE;
+        // Flush the I-cache over the new stub NOW: stubs can be allocated
+        // at runtime (late-loaded frameworks, dynamic HLE synthesis) long
+        // after the load-time flush, and executing a stale I-cache line
+        // jumps to garbage - the "whole process dies, logs are empty" crash
+        // in games that dlopen plugins.
+        crate::memory::flush_icache(addr, HOST_STUB_SIZE as GuestUSize);
         Some(addr)
     }
 
@@ -444,6 +450,9 @@ impl TrampolinePool {
         self.write_u64(addr + 28, self.host_entry_patch);
         self.write_u64(addr + 36, site_addr + 4);
         self.used += PATCH_STUB_SIZE;
+        // Same I-cache discipline as alloc_host_stub: every written stub is
+        // executable immediately, including at runtime.
+        crate::memory::flush_icache(addr, PATCH_STUB_SIZE as GuestUSize);
         Some(addr)
     }
 

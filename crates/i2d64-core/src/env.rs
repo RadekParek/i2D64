@@ -87,6 +87,25 @@ impl ReentrantMutex {
     fn acquire(&self, count: u32) {
         let me = std::thread::current().id();
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        // Bounded optimistic spin before parking on the condvar. HLE
+        // handlers are overwhelmingly short (the long blocking ones go
+        // through `release_all`), so briefly polling the owner absorbs
+        // contention without a park/unpark round trip - the single
+        // biggest win against the "everything serializes behind one
+        // lock" cost. Pure latency change: ownership, ordering and the
+        // guest-call release_all/reacquire semantics are untouched.
+        if state.owner.is_some_and(|owner| owner != me) {
+            drop(state);
+            let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut spins = 0u32;
+            while s.owner.is_some_and(|owner| owner != me) && spins < 64 {
+                drop(s);
+                std::hint::spin_loop();
+                s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                spins += 1;
+            }
+            state = s;
+        }
         while state.owner.is_some_and(|owner| owner != me) {
             state.waiters += 1;
             state = self.condvar.wait(state).unwrap_or_else(|e| e.into_inner());

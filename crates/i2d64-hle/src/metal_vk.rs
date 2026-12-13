@@ -4561,6 +4561,11 @@ fn tick_audio_callbacks(env: &mut Environment) {
                 regs.x[3] = 0;
                 regs.x[4] = frames;
                 regs.x[5] = io_buf + 80;
+                log_once!(
+                    "audio: render callback invoked ({} frames @{}Hz)",
+                    frames,
+                    fmt.rate
+                );
                 let stack_top = env.threads.current_stack_top();
                 let _ =
                     i2d64_core::abi::call_guest_function(env, proc_ptr, &mut regs, &[], stack_top);
@@ -6165,6 +6170,7 @@ pub fn s_AudioQueueEnqueueBuffer(env: &mut Environment, regs: &mut Regs) {
 }
 
 pub fn s_AudioQueueStart(env: &mut Environment, regs: &mut Regs) {
+    log_once!("audio: AudioQueue started");
     if let Some(queue) = crate::state(env).graphics.audio_queues.get_mut(&regs.x[0]) {
         queue.started = true;
     }
@@ -6264,6 +6270,13 @@ pub fn s_alBufferData(_env: &mut Environment, regs: &mut Regs) {
             samples,
         },
     );
+    log_once!(
+        "audio: OpenAL buffer upload ({}ch {}bit @{}Hz, {} bytes)",
+        channels,
+        bits,
+        freq,
+        size
+    );
     regs.set_ret_int(0);
 }
 
@@ -6348,6 +6361,7 @@ pub fn s_alSourceUnqueueBuffers(env: &mut Environment, regs: &mut Regs) {
 /// ring at play time drowned every OpenAL game in silence: the ring cap
 /// dropped everything past ~0.5 s and nothing looped or mixed.
 pub fn s_alSourcePlay(env: &mut Environment, regs: &mut Regs) {
+    log_once!("audio: OpenAL source playback start");
     let source_id = regs.x[0] as u32;
     let entry = crate::state(env)
         .graphics
@@ -6682,6 +6696,7 @@ pub fn s_AudioUnitSetProperty(env: &mut Environment, regs: &mut Regs) {
         let ref_con = unsafe { guest_read_u64(in_data + 8) };
         let proc_clean = crate::objc::strip_pac_preserve_scudo(proc_ptr) & !3;
         if proc_clean >= 0x10000 {
+            log_once!("audio: AudioUnit render callback registered");
             let list = &mut crate::state(env).graphics.audio_render_callbacks;
             if !list.contains(&(proc_clean, ref_con)) {
                 list.push((proc_clean, ref_con));
@@ -6814,6 +6829,7 @@ fn hm_avaudioplayer_play(env: &mut Environment, regs: &mut Regs, recv: GuestUSiz
                     .map(f64::from_bits)
                     .unwrap_or(1.0);
                 cmd_opt = Some(format!("PLAY\t{}\t{}\t{:.2}", path, loops, vol));
+                log_once!("audio: AVAudioPlayer play -> MediaPlayer");
             }
         }
     }

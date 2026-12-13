@@ -637,6 +637,30 @@ fn s_nextafter(_env: &mut Environment, regs: &mut Regs) {
 // and SDKs reach for: workgroups, QoS, signposts, JIT write protection,
 // cache maintenance, and GCD block objects.
 
+/// `sys_icache_invalidate(start, len, executable)` - real I-cache
+/// maintenance for guest self-modifying / generated code. A no-op here
+/// lets stale instructions execute (wild crashes in engines that patch
+/// code at runtime).
+fn s_sys_icache_invalidate(_env: &mut Environment, regs: &mut Regs) {
+    let start = regs.arg_int(0);
+    let len = regs.arg_int(1);
+    if start >= 0x10000 && len > 0 && len < (1 << 32) {
+        i2d64_core::memory::flush_icache(start, len);
+    }
+    regs.set_ret_int(0);
+}
+
+/// `sys_dcache_flush(start, len)` - the flush also pushes the range to the
+/// point of unification, which is the D-side half of the maintenance.
+fn s_sys_dcache_flush(_env: &mut Environment, regs: &mut Regs) {
+    let start = regs.arg_int(0);
+    let len = regs.arg_int(1);
+    if start >= 0x10000 && len > 0 && len < (1 << 32) {
+        i2d64_core::memory::flush_icache(start, len);
+    }
+    regs.set_ret_int(0);
+}
+
 fn s_ok(_env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(0);
 }
@@ -840,8 +864,8 @@ pub fn register(table: &mut Vec<(&'static str, HostFn)>) {
         ("kdebug_is_enabled", s_ok),
         ("syslog", s_syslog),
         ("vsyslog", s_syslog),
-        ("sys_icache_invalidate", s_ok),
-        ("sys_dcache_flush", s_ok),
+        ("sys_icache_invalidate", s_sys_icache_invalidate),
+        ("sys_dcache_flush", s_sys_dcache_flush),
         ("posix_madvise", s_ok),
         ("mlock", s_ok),
         ("munlock", s_ok),

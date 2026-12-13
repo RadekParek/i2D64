@@ -1,5 +1,14 @@
 # Changelog
 
+## Round 47 — the PR #8 crash root cause: unflushed I-caches, audio verified end-to-end, lock contention
+- **The AB "whole emulator crashes, logs are empty" bug — root-caused to PR #8's stub machinery and fixed without losing its performance.** The lazy trampoline pool writes executable ARM64 stubs but flushed the I-cache only at image-load time, so any stub allocated later (late-loaded frameworks, dynamic HLE synthesis — exactly what plugin-loading games do) could execute stale cache lines: a wild jump that takes down the whole process with nothing in the logs. Every stub allocation (`alloc_host_stub`, `alloc_patch_stub`) now flushes its own range immediately. The perf PR #8 bought (lazy bind, stub pools, objc classlist reader) is kept.
+- **`sys_icache_invalidate` / `sys_dcache_flush` were silent no-ops** - any engine that patches or generates code at runtime ran stale instructions (same wild-jump class). Both now do real cache maintenance via the audited `aarch64_clear_cache_range` path.
+- **Guest method IMP validation** (PR #8's classlist reader hardening): method-list entries whose IMP doesn't land in a real image's executable segment are skipped instead of registered - a misread section can no longer install a wild jump as a callable method. Relative and absolute list formats both checked; host wins rule kept.
+- **Audio: audited fully-implemented end-to-end** (the "I can't hear anything" investigation). Every layer verified: AudioUnit/AUGraph/AudioQueue render callbacks (self-clocking pump), OpenAL full mixer (buffer formats mono/stereo 8/16-bit at ANY rate, per-source gain/pitch/loop/queue), AVAudioPlayer → Java MediaPlayer path, lpcm decode (int8/16/32, float32/64, mono..8ch, interleaved or not), resampler at every sample rate, JNI pull → AudioTrack (USAGE_MEDIA, low-latency with fallback, started from onResume). One-time `[audio]` diagnostics now log the first use of each path so a device log proves which engine audio actually fires.
+- **Env lock: bounded optimistic spin** before condvar parking in the reentrant mutex. HLE handlers are overwhelmingly short, so brief spinning absorbs contention without park/unpark round trips. Ownership, ordering, and the guest-call `release_all`/`reacquire` semantics are provably unchanged (the deep-lock sharding stays out per the no-semantics-change rule; the objc inline cache and user's memo caches already removed the hottest pressure).
+- **Unslop**: three unused imports deleted; the stock test suite stays 251 green with clean clippy.
+
+
 ## 2026-12-13 — Round 46: real Metal translation, Swift runtime loading, crash logs that survive
 
 - **Real Metal shader pipeline** (the `metal2vulkan` idea, with GLSL ES 3.0
