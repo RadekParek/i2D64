@@ -29,6 +29,8 @@
 
 use crate::env::Environment;
 use crate::mem::{ConstPtr, GuestUSize, MutPtr};
+#[allow(unused_imports)] // used by the aarch64 trampolines (cfg-gated off host)
+use std::ffi::c_void;
 
 /// Saved guest register file. Layout is part of the assembly ABI —
 /// the trampolines below use these exact offsets.
