@@ -2275,10 +2275,17 @@ fn s_cpp_call_once(env: &mut Environment, regs: &mut Regs) {
     flag.store(COMPLETE, Ordering::Release);
 }
 
+/// `__cxa_throw(exception, tinfo, dtor)` - forward to the host libc++abi so
+/// the exception unwinds into the GUEST's own `catch` blocks (guest frames
+/// are native frames; `eh.rs` registers their `__eh_frame` with the host
+/// unwinder). Only a genuinely uncaught exception ends the session, exactly
+/// as on a real device. The old behavior - treating EVERY guest throw as
+/// fatal - killed every game that recovers from a parse error.
 pub fn s_cxa_throw(env: &mut Environment, regs: &mut Regs) {
     // Itanium ABI: __cxa_throw(void *exception, std::type_info *tinfo, void (*dtor)(void*)).
     let object = regs.arg_int(0);
     let typeinfo = regs.arg_int(1);
+    let dtor = regs.arg_int(2);
     let what = unsafe { cxa_type_name(env, typeinfo) }.unwrap_or_else(|| "<unknown>".to_string());
     i2d64_log::log_error!(
         "guest threw a C++ exception {} (object {:#x}, thrown from {})",
@@ -2286,7 +2293,89 @@ pub fn s_cxa_throw(env: &mut Environment, regs: &mut Regs) {
         object,
         env.symbolicate(regs.guest_lr).unwrap_or_default()
     );
+    if let Some(eh) = crate::eh::host_eh() {
+        unsafe {
+            (eh.throw)(object as *mut u8, typeinfo as *mut u8, dtor as usize);
+        }
+        // __cxa_throw does not return; if the unwind finds no handler the
+        // host runtime terminates and our crash handler snapshots the log.
+    }
     env.stop_with_report(&format!("guest threw a C++ exception: {what}"), regs);
+}
+
+/// `__cxa_allocate_exception(size)` - real host allocation so the host
+/// throw/finish machinery owns the exception header.
+pub fn s_cxa_allocate_exception(env: &mut Environment, regs: &mut Regs) {
+    let size = regs.arg_int(0);
+    if let Some(eh) = crate::eh::host_eh() {
+        let ptr = unsafe { (eh.allocate_exception)(size) };
+        regs.set_ret_int(ptr as u64);
+        return;
+    }
+    let size = size.max(64) + 128;
+    let ptr = guest_malloc(size).to_bits();
+    regs.set_ret_int(if ptr != 0 { ptr + 128 } else { 0 });
+}
+
+pub fn s_cxa_free_exception(_env: &mut Environment, regs: &mut Regs) {
+    let ptr = regs.arg_int(0);
+    if let Some(eh) = crate::eh::host_eh() {
+        unsafe { (eh.free_exception)(ptr as *mut u8) };
+    }
+    regs.set_ret_int(0);
+}
+
+pub fn s_cxa_begin_catch(_env: &mut Environment, regs: &mut Regs) {
+    let obj = regs.arg_int(0);
+    if let Some(eh) = crate::eh::host_eh() {
+        let ret = unsafe { (eh.begin_catch)(obj as *mut u8) };
+        regs.set_ret_int(ret as u64);
+        return;
+    }
+    regs.set_ret_int(obj);
+}
+
+pub fn s_cxa_end_catch(_env: &mut Environment, regs: &mut Regs) {
+    if let Some(eh) = crate::eh::host_eh() {
+        unsafe { (eh.end_catch)() };
+    }
+    regs.set_ret_int(0);
+}
+
+pub fn s_cxa_rethrow(_env: &mut Environment, regs: &mut Regs) {
+    if let Some(eh) = crate::eh::host_eh() {
+        unsafe { (eh.rethrow)() };
+    }
+    regs.set_ret_int(0);
+}
+
+/// The C++ unwinder's personality routine. Forward verbatim: the guest's
+/// LSDA/typeinfo comparisons must run for landing pads to match.
+pub fn s_gxx_personality_v0(_env: &mut Environment, regs: &mut Regs) {
+    if let Some(eh) = crate::eh::host_eh() {
+        let ret = unsafe {
+            (eh.personality)(
+                regs.arg_int(0) as i32,
+                regs.arg_int(1) as i32,
+                regs.arg_int(2),
+                regs.arg_int(3) as *mut u8,
+                regs.arg_int(4) as *mut u8,
+            )
+        };
+        regs.set_ret_int(ret as u32 as u64);
+        return;
+    }
+    regs.set_ret_int(0);
+}
+
+pub fn s_cxa_get_exception_ptr(_env: &mut Environment, regs: &mut Regs) {
+    let obj = regs.arg_int(0);
+    if let Some(eh) = crate::eh::host_eh() {
+        let ret = unsafe { (eh.get_exception_ptr)(obj as *mut u8) };
+        regs.set_ret_int(ret as u64);
+        return;
+    }
+    regs.set_ret_int(obj);
 }
 
 fn s_exception_ptr_copy(_env: &mut Environment, regs: &mut Regs) {
@@ -2294,8 +2383,14 @@ fn s_exception_ptr_copy(_env: &mut Environment, regs: &mut Regs) {
 }
 
 fn s_current_exception(_env: &mut Environment, regs: &mut Regs) {
-    // __cxa_throw stops the guest, so execution never has an active catch.
-    unsafe { guest_write_u64(regs.x[8], 0) };
+    let mut ret = 0u64;
+    if let Some(eh) = crate::eh::host_eh() {
+        ret = unsafe { (eh.current_exception)() } as u64;
+    }
+    if regs.x[8] != 0 {
+        unsafe { guest_write_u64(regs.x[8], ret) };
+    }
+    regs.set_ret_int(ret);
 }
 
 /// `std::type_info::name()` of an Itanium-ABI type_info object.
@@ -2390,11 +2485,7 @@ pub fn s_cxa_guard_abort(env: &mut Environment, regs: &mut Regs) {
     finish_initializer(env, regs.arg_int(0));
 }
 
-pub fn s_cxa_allocate_exception(_env: &mut Environment, regs: &mut Regs) {
-    let size = regs.arg_int(0).max(64) + 128;
-    let ptr = guest_malloc(size).to_bits();
-    regs.set_ret_int(if ptr != 0 { ptr + 128 } else { 0 });
-}
+
 
 // ---------------------------------------------------------------------------
 // Darwin ARM64 `libc++` `std::__1::basic_string<char>` (`_LIBCPP_ABI_ALTERNATE_STRING_LAYOUT`)
@@ -6376,15 +6467,16 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
         ("__cxa_thread_atexit_impl", s_cxa_thread_atexit),
         ("__cxa_finalize", s_cxa_finalize),
         ("__cxa_allocate_exception", s_cxa_allocate_exception),
-        ("__cxa_free_exception", s_pthread_ok),
+        ("__cxa_free_exception", s_cxa_free_exception),
         ("_ZNSt13exception_ptrC1ERKS_", s_exception_ptr_copy),
         ("_ZNSt13exception_ptraSERKS_", s_exception_ptr_copy),
         ("_ZNSt13exception_ptrD1Ev", s_pthread_ok),
         ("_ZNSt3__114__shared_countD2Ev", s_pthread_ok),
         ("_ZSt17current_exceptionv", s_current_exception),
         ("__cxa_throw", s_cxa_throw),
-        ("__cxa_begin_catch", s_swift_retain),
-        ("__cxa_end_catch", s_pthread_ok),
+        ("__cxa_begin_catch", s_cxa_begin_catch),
+        ("__cxa_end_catch", s_cxa_end_catch),
+        ("__cxa_get_exception_ptr", s_cxa_get_exception_ptr),
         ("__cxa_pure_virtual", s_pthread_ok),
         ("_Znwm", s_cpp_new),
         ("_Znam", s_cpp_new),
@@ -6410,7 +6502,7 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
         ("_ZdlPvm", s_cpp_delete),
         ("_ZdaPvm", s_cpp_delete),
         ("_Unwind_Resume", s_pthread_ok),
-        ("__gxx_personality_v0", s_pthread_ok),
+        ("__gxx_personality_v0", s_gxx_personality_v0),
         // Darwin libc++ std::__1::basic_string<char>
         (
             "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE9__grow_byEmmmmmm",
@@ -6911,15 +7003,11 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
         ("_ZNSt3__121recursive_timed_mutex8try_lockEv", s_pthread_main_np),
         ("_ZNSt3__121recursive_timed_mutexD1Ev", s_pthread_ok),
         ("_ZNSt3__121recursive_timed_mutexD2Ev", s_pthread_ok),
-        ("_ZNSt3__118condition_variable4waitERNS_11unique_lockINS_5mutexEEE", s_pthread_ok),
-        (
-            "_ZNSt3__118condition_variable15__do_timed_waitERNS_11unique_lockINS_5mutexEEENS_6chrono10time_pointINS5_12system_clockENS5_8durationIxNS_5ratioILl1ELl1000000000EEEEEEE",
-            s_pthread_ok,
-        ),
-        ("_ZNSt3__118condition_variable10notify_oneEv", s_pthread_ok),
-        ("_ZNSt3__118condition_variable10notify_allEv", s_pthread_ok),
-        ("_ZNSt3__118condition_variableD1Ev", s_pthread_ok),
-        ("_ZNSt3__118condition_variableD2Ev", s_pthread_ok),
+        // std::condition_variable is intentionally NOT stubbed here:
+        // `pthread_native::register` installs the real wait/notify/dtor
+        // hooks (lost wakeups from no-op notifies are the "game hangs
+        // forever" bug class), and duplicate no-op entries could shadow
+        // them depending on registration order.
         (
             "_ZNSt3__125notify_all_at_thread_exitERNS_18condition_variableENS_11unique_lockINS_5mutexEEE",
             s_pthread_ok,
@@ -7226,7 +7314,7 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
         ("__cxa_bad_cast", s_pthread_ok),
         ("__cxa_bad_typeid", s_pthread_ok),
         ("__cxa_throw_bad_array_new_length", s_cxa_throw),
-        ("__cxa_rethrow", s_pthread_ok),
+        ("__cxa_rethrow", s_cxa_rethrow),
         ("__cxa_current_exception_type", s_pthread_ok),
         ("__dynamic_cast", s_swift_retain),
         // Swift runtime boundary

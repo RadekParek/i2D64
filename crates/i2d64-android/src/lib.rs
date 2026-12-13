@@ -81,8 +81,91 @@ fn ensure_logger() {
 /// process, which is killed when the player returns to the library, so
 /// without a file the ring buffer dies with it and the Logs tab shows
 /// nothing at all after a black screen.
+/// Fresh per-session log file. A single shared `last-session.log` was
+/// truncated at every launch, so a crash followed by a relaunch destroyed
+/// exactly the evidence we needed; timestamped files survive forever
+/// (pruned to a bounded history).
 fn session_log_path(sandbox_root: &std::path::Path) -> std::path::PathBuf {
-    sandbox_root.join("logs").join("last-session.log")
+    sandbox_root
+        .join("logs")
+        .join(format!("session-{}.log", i2d64_log::timestamp_stamp()))
+}
+
+/// Newest crash evidence: the live `crash.log` or the most recent rotated
+/// `crash-*.log` from earlier sessions.
+fn newest_crash_log(dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    let live = dir.join("crash.log");
+    if std::fs::metadata(&live).map(|m| m.len() > 0).unwrap_or(false) {
+        return Some(live);
+    }
+    let rd = std::fs::read_dir(dir).ok()?;
+    let mut best: Option<(std::time::SystemTime, std::path::PathBuf)> = None;
+    for entry in rd.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !(name.starts_with("crash-") && name.ends_with(".log")) {
+            continue;
+        }
+        let modified = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .unwrap_or(std::time::UNIX_EPOCH);
+        if best.as_ref().is_none_or(|(t, _)| modified > *t) {
+            best = Some((modified, entry.path()));
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+/// Newest session-*.log in the logs dir (also how a different process
+/// finds the game process's log), with `last-session.log` as legacy
+/// fallback.
+fn newest_session_log(dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    let rd = std::fs::read_dir(dir).ok()?;
+    let mut best: Option<(std::time::SystemTime, std::path::PathBuf)> = None;
+    for entry in rd.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let ok = (name.starts_with("session-") && name.ends_with(".log"))
+            || name == "last-session.log";
+        if !ok {
+            continue;
+        }
+        let modified = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .unwrap_or(std::time::UNIX_EPOCH);
+        if best.as_ref().is_none_or(|(t, _)| modified > *t) {
+            best = Some((modified, path));
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+/// Keep the newest `keep` per-session logs.
+fn prune_session_logs(dir: &std::path::Path, keep: usize) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let mut old: Vec<(std::time::SystemTime, std::path::PathBuf)> = rd
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with("session-") && name.ends_with(".log") {
+                e.metadata()
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .map(|t| (t, e.path()))
+            } else {
+                None
+            }
+        })
+        .collect();
+    old.sort_by(|a, b| a.0.cmp(&b.0));
+    while old.len() > keep {
+        let (_, oldest) = old.remove(0);
+        let _ = std::fs::remove_file(oldest);
+    }
 }
 
 static SESSION_SANDBOX_ROOT: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
@@ -94,22 +177,23 @@ fn remember_session_root(root: &std::path::Path) {
 }
 
 fn last_session_log_path() -> Option<std::path::PathBuf> {
-    SESSION_SANDBOX_ROOT
+    let root = SESSION_SANDBOX_ROOT
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .clone()
-        .map(|root| session_log_path(&root))
+        .clone()?;
+    newest_session_log(&root.join("logs"))
 }
 
 /// Tail of the previous session's log file, used when the in-memory ring
 /// is empty because the `:game` process has already been killed.
 fn read_session_log_file(limit: usize) -> Option<String> {
     let path = last_session_log_path()?;
-    // A hard death leaves crash.log behind; surface it first so the Logs
-    // tab shows why the game process disappeared.
+    // A hard death leaves crash.log behind (or its rotated predecessor);
+    // surface it first so the Logs tab shows why the game process
+    // disappeared.
     let crash = path
         .parent()
-        .map(|d| d.join("crash.log"))
+        .and_then(|d| newest_crash_log(d))
         .and_then(|p| std::fs::read_to_string(p).ok())
         .map(|t| {
             let lines: Vec<&str> = t.lines().collect();
@@ -1443,6 +1527,7 @@ fn run_game_session(
     let log_path = session_log_path(&sandbox_root);
     if let Some(parent) = log_path.parent() {
         let _ = std::fs::create_dir_all(parent);
+        prune_session_logs(parent, 8);
     }
     apply_logger(&settings, Some(log_path.clone()));
     // Crash persistence: if the game process dies hard (guest code faults),

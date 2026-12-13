@@ -1000,6 +1000,52 @@ pub fn dump_crash_snapshot(header: &str) {
 /// behind in `crash_path` before the process dies. The file is created and
 /// held open here so the handler never depends on the allocator being
 /// healthy. Idempotent.
+/// Local-time YYYYMMDD-HHMMSS stamp (no external date crate).
+pub fn timestamp_stamp() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    // Convert to UTC civil date (Hinnant's algorithm) - good enough for
+    // file naming and consistent across devices.
+    let days = secs / 86_400;
+    let rem = secs % 86_400;
+    let (hh, mm, ss) = (rem / 3600, (rem % 3600) / 60, rem % 60);
+    let z = days + 719_468;
+    let era = z / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + if m <= 2 { 1 } else { 0 };
+    format!("{y:04}{m:02}{d:02}-{hh:02}{mm:02}{ss:02}")
+}
+
+/// Rotate `crash-*.log` history: keep the newest `keep` files.
+pub fn prune_crash_history(dir: &std::path::Path, keep: usize) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let mut old: Vec<std::path::PathBuf> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("crash-") && n.ends_with(".log"))
+        })
+        .collect();
+    old.sort();
+    while old.len() > keep {
+        if let Some(oldest) = old.first().cloned() {
+            let _ = std::fs::remove_file(&oldest);
+            old.remove(0);
+        } else {
+            break;
+        }
+    }
+}
+
 pub fn install_crash_handlers(crash_path: &std::path::Path) {
     if CRASH_FD.load(std::sync::atomic::Ordering::Relaxed) >= 0 {
         return;
@@ -1007,7 +1053,23 @@ pub fn install_crash_handlers(crash_path: &std::path::Path) {
     if let Some(parent) = crash_path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    match std::fs::File::create(crash_path) {
+    // A non-empty crash.log is PREVIOUS crash evidence - rotate it aside
+    // instead of truncating. `File::create` used to silently destroy the
+    // last crash on the next launch ("when the game crashes nothing is
+    // saved"), because the very first thing a relaunch did was wipe it.
+    if std::fs::metadata(crash_path).map(|m| m.len() > 0).unwrap_or(false) {
+        if let Some(dir) = crash_path.parent() {
+            let rotated = dir.join(format!("crash-{}.log", timestamp_stamp()));
+            let _ = std::fs::rename(crash_path, &rotated);
+            prune_crash_history(dir, 5);
+        }
+    }
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .append(true)
+        .open(crash_path)
+    {
         Ok(f) => {
             use std::os::unix::io::AsRawFd;
             let fd = f.as_raw_fd();
