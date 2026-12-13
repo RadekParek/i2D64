@@ -1913,6 +1913,15 @@ pub extern "system" fn Java_org_i2d64_NativeBridge_nativeGetLogs(
         out.push_str(&calls.join("\n"));
         out.push('\n');
     }
+    let objc_sends: Vec<String> = i2d64_log::recent_objc_sends()
+        .into_iter()
+        .map(|(c, sel)| format!("[{c} {sel}]"))
+        .collect();
+    if !objc_sends.is_empty() {
+        out.push_str("\n== LAST OBJC SENDS ==\n");
+        out.push_str(&objc_sends.join(" -> "));
+        out.push('\n');
+    }
     to_jstring(&mut env, &out)
 }
 

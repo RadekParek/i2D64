@@ -1998,12 +1998,22 @@ pub fn s_NSSelectorFromString(env: &mut Environment, regs: &mut Regs) {
 pub fn s_objc_msgSend(env: &mut Environment, regs: &mut Regs) {
     let receiver = regs.x[0];
     let mut sel_ptr = regs.x[1];
-    let stub_sel = env.current_dispatch_symbol().and_then(|sym| {
+    // The stub form carries the selector in its name ("objc_msgSend$…").
+    // Copy the suffix through a stack buffer: the old per-call String
+    // clone showed up hot at Minecraft-class msgSend rates.
+    let mut stub_sel_buf = [0u8; 96];
+    let mut stub_sel_len = 0usize;
+    if let Some(sym) = env.current_dispatch_symbol() {
         let clean = sym.strip_prefix('_').unwrap_or(sym);
-        clean.strip_prefix("objc_msgSend$").map(str::to_string)
-    });
-    if let Some(sel_str) = stub_sel {
-        sel_ptr = crate::state(env).objc.intern_sel(&sel_str);
+        if let Some(rest) = clean.strip_prefix("objc_msgSend$") {
+            let take = rest.len().min(stub_sel_buf.len());
+            stub_sel_buf[..take].copy_from_slice(&rest.as_bytes()[..take]);
+            stub_sel_len = take;
+        }
+    }
+    if stub_sel_len > 0 {
+        let sel_str = std::str::from_utf8(&stub_sel_buf[..stub_sel_len]).unwrap_or("");
+        sel_ptr = crate::state(env).objc.intern_sel(sel_str);
         regs.x[1] = sel_ptr;
     }
     if receiver == 0 {

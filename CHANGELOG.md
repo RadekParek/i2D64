@@ -1,5 +1,30 @@
 # Changelog
 
+## 2026-12-13 — Round 43: GD present-path root cause + call-context capture + first safe speed cuts
+
+- **Frozen-frame root cause (GD 12k-fps splash)**: guest GL renders into the
+  software DisplayBuffer, but EAGL present preferred the native ANGLE
+  framebuffer — when that publish failed (incomplete FBO), present returned
+  failure and **skipped the software publish**, freezing the last displayed
+  frame while the game loop kept running. Present now falls back to the
+  software DisplayBuffer publish (and reports success), so a game that
+  renders through the rasterizer always reaches the screen.
+- **At-call string capture**: the crash ring now snapshots the first 32
+  bytes behind x0 when each call is recorded. Crash-time decoding happens
+  after the caller's buffers are freed/reused, which is why ABSW2's
+  failing JSON document was unreadable in past reports — the next crash
+  report will show the text as it was at call time.
+- **Last-ObjC-sends ring in every export** (trace exports append it; the
+  r42 one only existed on one exit path) — the next logs localize what a
+  silent Unity stall was messaging.
+- **Speed, very conservatively**: removed the per-call String clone in the
+  traced-call path (flood-coalesced calls now allocate nothing), removed
+  the per-msgSend String clone for stub-carried selectors (stack copy),
+  and skipped the objc-sends ring lock entirely on untraced runs. ObjC
+  method caching and all locking/threading semantics remain exactly as
+  before by design.
+- mac pin: cmake 4.3.3.
+
 ## 2026-12-14 — Round 42: NSLogv (Unity), present backstop for self-rendered frames, string decode fix
 
 ### Fixed

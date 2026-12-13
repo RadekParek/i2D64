@@ -1787,13 +1787,14 @@ fn hm_eaglcontext_storage(_env: &mut Environment, regs: &mut Regs, _recv: GuestU
 
 fn hm_eaglcontext_present(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
     let graphics = &mut crate::state(env).graphics;
+    // Native (ANGLE) present when the game renders into the native GL
+    // pipeline. When it doesn't - or the native drawable cannot be read
+    // (the game's GL calls go through the software rasterizer, whose
+    // pixels live in the display buffer) - fall through to the software
+    // present instead of returning failure and freezing the screen.
     #[cfg(target_os = "android")]
     let native_frame = if let Some(context) = graphics.android_gles.get_mut(&_recv) {
-        if graphics.current_eagl_ctx != _recv || !context.publish(regs.x[2] as u32) {
-            regs.set_ret_int(0);
-            return;
-        }
-        true
+        graphics.current_eagl_ctx == _recv && context.publish(regs.x[2] as u32)
     } else {
         false
     };
