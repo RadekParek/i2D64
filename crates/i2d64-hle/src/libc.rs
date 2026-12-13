@@ -1102,10 +1102,28 @@ fn s_strncmp(_env: &mut Environment, regs: &mut Regs) {
 unsafe fn cstr_cmp_mem(a: GuestUSize, b: GuestUSize, n: usize) -> i32 {
     let a_ok = i2d64_core::mem::is_valid_guest_ptr(a);
     let b_ok = i2d64_core::mem::is_valid_guest_ptr(b);
+    let limit = n.min(i2d64_core::mem::MAX_C_STRING);
     let mut i = 0usize;
     loop {
-        if i >= n || i >= i2d64_core::mem::MAX_C_STRING {
+        if i >= limit {
             return 0;
+        }
+        // Word-at-a-time skip: equal words without a NUL byte cannot change
+        // the answer. Only taken when both sides stay inside the current
+        // 4 KiB page, so an 8-byte read can never cross into unmapped guest
+        // memory. A differing or NUL-bearing word falls through to the
+        // byte-wise tail, which keeps libc's exact first-difference answer.
+        if a_ok && b_ok && limit - i >= 8 {
+            let room_a = 4096 - (((a + i as u64) & 4095) as usize);
+            let room_b = 4096 - (((b + i as u64) & 4095) as usize);
+            if room_a >= 8 && room_b >= 8 {
+                let xa = unsafe { std::ptr::read_unaligned((a + i as u64) as *const u64) };
+                let xb = unsafe { std::ptr::read_unaligned((b + i as u64) as *const u64) };
+                if xa == xb && !contains_nul(xa) {
+                    i += 8;
+                    continue;
+                }
+            }
         }
         let x = if a_ok {
             unsafe { *((a + i as u64) as *const u8) }
@@ -1127,6 +1145,43 @@ unsafe fn cstr_cmp_mem(a: GuestUSize, b: GuestUSize, n: usize) -> i32 {
     }
 }
 
+/// True when any byte of `word` is zero (the classic bit trick).
+#[inline]
+fn contains_nul(word: u64) -> bool {
+    word.wrapping_sub(0x0101_0101_0101_0101) & !word & 0x8080_8080_8080_8080 != 0
+}
+
+/// `strcasecmp` over guest memory, byte-wise and allocation-free.
+///
+/// The old body read both arguments into `String`s, lowercased each one into
+/// a fresh allocation and compared the copies: four heap allocations per
+/// call on a path the load profile lists thousands of times per second.
+unsafe fn cstr_casecmp_mem(a: GuestUSize, b: GuestUSize, n: usize) -> i32 {
+    let a_ok = i2d64_core::mem::is_valid_guest_ptr(a);
+    let b_ok = i2d64_core::mem::is_valid_guest_ptr(b);
+    let limit = n.min(i2d64_core::mem::MAX_C_STRING);
+    for i in 0..limit {
+        let x = if a_ok {
+            unsafe { *((a + i as u64) as *const u8) }
+        } else {
+            0
+        };
+        let y = if b_ok {
+            unsafe { *((b + i as u64) as *const u8) }
+        } else {
+            0
+        };
+        let (lx, ly) = (x.to_ascii_lowercase(), y.to_ascii_lowercase());
+        if lx != ly {
+            return lx as i32 - ly as i32;
+        }
+        if x == 0 {
+            return 0;
+        }
+    }
+    0
+}
+
 fn c_str_cmp(a: &[u8], b: &[u8]) -> i32 {
     for i in 0..a.len().max(b.len()) {
         let (x, y) = (
@@ -1144,13 +1199,8 @@ fn c_str_cmp(a: &[u8], b: &[u8]) -> i32 {
 }
 
 fn s_strcasecmp(_env: &mut Environment, regs: &mut Regs) {
-    let a = read_cstr_arg(regs, 0)
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    let b = read_cstr_arg(regs, 1)
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    regs.set_ret_i32(c_str_cmp(a.as_bytes(), b.as_bytes()));
+    let (a, b) = (regs.arg_int(0), regs.arg_int(1));
+    regs.set_ret_i32(unsafe { cstr_casecmp_mem(a, b, usize::MAX) });
 }
 
 fn s_strchr(_env: &mut Environment, regs: &mut Regs) {
