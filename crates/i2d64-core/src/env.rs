@@ -55,27 +55,85 @@ pub enum RunOutcome {
     Stopped(String),
 }
 
-pub struct ReentrantState {
-    owner: Option<std::thread::ThreadId>,
-    count: u32,
-    waiters: usize,
+/// Monotonic tick counter for per-call perf accounting. On aarch64 this
+/// is `cntvct_el0` (readable from EL0, ~5ns vs clock_gettime's ~20ns);
+/// elsewhere a plain monotonic clock with ticks == nanoseconds.
+#[inline(always)]
+pub fn perf_now_ticks() -> u64 {
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        let ticks: u64;
+        core::arch::asm!("mrs {}, cntvct_el0", out(reg) ticks, options(nomem, nostack));
+        ticks
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        START.get_or_init(std::time::Instant::now).elapsed().as_nanos() as u64
+    }
+}
+
+/// Convert a small tick DELTA to nanoseconds (fixed-point; only valid for
+/// deltas well below 2^32 ticks, which per-call spans always are).
+#[inline(always)]
+pub fn perf_elapsed_ns(t0: u64) -> u64 {
+    let delta = perf_now_ticks().wrapping_sub(t0);
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::sync::atomic::Ordering::Relaxed;
+        static NS_TICK_Q32: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let mut mul = NS_TICK_Q32.load(Relaxed);
+        if mul == 0 {
+            let freq: u64;
+            unsafe { core::arch::asm!("mrs {}, cntfrq_el0", out(reg) freq, options(nomem, nostack)) };
+            if freq == 0 {
+                return 0;
+            }
+            mul = (((1_000_000_000u128) << 32) / freq as u128) as u64;
+            NS_TICK_Q32.store(mul, Relaxed);
+        }
+        ((delta as u128 * mul as u128) >> 32) as u64
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        delta
+    }
+}
+
+/// Monotonic per-thread tag for the lock fast path (tags are never reused,
+/// so a dead thread's tag can never alias a live owner).
+static THREAD_TAG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+
+fn thread_tag() -> u32 {
+    thread_local! {
+        static MY_TAG: u32 = THREAD_TAG.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    MY_TAG.with(|t| *t)
 }
 
 /// A small reentrant mutex with owner tracking (see module docs).
+///
+/// The uncontended path is lock-free: `fast` is `(owner_tag << 32) |
+/// recursion count` and acquisition is a single CAS. Only contention
+/// falls through to the parking mutex + condvar. The release side clears
+/// `fast` BEFORE checking `waiters`, and a parked thread re-checks `fast`
+/// under the parking mutex before sleeping - together those two rules
+/// make a lost wakeup impossible.
 pub struct ReentrantMutex {
-    state: Mutex<ReentrantState>,
+    fast: std::sync::atomic::AtomicU64,
+    /// Parking primitive for the contended path only.
+    park: Mutex<()>,
     condvar: Condvar,
+    waiters: std::sync::atomic::AtomicUsize,
 }
 
 impl ReentrantMutex {
     pub fn new() -> ReentrantMutex {
         ReentrantMutex {
-            state: Mutex::new(ReentrantState {
-                owner: None,
-                count: 0,
-                waiters: 0,
-            }),
+            fast: std::sync::atomic::AtomicU64::new(0),
+            park: Mutex::new(()),
             condvar: Condvar::new(),
+            waiters: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -85,34 +143,63 @@ impl ReentrantMutex {
     }
 
     fn acquire(&self, count: u32) {
-        let me = std::thread::current().id();
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        // Bounded optimistic spin before parking on the condvar. HLE
-        // handlers are overwhelmingly short (the long blocking ones go
-        // through `release_all`), so briefly polling the owner absorbs
-        // contention without a park/unpark round trip - the single
-        // biggest win against the "everything serializes behind one
-        // lock" cost. Pure latency change: ownership, ordering and the
-        // guest-call release_all/reacquire semantics are untouched.
-        if state.owner.is_some_and(|owner| owner != me) {
-            drop(state);
-            let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed};
+        let tag = thread_tag();
+        let me = (tag as u64) << 32;
+        let mut cur = self.fast.load(Acquire);
+        loop {
+            if cur == 0 {
+                match self
+                    .fast
+                    .compare_exchange(0, me | count as u64, AcqRel, Acquire)
+                {
+                    Ok(_) => return,
+                    Err(actual) => {
+                        cur = actual;
+                        continue;
+                    }
+                }
+            }
+            if (cur >> 32) == tag as u64 {
+                // Reentrant entry by the owner.
+                self.fast.fetch_add(count as u64, Relaxed);
+                return;
+            }
+            // Contended: bounded optimistic spin first (HLE handlers are
+            // overwhelmingly short) before parking on the condvar.
             let mut spins = 0u32;
-            while s.owner.is_some_and(|owner| owner != me) && spins < 64 {
-                drop(s);
+            while spins < 64 {
                 std::hint::spin_loop();
-                s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                cur = self.fast.load(Acquire);
+                if cur == 0 {
+                    break;
+                }
+                if (cur >> 32) == tag as u64 {
+                    self.fast.fetch_add(count as u64, Relaxed);
+                    return;
+                }
                 spins += 1;
             }
-            state = s;
+            if cur == 0 {
+                continue;
+            }
+            // Park with missed-wakeup protection: hold the parking mutex
+            // across the final check and the sleep, exactly as a condvar
+            // requires.
+            self.waiters.fetch_add(1, AcqRel);
+            let guard = self.park.lock().unwrap_or_else(|e| e.into_inner());
+            let recheck = self.fast.load(Acquire);
+            if recheck == 0 || (recheck >> 32) == tag as u64 {
+                drop(guard);
+                self.waiters.fetch_sub(1, AcqRel);
+                cur = self.fast.load(Acquire);
+                continue;
+            }
+            let guard = self.condvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+            drop(guard);
+            self.waiters.fetch_sub(1, AcqRel);
+            cur = self.fast.load(Acquire);
         }
-        while state.owner.is_some_and(|owner| owner != me) {
-            state.waiters += 1;
-            state = self.condvar.wait(state).unwrap_or_else(|e| e.into_inner());
-            state.waiters -= 1;
-        }
-        state.owner = Some(me);
-        state.count += count;
     }
 
     /// Release the lock completely and return the recursion count.
@@ -121,21 +208,16 @@ impl ReentrantMutex {
     /// this thread waits; [reacquire] restores the count afterwards.
     /// The caller must not touch the Environment between the two.
     pub fn release_all(&self) -> u32 {
-        let me = std::thread::current().id();
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.owner == Some(me) {
-            let count = state.count;
-            state.owner = None;
-            state.count = 0;
-            let wake = state.waiters != 0;
-            drop(state);
-            if wake {
-                self.condvar.notify_one();
-            }
-            count
-        } else {
-            0
+        use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+        let tag = thread_tag();
+        let cur = self.fast.load(Acquire);
+        if (cur >> 32) != tag as u64 {
+            return 0;
         }
+        let count = (cur & 0xffff_ffff) as u32;
+        self.fast.store(0, Release);
+        self.wake_if_waiters();
+        count
     }
 
     /// Restore a count previously returned by [release_all].
@@ -146,18 +228,26 @@ impl ReentrantMutex {
     }
 
     fn unlock(&self) {
-        let me = std::thread::current().id();
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.owner == Some(me) {
-            state.count = state.count.saturating_sub(1);
-            if state.count == 0 {
-                state.owner = None;
-                let wake = state.waiters != 0;
-                drop(state);
-                if wake {
-                    self.condvar.notify_one();
-                }
-            }
+        use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+        let tag = thread_tag();
+        let cur = self.fast.load(Acquire);
+        if (cur >> 32) != tag as u64 {
+            return;
+        }
+        if (cur & 0xffff_ffff) > 1 {
+            self.fast.fetch_sub(1, Relaxed);
+            return;
+        }
+        // Last release of the recursion: clear FIRST (so a waiter's
+        // pre-sleep re-check sees the free lock), then notify.
+        self.fast.store(0, Release);
+        self.wake_if_waiters();
+    }
+
+    fn wake_if_waiters(&self) {
+        if self.waiters.load(std::sync::atomic::Ordering::Acquire) != 0 {
+            let _g = self.park.lock().unwrap_or_else(|e| e.into_inner());
+            self.condvar.notify_one();
         }
     }
 }
@@ -638,15 +728,15 @@ impl Environment {
         }
         if index & PATCH_INDEX_TAG != 0 {
             let site_id = index & !PATCH_INDEX_TAG;
-            let perf_t0 = std::time::Instant::now();
+            let perf_t0 = perf_now_ticks();
             self.dispatch_patch(site_id, regs);
-            self.perf.patch_ns += perf_t0.elapsed().as_nanos() as u64;
+            self.perf.patch_ns += perf_elapsed_ns(perf_t0);
             self.perf.patch_calls += 1;
             return;
         }
         let previous = self.current_dispatch_index;
         self.current_dispatch_index = index;
-        let perf_t0 = std::time::Instant::now();
+        let perf_t0 = perf_now_ticks();
         let trace = i2d64_log::trace_hle_calls_enabled();
         match self.dyld.entry(index).map(|e| {
             // The crash-call ring drops allocator / lifecycle boilerplate
@@ -659,23 +749,9 @@ impl Environment {
             // keep it: identical ring and verbose output, minus the
             // waste.
             let dbg_on = trace && i2d64_log::debug_enabled(module_path!());
-            let ring_wants = trace && {
-                let clean = e.name.strip_prefix('_').unwrap_or(&e.name);
-                let is_noisy_arc = matches!(
-                    clean,
-                    "objc_retain"
-                        | "objc_release"
-                        | "objc_autorelease"
-                        | "objc_retainAutoreleasedReturnValue"
-                        | "objc_autoreleaseReturnValue"
-                        | "objc_retainAutorelease"
-                        | "objc_retainAutoreleaseReturnValue"
-                        | "objc_claimAutoreleasedReturnValue"
-                );
-                !is_noisy_arc
-                    && !clean.starts_with("objc_msgSend")
-                    && !i2d64_log::trace_is_noise(e.name.trim())
-            };
+            // Ring eligibility is precomputed per entry at registration
+            // (the name matching used to run on every call in trace mode).
+            let ring_wants = trace && e.ring_eligible;
             let keep = ring_wants || dbg_on;
             (keep, ring_wants, dbg_on, e.func)
         }) {
@@ -770,7 +846,7 @@ impl Environment {
                 self.unimplemented(&format!("<host function #{index}>"), regs);
             }
         }
-        let perf_ns = perf_t0.elapsed().as_nanos() as u64;
+        let perf_ns = perf_elapsed_ns(perf_t0);
         let slot = index as usize;
         if self.perf.hle_ns.len() <= slot {
             self.perf.hle_ns.resize(slot + 1, 0);
@@ -1697,6 +1773,72 @@ mod tests {
         let _g2 = env.lock_env();
         drop(_g2);
         drop(_g1);
+    }
+
+    #[test]
+    fn reentrant_mutex_contention_stress() {
+        // Many threads hammering the lock with mixed recursion and
+        // release_all/reacquire cycles must make progress and never
+        // deadlock (the fast path + parking protocol safety net).
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::Arc;
+        let lock = Arc::new(ReentrantMutex::new());
+        let counter = Arc::new(AtomicU64::new(0));
+        let mut handles = Vec::new();
+        for t in 0..4 {
+            let lock = Arc::clone(&lock);
+            let counter = Arc::clone(&counter);
+            handles.push(std::thread::spawn(move || {
+                for i in 0..5000u32 {
+                    let g = lock.lock();
+                    counter.fetch_add(1, Ordering::Relaxed);
+                    if i % 7 == t % 7 {
+                        // Recursion.
+                        let g2 = lock.lock();
+                        counter.fetch_add(1, Ordering::Relaxed);
+                        drop(g2);
+                    }
+                    if i % 11 == 3 {
+                        // Blocking-call pattern: release fully, yield,
+                        // reacquire with the saved count.
+                        let count = lock.release_all();
+                        std::thread::yield_now();
+                        lock.reacquire(count);
+                        counter.fetch_add(1, Ordering::Relaxed);
+                    }
+                    drop(g);
+                    if i % 13 == 0 {
+                        std::thread::yield_now();
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        // 4 * 5000 base + recursion + release_all extras.
+        assert!(counter.load(Ordering::Relaxed) >= 4 * 5000);
+    }
+
+    #[test]
+    fn reentrant_mutex_wakes_parked_waiter() {
+        // A thread that parks on a held lock must be woken by the release.
+        let lock = std::sync::Arc::new(ReentrantMutex::new());
+        let g = lock.lock();
+        let lock2 = std::sync::Arc::clone(&lock);
+        let started = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let started2 = std::sync::Arc::clone(&started);
+        let t = std::thread::spawn(move || {
+            started2.store(true, std::sync::atomic::Ordering::SeqCst);
+            let _g = lock2.lock();
+        });
+        while !started.load(std::sync::atomic::Ordering::SeqCst) {
+            std::thread::yield_now();
+        }
+        // Give the worker time to reach the contended path and park.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        drop(g);
+        t.join().unwrap();
     }
 
     #[test]

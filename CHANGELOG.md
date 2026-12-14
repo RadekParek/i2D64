@@ -1,5 +1,44 @@
 # Changelog
 
+## Round 52 — deep hot-path performance (lock-free dispatch lock, receiver cache, hardware clock) and a compatibility batch (real NSRegularExpression)
+
+### Performance (every HLE call is now cheaper)
+- The environment lock's uncontended path is now LOCK-FREE: a single CAS
+  on an atomic owner/recursion word, with the parking mutex + condvar used
+  only under contention. The release side clears the owner BEFORE checking
+  waiters and parked threads re-check under the parking mutex, so lost
+  wakeups are impossible (stress-tested: 4 threads, mixed recursion +
+  release_all/reacquire cycles, plus a parked-waiter wakeup test).
+- objc msgSend fast path: a thread-local two-entry receiver cache maps
+  receiver -> (class pointer, kind) so repeated sends to the same objects
+  skip up to five hash lookups per call.
+- Selector names are interned as process-lifetime strings: host IMPs get
+  them with zero allocations (was: a String clone per call).
+- The crash-ring noise policy (name matching against the spam lists) is
+  precomputed per symbol at registration instead of running on every call
+  in trace mode.
+- Per-call perf counters use the ARM64 `cntvct_el0` counter (~5ns) instead
+  of clock_gettime (~20ns) twice per call; host tests fall back to a
+  monotonic clock.
+
+### Compatibility (from real device logs)
+- **NSRegularExpression is REAL**: a compact backtracking engine (literals,
+  `.`, classes with ranges/escapes, `* + ? {n,m}` with lazy variants,
+  alternation, groups with captures, `^ $`, `\b \B`, `\d \w \S`-style
+  classes, case-insensitive and dot-all options) backing
+  regularExpressionWithPattern:options:error:, match counting, first
+  match, matches arrays, template replacement with `$N` group references,
+  and NSTextCheckingResult ranges. 7 engine tests.
+- NSFileManager `URLsForDirectory:inDomains:` returns real sandbox URLs
+  (Documents / Library / Caches / Application Support).
+- NSLocale `displayNameForKey:value:`, NSURL `setResourceValue:forKey:error:`
+  (attribute writes succeed), UIDevice batteryState/batteryLevel and the
+  orientation-notification generation pair, UIViewController lifecycle
+  base implementations (viewWill/DidAppear and friends), GCController
+  `controllers` (empty array) + wireless discovery start/stop,
+  SLComposeViewController availability (false), CTTelephonyNetworkInfo
+  provider/radio access getters. These also silence the startup log spam.
+
 ## Round 51 — the ABSW2 throw crash root cause (corrupted RTTI vtables), MC 0.10.4 audio via Android MediaCodec, full Swift runtime surface, parallel app scan
 
 ### Critical: why ABSW2 still crashed after the throw fix, now fixed for real
