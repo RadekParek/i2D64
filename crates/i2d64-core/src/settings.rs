@@ -435,7 +435,7 @@ impl Default for Settings {
             network_enabled: false,
             log_level: "info".to_string(),
             debug_modules: Vec::new(),
-            trace_hle_calls: true,
+            trace_hle_calls: false,
             trace_transitions: false,
             verbose_log: false,
             unimplemented_behavior: UnimplementedBehavior::StopWithReport,
