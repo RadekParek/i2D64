@@ -103,7 +103,7 @@ impl CallRec {
 }
 /// How many log lines a crash report includes at most.
 pub const CRASH_LOG_LINES: usize = 200;
-const DEFAULT_TRACE_HLE_CALLS: bool = true;
+const DEFAULT_TRACE_HLE_CALLS: bool = false;
 
 /// Verbosity of a log line. Ordering is by importance.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]

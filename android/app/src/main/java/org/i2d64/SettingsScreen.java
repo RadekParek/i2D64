@@ -161,7 +161,7 @@ public final class SettingsScreen {
         String logging = prefs.getString("log_mode", "");
         if (logging == null || logging.isEmpty()) {
             // Migrate the old trace/verbose switches.
-            boolean trace = prefs.getBoolean("trace_hle", true);
+            boolean trace = prefs.getBoolean("trace_hle", false);
             boolean verbose = prefs.getBoolean("verbose_log", false);
             logging = verbose ? "verbose" : (trace ? "on" : "off");
         }
