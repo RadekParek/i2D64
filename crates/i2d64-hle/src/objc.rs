@@ -574,6 +574,46 @@ impl ObjCState {
         imp
     }
 
+    /// Cache-only half of [Self::lookup_method_cached]: `Some(hit)` when the
+    /// inline pair or the memo already answers `(class_ptr, sel_ptr,
+    /// is_class_method)`, `None` on a miss. No strings are built - the
+    /// msgSend fast path uses this before any selector/class resolution.
+    pub fn lookup_method_keys(
+        &mut self,
+        class_ptr: GuestUSize,
+        sel_ptr: GuestUSize,
+        is_class_method: bool,
+    ) -> Option<Option<MethodImp>> {
+        if class_ptr < 0x10000 {
+            return None;
+        }
+        let gen = self.method_gen;
+        let inline_hit = INLINE_A.with(|a| {
+            let ea = a.get();
+            if ea.matches(class_ptr, sel_ptr, is_class_method, gen) {
+                return Some(ea.imp);
+            }
+            INLINE_B.with(|b| {
+                let eb = b.get();
+                if eb.matches(class_ptr, sel_ptr, is_class_method, gen) {
+                    return Some(eb.imp);
+                }
+                None
+            })
+        });
+        if let Some(hit) = inline_hit {
+            return Some(hit);
+        }
+        if self.imp_cache_gen == self.method_gen {
+            let key = (class_ptr, sel_ptr, is_class_method);
+            if let Some(&hit) = self.imp_cache.get(&key) {
+                self.inline_store(class_ptr, sel_ptr, is_class_method, gen, hit);
+                return Some(hit);
+            }
+        }
+        None
+    }
+
     /// Rotate the inline pair (B ages out, A is the newest).
     fn inline_store(
         &self,
@@ -2208,6 +2248,43 @@ pub fn s_objc_msgSend(env: &mut Environment, regs: &mut Regs) {
         return;
     }
 
+    // Zero-allocation fast path: the method caches answer from raw keys.
+    // Only a host IMP pays for the selector name; guest IMPs call straight
+    // through. Cached "method not found" falls through so the KVC /
+    // property-accessor fallbacks below still run.
+    if let Some((cp, is_cls, initialized)) = fast_dispatch_key(env, receiver) {
+        if initialized {
+            match crate::state(env).objc.lookup_method_keys(cp, sel_ptr, is_cls) {
+                Some(Some(MethodImp::Guest(addr))) => {
+                    let depth = crate::state(env)
+                        .objc
+                        .active_guest_dispatches
+                        .iter()
+                        .filter(|&&(r, a)| r == receiver && a == addr)
+                        .count();
+                    if depth >= 6 {
+                        let init = crate::state(env).objc.sel_name(sel_ptr).starts_with("init");
+                        regs.x[0] = if init { receiver } else { 0 };
+                        return;
+                    }
+                    crate::state(env)
+                        .objc
+                        .active_guest_dispatches
+                        .push((receiver, addr));
+                    let stack_top = env.threads.current_stack_top();
+                    let _ = abi::call_guest_function(env, addr, regs, &[], stack_top);
+                    crate::state(env).objc.active_guest_dispatches.pop();
+                    return;
+                }
+                Some(Some(MethodImp::Host(func))) => {
+                    let sel_name = crate::state(env).objc.sel_name(sel_ptr);
+                    func(env, regs, receiver, &sel_name);
+                    return;
+                }
+                _ => {}
+            }
+        }
+    }
     let sel_name = crate::state(env).objc.sel_name(sel_ptr);
     let (class_name, is_class_method) = resolve_receiver_class(env, receiver);
 
@@ -2340,6 +2417,55 @@ pub fn s_objc_msgSendSuper2(env: &mut Environment, regs: &mut Regs) {
         is_meta || recv_is_class,
         parent_ptr,
     );
+}
+
+/// Allocation-free class resolution for the msgSend fast path: the memo
+/// key `(class_ptr, is_class_method)` plus whether `+initialize` has run
+/// (the fast path may only dispatch for initialized classes - first
+/// messages must take the full path through [dispatch_method]).
+fn fast_dispatch_key(
+    env: &mut Environment,
+    receiver: GuestUSize,
+) -> Option<(GuestUSize, bool, bool)> {
+    let objc = &crate::state(env).objc;
+    let clean = strip_pac_preserve_scudo(receiver);
+    if let Some((name, _)) = objc
+        .ptr_to_class
+        .get(&receiver)
+        .or_else(|| objc.ptr_to_class.get(&clean))
+    {
+        let cls = objc.classes.get(name)?;
+        return Some((cls.class_ptr, true, objc.initialized_classes.contains(name)));
+    }
+    if let Some(obj) = objc
+        .objects
+        .get(&receiver)
+        .or_else(|| objc.objects.get(&clean))
+    {
+        let cls = objc.classes.get(&obj.class_name)?;
+        return Some((
+            cls.class_ptr,
+            false,
+            objc.initialized_classes.contains(&obj.class_name),
+        ));
+    }
+    let top_byte = receiver >> 56;
+    let untagged = receiver & 0x00ff_ffff_ffff_ffff;
+    if untagged >= 0x10000
+        && untagged < (1u64 << 48)
+        && (top_byte == 0 || top_byte == 0xb4)
+        && (untagged & 0x7) == 0
+    {
+        let raw_isa = unsafe { guest_read_u64(receiver) };
+        let isa = strip_pac_preserve_scudo(raw_isa) & !7;
+        let (name, is_meta) = objc
+            .ptr_to_class
+            .get(&isa)
+            .or_else(|| objc.ptr_to_class.get(&raw_isa))?;
+        let cls = objc.classes.get(name)?;
+        return Some((cls.class_ptr, *is_meta, objc.initialized_classes.contains(name)));
+    }
+    None
 }
 
 fn resolve_receiver_class(env: &mut Environment, receiver: GuestUSize) -> (String, bool) {

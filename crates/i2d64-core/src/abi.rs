@@ -1078,6 +1078,10 @@ i2d64_host_entry_call:
     mov x1, x16
     mov x2, sp
     bl i2d64_dispatch_asm
+    cbz x0, 3f
+    cmp x0, #2
+    b.eq i2d64_tail_forward
+3:
     ldp q6, q7, [sp, #352]
     ldp q4, q5, [sp, #320]
     ldp q2, q3, [sp, #288]
@@ -1102,6 +1106,42 @@ i2d64_host_entry_call:
     ldr x17, [sp, #384]
     mov sp, x17
     ret
+
+    .globl i2d64_tail_forward
+    .type i2d64_tail_forward, %function
+i2d64_tail_forward:
+    // Dispatch returned 2: restore the guest's registers and branch to the
+    // host target as if the guest had called it directly (x0..x2 = tail
+    // args, x30 = the guest's return address). __cxa_throw never returns,
+    // so this frame is abandoned cleanly - no lock or guard remains in it.
+    ldp q6, q7, [sp, #352]
+    ldp q4, q5, [sp, #320]
+    ldp q2, q3, [sp, #288]
+    ldp q0, q1, [sp, #256]
+    ldr x30, [sp, #240]
+    ldr x29, [sp, #232]
+    ldp x27, x28, [sp, #216]
+    ldp x25, x26, [sp, #200]
+    ldp x23, x24, [sp, #184]
+    ldp x21, x22, [sp, #168]
+    ldp x19, x20, [sp, #152]
+    ldr x18, [sp, #144]
+    ldp x14, x15, [sp, #112]
+    ldp x12, x13, [sp, #96]
+    ldp x10, x11, [sp, #80]
+    ldp x8, x9, [sp, #64]
+    ldp x6, x7, [sp, #48]
+    ldp x4, x5, [sp, #32]
+    ldp x2, x3, [sp, #16]
+    adrp x17, I2D64_TAIL_TARGET@PAGE
+    ldr x17, [x17, I2D64_TAIL_TARGET@PAGEOFF]
+    adrp x16, I2D64_TAIL_ARGS@PAGE
+    add x16, x16, I2D64_TAIL_ARGS@PAGEOFF
+    ldp x0, x1, [x16]
+    ldr x2, [x16, #16]
+    ldr x16, [sp, #384]
+    mov sp, x16
+    br x17
 
     .globl i2d64_host_entry_patch
     .type i2d64_host_entry_patch, %function
@@ -1226,6 +1266,22 @@ i2d64_guest_abort:
 #[no_mangle]
 pub static I2D64_HOST_X18: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Tail-forward target set by `dispatch_from_asm` (return code 2): the
+/// trampoline abandons its frame and branches here as if the guest had
+/// called the function directly. Used for noreturn host calls that start
+/// stack unwinding (`__cxa_throw`, `__cxa_rethrow`) - the exception
+/// unwinder must see the guest frames immediately under the throw.
+#[no_mangle]
+pub static I2D64_TAIL_TARGET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// x0..x2 arguments for [I2D64_TAIL_TARGET].
+#[no_mangle]
+pub static I2D64_TAIL_ARGS: [std::sync::atomic::AtomicU64; 3] = [
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+];
+
 /// Saved host `sp` for the innermost active `i2d64_call_guest_asm` frame.
 #[no_mangle]
 pub static I2D64_LAST_HOST_SP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1244,6 +1300,8 @@ core::arch::global_asm!(
     .hidden i2d64_host_entry_patch
     .hidden i2d64_call_guest_asm
     .hidden i2d64_guest_abort
+    .hidden I2D64_TAIL_TARGET
+    .hidden I2D64_TAIL_ARGS
 
 
     .globl i2d64_host_entry_call
@@ -1280,7 +1338,11 @@ i2d64_host_entry_call:
     mov x1, x16
     mov x2, sp
     bl i2d64_dispatch_asm
-    cbnz x0, i2d64_guest_abort
+    cbz x0, 3f
+    cmp x0, #2
+    b.eq i2d64_tail_forward
+    b i2d64_guest_abort
+3:
     ldp q6, q7, [sp, #352]
     ldp q4, q5, [sp, #320]
     ldp q2, q3, [sp, #288]
@@ -1308,6 +1370,45 @@ i2d64_host_entry_call:
     ldr x17, [sp, #384]
     mov sp, x17
     ret
+
+    .globl i2d64_tail_forward
+    .type i2d64_tail_forward, %function
+i2d64_tail_forward:
+    // Dispatch returned 2: restore the guest's registers and branch to the
+    // host target as if the guest had called it directly (x0..x2 = tail
+    // args, x30 = the guest's return address). __cxa_throw never returns,
+    // so this frame is abandoned cleanly - no lock or guard remains in it.
+    ldp q6, q7, [sp, #352]
+    ldp q4, q5, [sp, #320]
+    ldp q2, q3, [sp, #288]
+    ldp q0, q1, [sp, #256]
+    ldr x30, [sp, #240]
+    cbnz x30, 1f
+    ldr x30, [sp, #392]
+1:
+    ldr x29, [sp, #232]
+    ldp x27, x28, [sp, #216]
+    ldp x25, x26, [sp, #200]
+    ldp x23, x24, [sp, #184]
+    ldp x21, x22, [sp, #168]
+    ldp x19, x20, [sp, #152]
+    ldr x18, [sp, #144]
+    ldp x14, x15, [sp, #112]
+    ldp x12, x13, [sp, #96]
+    ldp x10, x11, [sp, #80]
+    ldp x8, x9, [sp, #64]
+    ldp x6, x7, [sp, #48]
+    ldp x4, x5, [sp, #32]
+    ldp x2, x3, [sp, #16]
+    adrp x17, I2D64_TAIL_TARGET
+    ldr x17, [x17, :lo12:I2D64_TAIL_TARGET]
+    adrp x16, I2D64_TAIL_ARGS
+    add x16, x16, :lo12:I2D64_TAIL_ARGS
+    ldp x0, x1, [x16]
+    ldr x2, [x16, #16]
+    ldr x16, [sp, #384]
+    mov sp, x16
+    br x17
 
     .globl i2d64_host_entry_patch
     .type i2d64_host_entry_patch, %function

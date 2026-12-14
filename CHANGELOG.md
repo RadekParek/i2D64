@@ -1,5 +1,40 @@
 # Changelog
 
+## Round 50 — C++ throws reach the game's catch handlers, typed custom resolutions, keyed-archive decoding, dispatch fast path
+
+### Critical: C++ exception throws no longer abort the emulator
+- The throw chain is tail-forwarded: `__cxa_throw` hands the host EH
+  `throw`/`rethrow` pointer back to the trampoline, which restores every
+  guest register and SP and jumps to it - the exception object is raised
+  with the guest's own stack, so the unwinder walks only real guest frames
+  to the game's `catch` landing pads. Angry Birds Star Wars 2's
+  `JSON::ParseError` error path (reachable in the debug-crash build) is
+  handled by the game instead of dying in `std::terminate` on the
+  unwind-table-less Rust dispatch frames.
+- The dispatch frame is fully unwound before the forward (the env lock is
+  released), so handlers that re-enter code are safe.
+
+### Custom render resolution
+- New "Custom resolution (px)" fields under Resolution scale: type any
+  width/height from 160 to 4096; empty fields fall back to the device
+  model's native resolution. The value feeds `base_resolution()` before
+  the scale multiplier.
+
+### GD / Foundation
+- `+[NSKeyedUnarchiver unarchiveObjectWithFile:]` and
+  `unarchiveObjectWithData:` are real: keyed archives (NSKeyedArchiver
+  format) decode object-graph-wise into NSDictionary/NSArray/NSString/
+  NSNumber/NSData/NSDate; plain plists pass through.
+
+### Performance
+- objc dispatch fast path: cached method lookups (class pointer + selector
+  pointer + meta flag) short-circuit before any String allocation - guest
+  IMPs call straight through; only host IMPs resolve the selector name.
+  Unknown selectors keep the KVC/property fallbacks.
+- file-read preview logging is limited to sandbox files (bundle assets no
+  longer pay a metadata stat + hash scan per read-only open) and dedup is
+  O(1).
+
 ## Round 49 — the log now saves and displays, old-game audio decodes in-process, exception runtime ships with the APK
 - **"The log doesnt save" root cause**: the Logs tab runs in the UI process, where the sandbox root was only remembered when a game runs in *that* process - after the game crashed the APK and Android relaunched it, `getLogs()` found neither the ring nor the session file and showed "(no log lines yet)". The session root is now discovered (JNI `rememberSandboxRoot` from `MainActivity`, plus a probe of the standard app-external paths), and `nativeGetLogs` prefers the persisted session file over the fresh process's ring, so the Logs tab shows the crashed session in full - including the `crash.log` header.
 - **Old-game audio (Minecraft 0.10.4 class), inspired by HyperHLE-Reborn's audio_toolbox stack**: new `audio_file` module with real Apple-audio decoding - CAF (`lpcm` 8/16/24/32-bit int + float, `ima4`), AIFF/AIFC (`NONE`/`twos`/`sowt`/`ima4`/`alaw`/`ulaw`), WAVE (PCM, IEEE float, A-law, mu-law, IMA ADPCM blocks) - all decoded to interleaved s16 and pushed through the shared audio ring (no new threads; driven by the existing audio tick). Old engines load sounds through `AudioFile*`/`ExtAudioFile*` and Android's MediaPlayer cannot play CAF/AIFF/IMA4 at all, which is why 1.17 (FMOD, own decoders) worked while 0.10.x stayed silent.

@@ -3665,19 +3665,25 @@ fn s_fopen(env: &mut Environment, regs: &mut Regs) {
     };
     match open_host_file(&host_path, &mode) {
         Ok(file) => {
-            // Diagnostics: preview small read-only files once per path so
-            // crash logs show exactly which config/registry content the
-            // game was parsing (the "Unexpected EOF" class of bugs).
-            if !mode.writable {
-                if let Ok(md) = std::fs::metadata(&host_path) {
-                    if md.len() > 0 && md.len() <= 4096 {
-                        static LOGGED_READS: std::sync::Mutex<Vec<String>> =
-                            std::sync::Mutex::new(Vec::new());
-                        let key = host_path.display().to_string();
-                        let mut logged = LOGGED_READS.lock().unwrap_or_else(|e| e.into_inner());
-                        if logged.len() < 256 && !logged.iter().any(|k| k == &key) {
-                            logged.push(key.clone());
-                            drop(logged);
+            // Diagnostics: preview small read-only state files once per
+            // path so crash logs show exactly which config/registry content
+            // the game was parsing (the "Unexpected EOF" class of bugs).
+            // Sandbox files only: bundle assets are hundreds of files per
+            // load and must not pay a metadata stat + hash scan per open.
+            if !mode.writable && host_path.starts_with(&sandbox) {
+                static LOGGED_READS: std::sync::OnceLock<
+                    std::sync::Mutex<std::collections::HashSet<std::path::PathBuf>>,
+                > = std::sync::OnceLock::new();
+                let first = {
+                    let logged = LOGGED_READS.get_or_init(|| {
+                        std::sync::Mutex::new(std::collections::HashSet::new())
+                    });
+                    let mut logged = logged.lock().unwrap_or_else(|e| e.into_inner());
+                    logged.len() < 256 && logged.insert(host_path.clone())
+                };
+                if first {
+                    if let Ok(md) = std::fs::metadata(&host_path) {
+                        if md.len() > 0 && md.len() <= 4096 {
                             if let Ok(bytes) = std::fs::read(&host_path) {
                                 let preview: String = bytes
                                     .iter()

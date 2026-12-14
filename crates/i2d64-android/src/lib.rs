@@ -2156,6 +2156,8 @@ pub extern "system" fn Java_org_i2d64_NativeBridge_nativeApplySettings(
     graphics_backend: JString,
     software_rendering: jboolean,
     force_composition: jboolean,
+    render_width: jint,
+    render_height: jint,
 ) -> jstring {
     let device_id = from_jstring(&mut env, &device_id);
     let logging = from_jstring(&mut env, &logging);
@@ -2166,6 +2168,10 @@ pub extern "system" fn Java_org_i2d64_NativeBridge_nativeApplySettings(
         if DEVICE_MODELS.iter().any(|m| m.id == device_id) {
             guard.device_model_id = device_id;
         }
+        // Custom render resolution (typed in Settings); 0 = device default.
+        let (cw, ch) = (render_width.clamp(0, 4096) as u32, render_height.clamp(0, 4096) as u32);
+        guard.render_width = if cw >= 160 && ch >= 160 { cw } else { 0 };
+        guard.render_height = if cw >= 160 && ch >= 160 { ch } else { 0 };
         guard.auto_stub = auto_stub != 0;
         guard.network_enabled = network_access != 0;
         guard.render_scale = match render_scale {

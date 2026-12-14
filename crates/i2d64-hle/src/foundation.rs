@@ -4796,6 +4796,201 @@ fn plist_value_to_objc(env: &mut Environment, v: &i2d64_ipa::plist::Value) -> Gu
     }
 }
 
+
+// ---------------------------------------------------------------------------
+// NSKeyedUnarchiver - real keyed-archive decoding (NSKeyedArchiver format)
+// ---------------------------------------------------------------------------
+
+/// Resolve one keyed-archive object reference into a plain plist value. The
+/// plist reader maps UID objects to `Value::Integer`, so a reference at any
+/// graph position is an index into the `$objects` table; scalars are read
+/// from the Foundation record fields (NS.string / NS.intval / NS.data ...).
+fn resolve_keyed(
+    objects: &[i2d64_ipa::plist::Value],
+    idx: i64,
+    depth: u32,
+) -> i2d64_ipa::plist::Value {
+    use i2d64_ipa::plist::Value;
+    if depth > 64 {
+        return Value::String(String::new());
+    }
+    let Some(rec) = objects.get(usize::try_from(idx).unwrap_or(usize::MAX)) else {
+        return Value::String(String::new());
+    };
+    let Value::Dict(fields) = rec else {
+        return rec.clone();
+    };
+    let classname = fields
+        .iter()
+        .find(|(k, _)| k == "$class")
+        .and_then(|(_, v)| match v {
+            Value::Integer(ci) => objects.get(*ci as usize),
+            _ => None,
+        })
+        .and_then(|c| match c {
+            Value::Dict(cd) => cd.iter().find(|(k, _)| k == "$classname").map(|(_, v)| v),
+            _ => None,
+        })
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let get = |key: &str| fields.iter().find(|(k, _)| k == key).map(|(_, v)| v);
+    let mut refs = |key: &str| -> Vec<Value> {
+        match get(key) {
+            Some(Value::Array(items)) => items
+                .iter()
+                .map(|it| match it {
+                    Value::Integer(r) => resolve_keyed(objects, *r, depth + 1),
+                    other => other.clone(),
+                })
+                .collect(),
+            _ => Vec::new(),
+        }
+    };
+    match classname {
+        "NSDictionary" | "NSMutableDictionary" => {
+            let keys = refs("NS.keys");
+            let vals = refs("NS.objects");
+            Value::Dict(
+                keys.into_iter()
+                    .zip(vals)
+                    .filter_map(|(k, v)| match k {
+                        Value::String(sv) => Some((sv, v)),
+                        Value::Integer(i) => Some((i.to_string(), v)),
+                        Value::Real(f) => Some((f.to_string(), v)),
+                        _ => None,
+                    })
+                    .collect(),
+            )
+        }
+        "NSArray" | "NSMutableArray" | "NSSet" | "NSMutableSet" => Value::Array(refs("NS.objects")),
+        "NSString" | "NSMutableString" => match get("NS.string") {
+            Some(Value::String(sv)) => Value::String(sv.clone()),
+            _ => Value::String(String::new()),
+        },
+        "NSNumber" | "NSDecimalNumber" => {
+            if let Some(Value::Real(f)) = get("NS.dblval") {
+                Value::Real(*f)
+            } else if let Some(Value::Integer(i)) = get("NS.intval") {
+                Value::Integer(*i)
+            } else if let Some(Value::Integer(b)) = get("NS.boolval") {
+                Value::Bool(*b != 0)
+            } else {
+                Value::Integer(0)
+            }
+        }
+        "NSData" | "NSMutableData" => match get("NS.data") {
+            Some(Value::Data(d)) => Value::Data(d.clone()),
+            _ => Value::Data(Vec::new()),
+        },
+        "NSDate" | "NSMutableDate" => match get("NS.time") {
+            Some(Value::Real(f)) => Value::Real(*f),
+            _ => Value::Real(0.0),
+        },
+        "NSURL" => match get("NS.string").or_else(|| get("NS.base")) {
+            Some(Value::String(sv)) => Value::String(sv.clone()),
+            _ => Value::String(String::new()),
+        },
+        "NSNull" => Value::Integer(0),
+        // Class records themselves are not values.
+        _ if fields.iter().any(|(k, _)| k == "$classname") => Value::String(String::new()),
+        // Plain record (no class info): resolve its graph values.
+        _ => Value::Dict(
+            fields
+                .iter()
+                .filter(|(k, _)| !k.starts_with('$'))
+                .map(|(k, v)| {
+                    let resolved = match v {
+                        Value::Integer(r) => resolve_keyed(objects, *r, depth + 1),
+                        other => other.clone(),
+                    };
+                    (k.clone(), resolved)
+                })
+                .collect(),
+        ),
+    }
+}
+
+/// Decode keyed-archive (or plain plist) bytes into a guest object graph.
+fn decode_keyed_archive(env: &mut Environment, bytes: &[u8]) -> GuestUSize {
+    use i2d64_ipa::plist::Value;
+    let Ok(v) = i2d64_ipa::plist::parse(bytes) else {
+        return 0;
+    };
+    let Value::Dict(top) = &v else {
+        return plist_value_to_objc(env, &v);
+    };
+    if !top.iter().any(|(k, _)| k == "$archiver") {
+        // Plain plist: already a plain value graph.
+        return plist_value_to_objc(env, &v);
+    }
+    let objects = match top.iter().find(|(k, _)| k == "$objects").map(|(_, v)| v) {
+        Some(Value::Array(a)) => a.clone(),
+        _ => return 0,
+    };
+    let root_idx = top
+        .iter()
+        .find(|(k, _)| k == "$top")
+        .and_then(|(_, v)| match v {
+            Value::Dict(t) => t.iter().find(|(k, _)| k == "root").and_then(|(_, r)| match r {
+                Value::Integer(i) => Some(*i),
+                _ => None,
+            }),
+            _ => None,
+        });
+    let Some(root) = root_idx else {
+        return 0;
+    };
+    let resolved = resolve_keyed(&objects, root, 0);
+    plist_value_to_objc(env, &resolved)
+}
+
+/// `+[NSKeyedUnarchiver unarchiveObjectWithFile:]` - real keyed-archive
+/// decoding; the resolved Foundation value graph is materialized as guest
+/// objects. GD restores saved state through this during startup.
+fn hm_nskeyedunarchiver_file(
+    env: &mut Environment,
+    regs: &mut Regs,
+    _recv: GuestUSize,
+    _sel: &str,
+) {
+    let Some(path) = crate::state(env).objc.read_nsstring(regs.x[2]) else {
+        regs.set_ret_int(0);
+        return;
+    };
+    let sandbox = env.sandbox_root.clone();
+    let host_path = crate::state(env).libc.resolve_path(&sandbox, &path);
+    let bytes = std::fs::read(host_path).unwrap_or_default();
+    if bytes.is_empty() {
+        regs.set_ret_int(0);
+        return;
+    }
+    regs.set_ret_int(decode_keyed_archive(env, &bytes));
+}
+
+/// `+[NSKeyedUnarchiver unarchiveObjectWithData:]` - the same decoding from
+/// an in-memory `NSData`.
+fn hm_nskeyedunarchiver_data(
+    env: &mut Environment,
+    regs: &mut Regs,
+    _recv: GuestUSize,
+    _sel: &str,
+) {
+    let data_ptr = regs.x[2];
+    let (ptr, len) = match crate::state(env).objc.objects.get(&data_ptr) {
+        Some(o) => (
+            o.props.get("bytes_ptr").copied().unwrap_or(0),
+            o.props.get("length").copied().unwrap_or(0),
+        ),
+        None => (0, 0),
+    };
+    if ptr == 0 || len == 0 || len > 32 * 1024 * 1024 {
+        regs.set_ret_int(0);
+        return;
+    }
+    let bytes = unsafe { crate::guest_read(ptr, len as usize) };
+    regs.set_ret_int(decode_keyed_archive(env, &bytes));
+}
+
 /// `+[NSDictionary dictionaryWithContentsOfFile:]` - real plist reading
 /// (XML and binary) through the IPA crate's parser.
 fn hm_nsdict_with_contents_of_file(
@@ -5858,6 +6053,17 @@ fn hm_nsstring_size_with_font(env: &mut Environment, regs: &mut Regs, recv: Gues
     }
 
     // NSUUID
+    // NSKeyedUnarchiver - keyed-archive state restoration (GD startup).
+    objc.add_class_method(
+        "NSKeyedUnarchiver",
+        "unarchiveObjectWithFile:",
+        MethodImp::Host(hm_nskeyedunarchiver_file),
+    );
+    objc.add_class_method(
+        "NSKeyedUnarchiver",
+        "unarchiveObjectWithData:",
+        MethodImp::Host(hm_nskeyedunarchiver_data),
+    );
     objc.add_class_method("NSUUID", "UUID", MethodImp::Host(hm_nsuuid_new));
     objc.add_instance_method("NSUUID", "init", MethodImp::Host(hm_nsuuid_new));
     objc.add_instance_method("NSUUID", "UUIDString", MethodImp::Host(hm_nsuuid_string));
