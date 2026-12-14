@@ -108,13 +108,37 @@ unsafe fn resolve() -> Option<HostEh> {
 
 /// Register a guest image's `__eh_frame` blob with the host unwinder so its
 /// frames can be walked during exception unwinding.
-pub fn register_eh_frame(eh_frame_runtime_addr: u64) {
-    if eh_frame_runtime_addr < 0x10000 {
+///
+/// `eh_frame_size` is the Mach-O section size. GCC's `__register_frame`
+/// parses CIE/FDE entries until a zero-length terminator, but Mach-O
+/// `__eh_frame` sections are NOT required to carry one - when the parser
+/// runs past the section it registers bogus FDEs built from whatever
+/// bytes follow, and unwinding then "lands" in heap garbage (ABSW2's
+/// JSON ParseError jumped to unmapped memory exactly this way). We
+/// therefore register a private COPY of the section with an 8-byte zero
+/// terminator appended; the copy is leaked because the unwinder may
+/// consult it for the process lifetime.
+pub fn register_eh_frame(eh_frame_runtime_addr: u64, eh_frame_size: u64) {
+    if eh_frame_runtime_addr < 0x10000
+        || eh_frame_size == 0
+        || eh_frame_size > 64 * 1024 * 1024
+    {
         return;
     }
     if let Some(eh) = host_eh() {
         if let Some(reg) = eh.register_frame {
-            unsafe { reg(eh_frame_runtime_addr as *const u8) };
+            let size = eh_frame_size as usize;
+            let mut blob: Vec<u8> = Vec::with_capacity(size + 8);
+            // SAFETY: guest memory is identity-mapped host memory and the
+            // loader mapped this section readable; the size is the section
+            // header's own `size`, sanity-capped above.
+            blob.extend_from_slice(unsafe {
+                std::slice::from_raw_parts(eh_frame_runtime_addr as *const u8, size)
+            });
+            // The zero-length terminator entry the section may lack.
+            blob.extend_from_slice(&[0u8; 8]);
+            let blob: &'static [u8] = Box::leak(blob.into_boxed_slice());
+            unsafe { reg(blob.as_ptr()) };
         }
     }
 }

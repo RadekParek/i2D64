@@ -1,5 +1,38 @@
 # Changelog
 
+## Round 53 — ABSW2/ABR crash fixes from your logs + dispatch hot-path cuts
+
+### Crash fixes (from the two new logs)
+- **Angry Birds Star Wars II**: the typed C++ throw now works (the r51 RTTI
+  fix is confirmed by your log - `N4util4JSON10ParseErrorE` propagates),
+  but unwinding then jumped to garbage addresses (0x7a9a... heap, SIGILL
+  on unmapped memory) or aborted, varying run to run. Root cause found:
+  Mach-O `__eh_frame` sections are not required to carry the zero-length
+  terminator entry that `__register_frame` parses until - the scanner ran
+  past the section end and registered bogus FDEs whose landing pads were
+  heap garbage. `register_eh_frame` now takes the section size and
+  registers a private copy with an 8-byte zero terminator appended, so the
+  game's own `catch` blocks can actually catch the JSON ParseError.
+- **Angry Birds Reloaded (Unity)**: implemented the missing
+  `sched_get_priority_min` / `sched_get_priority_max` (Darwin's real
+  answers: 15 and 47 for every valid policy, EINVAL otherwise; Unity maps
+  its thread priorities through these at startup). +2 tests.
+
+### Performance (every HLE transition gets cheaper - MC 1.17-class games hit these paths hundreds of thousands of times per second)
+- **TLS-base and counter read patch sites now bypass all bookkeeping.**
+  Guest code reads its thread-local base (errno, locale, allocator
+  thread-locals) and the system counter through patched instructions; each
+  used to pay the call counter, the signal pump, and two perf-timer reads.
+  They now answer straight from the per-thread TLS cache / emulated
+  counter. Syscalls keep the full path.
+- **The async-signal pump no longer locks a mutex on every dispatch.** A
+  relaxed atomic counter answers "no signals pending" (the 99.99% case) in
+  one load; the queue mutex is only taken when a signal was actually
+  queued.
+- Small-file open previews (the diagnostic content dumps) now read 512
+  bytes instead of re-reading whole files, capped at 64 entries - less
+  startup I/O and less log flooding during Minecraft-class loading.
+
 ## Round 52 — deep hot-path performance (lock-free dispatch lock, receiver cache, hardware clock) and a compatibility batch (real NSRegularExpression)
 
 ### Performance (every HLE call is now cheaper)

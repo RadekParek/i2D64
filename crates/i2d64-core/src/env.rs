@@ -715,6 +715,52 @@ impl Environment {
     }
 
     fn dispatch_locked(&mut self, index: u32, regs: &mut Regs) {
+        if index & PATCH_INDEX_TAG != 0 {
+            let site_id = index & !PATCH_INDEX_TAG;
+            // TLS-base reads (errno, locale caches, allocator
+            // thread-locals) and counter reads (guest timers) are by far
+            // the most frequent patched sites in C++ games - Minecraft
+            // class titles hit them hundreds of thousands of times per
+            // second. They touch no shared state, so answer them from the
+            // per-thread cache / counter before ANY bookkeeping (call
+            // counter, signal pump, timers).
+            if let Some(kind) = self.patch_sites.get(site_id as usize).map(|site| site.kind) {
+                match kind {
+                    crate::patcher::PatchKind::TlsRead { rt } => {
+                        if (rt as usize) < 31 {
+                            let tls = crate::thread::current_guest_tls_base();
+                            regs.x[rt as usize] = if tls != 0 {
+                                tls
+                            } else {
+                                self.threads.current_tls_base()
+                            };
+                        }
+                        return;
+                    }
+                    crate::patcher::PatchKind::CounterRead { rt, reg } => {
+                        if (rt as usize) < 31 {
+                            regs.x[rt as usize] = crate::patcher::emulated_counter_value(reg);
+                        }
+                        return;
+                    }
+                    crate::patcher::PatchKind::Syscall => {}
+                }
+            }
+            i2d64_log::note_guest_call();
+            // Async signal delivery safe point (see below).
+            if let Some(hook) = self.dispatch_hook {
+                if !self.in_dispatch_hook {
+                    self.in_dispatch_hook = true;
+                    hook(self);
+                    self.in_dispatch_hook = false;
+                }
+            }
+            let perf_t0 = perf_now_ticks();
+            self.dispatch_patch(site_id, regs);
+            self.perf.patch_ns += perf_elapsed_ns(perf_t0);
+            self.perf.patch_calls += 1;
+            return;
+        }
         i2d64_log::note_guest_call();
         // Async signal delivery safe point: run queued guest handlers
         // between guest calls (skipped while a handler is already running,
@@ -725,14 +771,6 @@ impl Environment {
                 hook(self);
                 self.in_dispatch_hook = false;
             }
-        }
-        if index & PATCH_INDEX_TAG != 0 {
-            let site_id = index & !PATCH_INDEX_TAG;
-            let perf_t0 = perf_now_ticks();
-            self.dispatch_patch(site_id, regs);
-            self.perf.patch_ns += perf_elapsed_ns(perf_t0);
-            self.perf.patch_calls += 1;
-            return;
         }
         let previous = self.current_dispatch_index;
         self.current_dispatch_index = index;
