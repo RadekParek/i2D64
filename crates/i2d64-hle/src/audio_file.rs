@@ -484,15 +484,55 @@ fn decode_caf(b: &[u8]) -> Option<DecodedPcm> {
 }
 
 /// Decode a whole audio file by magic: CAF, AIFF/AIFC, WAVE.
+
+// ---------------------------------------------------------------------------
+// Compressed-format hook (AAC/MP3/M4A/OGG): platform decode provided by the
+// Android frontend through MediaCodec/MediaExtractor - real hardware decode,
+// no emulation cost. Registered once at startup via [set_compressed_decoder].
+// ---------------------------------------------------------------------------
+
+/// Compressed-audio decoder: raw file/container bytes in, interleaved s16
+/// PCM out as `(sample_rate, channels, samples)`.
+pub type CompressedDecoder = fn(&[u8]) -> Option<(u32, u16, Vec<i16>)>;
+
+static COMPRESSED_DECODER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub fn set_compressed_decoder(f: CompressedDecoder) {
+    COMPRESSED_DECODER.store(f as usize, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Try the platform decoder for container/codec bytes our own parsers do
+/// not cover.
+pub fn decode_compressed(b: &[u8]) -> Option<DecodedPcm> {
+    if b.len() < 2 {
+        return None;
+    }
+    let f = COMPRESSED_DECODER.load(std::sync::atomic::Ordering::Relaxed);
+    if f == 0 {
+        return None;
+    }
+    let f: CompressedDecoder = unsafe { std::mem::transmute(f) };
+    let (rate, channels, samples) = f(b)?;
+    if samples.is_empty() {
+        return None;
+    }
+    Some(DecodedPcm {
+        rate: rate.max(1),
+        channels: channels.max(1),
+        samples,
+    })
+}
+
 pub fn decode_bytes(b: &[u8]) -> Option<DecodedPcm> {
     if b.len() < 12 {
         return None;
     }
     match &b[0..4] {
-        b"caff" => decode_caf(b),
-        b"FORM" => decode_aiff(b),
-        b"RIFF" => decode_wav(b),
-        _ => None,
+        b"caff" => decode_caf(b).or_else(|| decode_compressed(b)),
+        b"FORM" => decode_aiff(b).or_else(|| decode_compressed(b)),
+        b"RIFF" => decode_wav(b).or_else(|| decode_compressed(b)),
+        // m4a (ftyp), mp3 (ID3 / frame sync), ADTS (fff1/fff9), OggS.
+        _ => decode_compressed(b),
     }
 }
 
@@ -1085,7 +1125,13 @@ pub fn s_AudioConverterFillComplexBuffer(env: &mut Environment, regs: &mut Regs)
             0x696d_6134 => decode_ima4_packets(src_bytes, src_ch), // 'ima4'
             0x616c_6177 => decode_alaw(src_bytes),                 // 'alaw'
             0x756c_6177 => decode_ulaw(src_bytes),                 // 'ulaw'
-            _ => decode_pcm(src_bytes, 16, false, false, src_ch),  // lpcm s16 le
+            0x6c70_636d => decode_pcm(src_bytes, 16, false, false, src_ch), // lpcm s16
+            // Compressed packet streams (aac / mp3 / alac ...): run the
+            // batch through the real decoders before falling back to a
+            // raw-pcm guess (which is silence for compressed data).
+            _ => decode_compressed(src_bytes)
+                .map(|d| d.samples)
+                .unwrap_or_else(|| decode_pcm(src_bytes, 16, false, false, src_ch)),
         };
         if src_tag == 0x6c70_636d {
             // lpcm: honor 8-bit too when the fill size implies it.

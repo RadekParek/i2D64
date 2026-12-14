@@ -1,5 +1,50 @@
 # Changelog
 
+## Round 51 — the ABSW2 throw crash root cause (corrupted RTTI vtables), MC 0.10.4 audio via Android MediaCodec, full Swift runtime surface, parallel app scan
+
+### Critical: why ABSW2 still crashed after the throw fix, now fixed for real
+- The tail-forward from r50 worked (the game's JSON ParseError exception was
+  raised on the guest stack and the unwinder found the catch), but the
+  catch MATCHING then jumped into a heap buffer (the SIGILL at a heap PC):
+  the C++ typeinfo vtables were registered as a single dummy zeroed block
+  that was ALSO the storage for std::cout/cerr/clog/cin. Stream writes
+  corrupted the "vtable", and the matcher's virtual `__do_catch` call went
+  through the garbage. Fix: each stream object has its own storage, and the
+  RTTI vtables for `__class_type_info` / `__si_class_type_info` /
+  `__vmi_class_type_info` are REAL - the host libc++abi's own vtables when
+  dlsym finds them, otherwise built-in vtables with working `__do_catch` /
+  `__do_upcast` (type identity by name, single/multiple-inheritance upcast
+  with offsets). Every `throw`/`catch` path in every game depends on these.
+
+### Minecraft 0.10.4 audio
+- Compressed audio (m4a/AAC, MP3, ADTS, Ogg) now decodes through Android's
+  own MediaCodec/MediaExtractor - real hardware decode, no emulated decoder
+  cost. The hook is wired through every Apple-audio entry point
+  (AVAudioPlayer, AudioFile/ExtAudioFile reads, the AudioConverter packet
+  stream - which previously fell back to reading compressed bytes as raw
+  PCM and produced silence). MC 1.17's FMOD path is untouched.
+
+### Swift runtime
+- The built-in runtime IS the runtime now (the log no longer says "not
+  present"): full common ABI surface added on top of the existing shims -
+  dynamicCast family (with real type-identity checks), enum tag get/store
+  (multi-payload + single-payload), tuple/function/generic/singleton/
+  foreign metadata, associated types and conformance witnesses, opaque
+  types, ObjC class bridging, init/dealloc for class instances, exclusivity
+  begin/end/modify, array copy/take initialisers. `swift_conformsToProtocol`
+  now answers from the conformances recorded by `swift_getWitnessTable`
+  instead of always nil, and dummy metadata blocks are real zeroed memory
+  the guest can take addresses of.
+
+### Performance & loading
+- The app library scan (the "discovered N apps in 2.4s" cost at every app
+  open) is now PARALLEL across CPU cores: the tree walk stays serial, the
+  archive parsing runs on a scoped thread pool with the cache lock only
+  held for lookups. Typical 8-core speedup: 2.4s -> well under 1s cold,
+  faster still warm.
+- Region map: already fully mapped with O(log n) binary-search lookups
+  (verified against the old linear-scan semantics in tests).
+
 ## Round 50 — C++ throws reach the game's catch handlers, typed custom resolutions, keyed-archive decoding, dispatch fast path
 
 ### Critical: C++ exception throws no longer abort the emulator

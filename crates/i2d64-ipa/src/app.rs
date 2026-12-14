@@ -1169,96 +1169,6 @@ fn fallback_app_info(path: &Path) -> AppInfo {
     }
 }
 
-fn scan_entry_tree(
-    path: &Path,
-    depth: usize,
-    apps: &mut Vec<AppInfo>,
-    errors: &mut Vec<(PathBuf, AppError)>,
-    cache: &mut ScanCache,
-) {
-    let fname = path
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_default();
-    if fname.starts_with('.') || fname.ends_with(".tmp") || fname == "extracted" {
-        return;
-    }
-    let is_dir = path.is_dir();
-    let ext = path
-        .extension()
-        .map(|e| e.to_string_lossy().to_ascii_lowercase())
-        .unwrap_or_default();
-
-    if !is_dir {
-        if ext == "ipa" || ext == "tipa" || ext == "zip" {
-            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                scan_ipa_cached(path, cache)
-            }));
-            match res {
-                Ok(Ok(info)) => apps.push(info),
-                Ok(Err(e)) => {
-                    apps.push(fallback_app_info(path));
-                    errors.push((path.to_path_buf(), e));
-                }
-                Err(_) => apps.push(fallback_app_info(path)),
-            }
-        } else if depth == 1 {
-            // Top-level file in library dir without standard extension: try as IPA/ZIP or Mach-O.
-            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                scan_ipa_cached(path, cache)
-            }));
-            if let Ok(Ok(info)) = res {
-                apps.push(info);
-            } else {
-                let mut info = fallback_app_info(path);
-                if let Ok(bytes) = std::fs::read(path) {
-                    if let Ok((report, encrypted, swift)) = analyze_executable(&bytes) {
-                        if !report.slices.is_empty() {
-                            info.arch_badge = report.badge();
-                            info.has_arm64 = report.has_arm64();
-                            info.has_arm32 = report.has_arm32();
-                            info.encrypted = encrypted;
-                            info.is_swift = swift;
-                        }
-                    }
-                }
-                apps.push(info);
-            }
-        }
-        return;
-    }
-
-    if ext == "app" || find_info_plist_in_dir(path).is_some() {
-        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| scan_app_dir(path)));
-        match res {
-            Ok(Ok(info)) => apps.push(info),
-            Ok(Err(e)) => {
-                apps.push(fallback_app_info(path));
-                errors.push((path.to_path_buf(), e));
-            }
-            Err(_) => apps.push(fallback_app_info(path)),
-        }
-        return;
-    }
-
-    let before = apps.len();
-    if depth <= 3 {
-        if let Ok(rd) = std::fs::read_dir(path) {
-            for entry in rd.flatten() {
-                scan_entry_tree(&entry.path(), depth + 1, apps, errors, cache);
-            }
-        }
-    }
-    // If a top-level imported folder didn't yield any nested .app/.ipa entries,
-    // scan the folder itself as an app directory so imported folders always appear.
-    if depth == 1 && apps.len() == before {
-        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| scan_app_dir(path)));
-        match res {
-            Ok(Ok(info)) => apps.push(info),
-            _ => apps.push(fallback_app_info(path)),
-        }
-    }
-}
 
 /// Scan a directory for apps: `.app` bundles, unpacked folders containing
 /// `Info.plist`, `.ipa` / `.tipa` / `.zip` files, and nested subfolders up to depth 3.
@@ -1280,13 +1190,50 @@ pub fn scan_directory_with_cache(
     dir: &Path,
     cache: &mut ScanCache,
 ) -> (Vec<AppInfo>, Vec<(PathBuf, AppError)>) {
-    let mut apps = Vec::new();
-    let mut errors = Vec::new();
+    // Phase 1: serial tree walk collecting scan targets (cheap stat work).
+    let mut targets: Vec<ScanTarget> = Vec::new();
     if let Ok(rd) = std::fs::read_dir(dir) {
         for entry in rd.flatten() {
-            scan_entry_tree(&entry.path(), 1, &mut apps, &mut errors, cache);
+            collect_scan_targets(&entry.path(), 1, &mut targets);
         }
     }
+    // Phase 2: parse the archives/directories in parallel - opening each
+    // IPA's central directory + Info.plist + icon dominates the scan and
+    // every candidate is independent.
+    let cache_mutex = std::sync::Mutex::new(std::mem::take(cache));
+    let shared_cache = &cache_mutex;
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2)
+        .min(8)
+        .max(1);
+    let chunk = (targets.len() + threads - 1) / threads.max(1);
+    let mut apps = Vec::new();
+    let mut errors = Vec::new();
+    if chunk > 0 {
+        std::thread::scope(|s| {
+            let mut handles = Vec::new();
+            for group in targets.chunks(chunk) {
+                let cache = shared_cache;
+                handles.push(s.spawn(move || {
+                    let mut out_apps = Vec::new();
+                    let mut out_errors = Vec::new();
+                    for t in group {
+                        scan_target(t, cache, &mut out_apps, &mut out_errors);
+                    }
+                    (out_apps, out_errors)
+                }));
+            }
+            for h in handles {
+                if let Ok((a, e)) = h.join() {
+                    apps.extend(a);
+                    errors.extend(e);
+                }
+            }
+        });
+    }
+    // Keep the warmed cache for the next scan (and write it back below).
+    *cache = cache_mutex.into_inner().unwrap_or_default();
     apps.sort_by(|a, b| {
         a.title
             .to_ascii_lowercase()
@@ -1295,20 +1242,150 @@ pub fn scan_directory_with_cache(
     (apps, errors)
 }
 
-/// `scan_ipa` with the mtime/size-validated cache in front of it.
-fn scan_ipa_cached(path: &Path, cache: &mut ScanCache) -> Result<AppInfo, AppError> {
+/// A single unit of scan work collected by the tree walk.
+enum ScanTarget {
+    /// `.ipa`/`.tipa`/`.zip` (or an extension-less top-level file tried as
+    /// one), with a raw-Mach-O fallback when `try_raw` is set.
+    Ipa(PathBuf, bool),
+    /// A `.app` directory (or a folder scanned as one; `fallback` skips
+    /// error reporting like the imported-folder case).
+    AppDir(PathBuf, bool),
+}
+
+fn collect_scan_targets(path: &Path, depth: usize, out: &mut Vec<ScanTarget>) {
+    let fname = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    if fname.starts_with('.') || fname.ends_with(".tmp") || fname == "extracted" {
+        return;
+    }
+    let is_dir = path.is_dir();
+    let ext = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+
+    if !is_dir {
+        if ext == "ipa" || ext == "tipa" || ext == "zip" {
+            out.push(ScanTarget::Ipa(path.to_path_buf(), false));
+        } else if depth == 1 {
+            out.push(ScanTarget::Ipa(path.to_path_buf(), true));
+        }
+        return;
+    }
+
+    if ext == "app" || find_info_plist_in_dir(path).is_some() {
+        out.push(ScanTarget::AppDir(path.to_path_buf(), false));
+        return;
+    }
+
+    let before = out.len();
+    if depth <= 3 {
+        if let Ok(rd) = std::fs::read_dir(path) {
+            for entry in rd.flatten() {
+                collect_scan_targets(&entry.path(), depth + 1, out);
+            }
+        }
+    }
+    // Imported-folder rule: a top-level folder with no nested .app/.ipa is
+    // scanned as an app directory itself.
+    if depth == 1 && out.len() == before {
+        out.push(ScanTarget::AppDir(path.to_path_buf(), true));
+    }
+}
+
+fn scan_target(
+    target: &ScanTarget,
+    cache: &std::sync::Mutex<ScanCache>,
+    apps: &mut Vec<AppInfo>,
+    errors: &mut Vec<(PathBuf, AppError)>,
+) {
+    match target {
+        ScanTarget::Ipa(path, try_raw) => {
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                scan_ipa_cached(path, cache)
+            }));
+            match res {
+                Ok(Ok(info)) => apps.push(info),
+                Ok(Err(e)) => {
+                    if *try_raw {
+                        // Top-level file without a standard extension: try
+                        // as a raw Mach-O executable.
+                        let mut info = fallback_app_info(path);
+                        if let Ok(bytes) = std::fs::read(path) {
+                            if let Ok((report, encrypted, swift)) = analyze_executable(&bytes) {
+                                if !report.slices.is_empty() {
+                                    info.arch_badge = report.badge();
+                                    info.has_arm64 = report.has_arm64();
+                                    info.has_arm32 = report.has_arm32();
+                                    info.encrypted = encrypted;
+                                    info.is_swift = swift;
+                                }
+                            }
+                        }
+                        apps.push(info);
+                    } else {
+                        apps.push(fallback_app_info(path));
+                        errors.push((path.to_path_buf(), e));
+                    }
+                }
+                Err(_) => {
+                    if *try_raw {
+                        apps.push(fallback_app_info(path));
+                    } else {
+                        apps.push(fallback_app_info(path));
+                        errors.push((
+                            path.to_path_buf(),
+                            AppError::BadZip("scanner panic".to_string()),
+                        ));
+                    }
+                }
+            }
+        }
+        ScanTarget::AppDir(path, fallback) => {
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| scan_app_dir(path)));
+            match res {
+                Ok(Ok(info)) => apps.push(info),
+                Ok(Err(e)) => {
+                    apps.push(fallback_app_info(path));
+                    if !*fallback {
+                        errors.push((path.to_path_buf(), e));
+                    }
+                }
+                Err(_) => apps.push(fallback_app_info(path)),
+            }
+        }
+    }
+}
+
+/// `scan_ipa` with the mtime/size-validated cache in front of it. The
+/// cache lock is only held for the lookup/insert - the archive parse (the
+/// expensive part) runs unlocked so scans stay parallel.
+fn scan_ipa_cached(path: &Path, cache: &std::sync::Mutex<ScanCache>) -> Result<AppInfo, AppError> {
     let meta = std::fs::metadata(path).ok();
     let mtime = meta.as_ref().and_then(|m| m.modified().ok());
     let len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
     let key = path.to_string_lossy().to_string();
-    if let (Some(mtime), Some(entry)) = (mtime, cache.map.get(&key)) {
-        if entry.0 == mtime && entry.1 == len {
-            return Ok(entry.2.clone());
+    if let Some(mtime) = mtime {
+        let hit = cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .map
+            .get(&key)
+            .filter(|entry| entry.0 == mtime && entry.1 == len)
+            .map(|entry| entry.2.clone());
+        if let Some(info) = hit {
+            return Ok(info);
         }
     }
     let info = scan_ipa(path)?;
     if let Some(mtime) = mtime {
-        cache.map.insert(key, (mtime, len, info.clone()));
+        cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .map
+            .insert(key, (mtime, len, info.clone()));
     }
     Ok(info)
 }

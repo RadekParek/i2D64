@@ -26,9 +26,59 @@ use jni::JNIEnv;
 /// JNI version returned by `JNI_OnLoad` (JNI_VERSION_1_6).
 const JNI_VERSION_1_6: i32 = 0x0001_0006;
 
+static JAVA_VM: OnceLock<jni::JavaVM> = OnceLock::new();
+
 #[no_mangle]
-pub extern "system" fn JNI_OnLoad(_vm: *mut c_void, _reserved: *mut c_void) -> i32 {
+pub extern "system" fn JNI_OnLoad(vm: *mut c_void, _reserved: *mut c_void) -> i32 {
+    // Keep the VM for reverse calls (compressed-audio decode through
+    // Android's MediaCodec).
+    if JAVA_VM.get().is_none() {
+        if let Ok(jvm) = unsafe { jni::JavaVM::from_raw(vm as *mut jni::sys::JavaVM) } {
+            let _ = JAVA_VM.set(jvm);
+        }
+    }
     JNI_VERSION_1_6
+}
+
+/// Compressed-audio decode (m4a/aac/mp3/ogg) through Android's own
+/// MediaCodec - real hardware decode, zero emulation cost. Wired into
+/// `i2d64_hle::audio_file` so every Apple-audio entry point (AVAudioPlayer,
+/// AudioFile/ExtAudioFile, AudioConverter) can serve compressed files.
+fn android_compressed_decode(bytes: &[u8]) -> Option<(u32, u16, Vec<i16>)> {
+    let vm = JAVA_VM.get()?;
+    let mut env = vm.attach_current_thread().ok()?;
+    let arr = env.byte_array_from_slice(bytes).ok()?;
+    let out = env
+        .call_static_method(
+            "org/i2d64/AudioDecoder",
+            "decode",
+            "([B)[B",
+            &[jni::objects::JValue::Object(&arr)],
+        )
+        .ok()?
+        .l()
+        .ok()?;
+    if out.is_null() {
+        return None;
+    }
+    let data = {
+        let arr: jni::objects::JByteArray = out.into();
+        env.convert_byte_array(&arr).ok()?
+    };
+    // [rate u32 LE][channels u16 LE][pad u16] + interleaved s16 PCM.
+    if data.len() < 9 {
+        return None;
+    }
+    let rate = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+    let channels = u16::from_le_bytes([data[4], data[5]]);
+    let pcm: Vec<i16> = data[8..]
+        .chunks_exact(2)
+        .map(|c| i16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    if pcm.is_empty() {
+        return None;
+    }
+    Some((rate.max(1), channels.max(1), pcm))
 }
 
 // ---------------------------------------------------------------------------
@@ -1541,6 +1591,8 @@ fn run_game_session(
     // Prefer a real Swift runtime (Swift Android SDK's libswiftCore.so) over
     // built-in shims when one is bundled or pointed at by env.
     i2d64_hle::swift::init_runtime();
+    // Compressed audio (m4a/aac/mp3/ogg) decodes through Android MediaCodec.
+    i2d64_hle::audio_file::set_compressed_decoder(android_compressed_decode);
     let log_path = session_log_path(&sandbox_root);
     if let Some(parent) = log_path.parent() {
         let _ = std::fs::create_dir_all(parent);
