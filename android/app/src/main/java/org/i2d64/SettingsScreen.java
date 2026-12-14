@@ -11,6 +11,7 @@ import android.view.View;
 import android.widget.AdapterView;
 import android.widget.ArrayAdapter;
 import android.widget.CompoundButton;
+import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.RadioGroup;
 import android.widget.ScrollView;
@@ -171,7 +172,9 @@ public final class SettingsScreen {
                 lang, ramLimitMb(c, prefs),
                 prefs.getString("graphics_backend", "vulkan"),
                 prefs.getBoolean("sw_render", false),
-                prefs.getBoolean("force_composition", false));
+                prefs.getBoolean("force_composition", false),
+                prefs.getInt("render_width", 0),
+                prefs.getInt("render_height", 0));
         NativeBridge.setDisplayRefreshRate(vsync, refreshHz);
         NativeBridge.setUncappedFps(prefs.getBoolean("uncapped_fps", false));
     }
@@ -259,6 +262,49 @@ public final class SettingsScreen {
                 applyNow(a);
             }
         });
+
+        // Custom resolution (typed width x height); empty = device default.
+        gfxCard.addView(Ui.title(a, "Custom resolution (px)", 15f));
+        LinearLayout resRow = new LinearLayout(a);
+        resRow.setOrientation(LinearLayout.HORIZONTAL);
+        resRow.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        final EditText widthInput = dimInput(a);
+        final EditText heightInput = dimInput(a);
+        widthInput.setText(prefs.getInt("render_width", 0) > 0
+                ? String.valueOf(prefs.getInt("render_width", 0)) : "");
+        heightInput.setText(prefs.getInt("render_height", 0) > 0
+                ? String.valueOf(prefs.getInt("render_height", 0)) : "");
+        LinearLayout.LayoutParams wl = new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        resRow.addView(widthInput, wl);
+        TextView xLabel = Ui.mono(a, " x ");
+        resRow.addView(xLabel);
+        LinearLayout.LayoutParams hl = new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        resRow.addView(heightInput, hl);
+        gfxCard.addView(resRow);
+        TextView resHint = Ui.mono(a, "Width x height in pixels; leave both empty for the device default.");
+        resHint.setTextSize(11f);
+        gfxCard.addView(resHint);
+        Runnable saveRes = new Runnable() {
+            @Override
+            public void run() {
+                int w = parseDim(widthInput.getText().toString());
+                int h = parseDim(heightInput.getText().toString());
+                prefs.edit().putInt("render_width", w).putInt("render_height", h).apply();
+                applyNow(a);
+            }
+        };
+        android.text.TextWatcher resWatch = new android.text.TextWatcher() {
+            @Override
+            public void beforeTextChanged(CharSequence s, int st, int c, int af) {}
+            @Override
+            public void onTextChanged(CharSequence s, int st, int b, int c) {}
+            @Override
+            public void afterTextChanged(android.text.Editable s) { saveRes.run(); }
+        };
+        widthInput.addTextChangedListener(resWatch);
+        heightInput.addTextChangedListener(resWatch);
         root.addView(gfxCard);
 
         // --- SYSTEM ---
@@ -522,6 +568,33 @@ public final class SettingsScreen {
 
     private static void applyNow(Context c) {
         loadPersisted(c);
+    }
+
+    /** Number field for a pixel dimension, styled like the rest of the app. */
+    private static EditText dimInput(Context a) {
+        EditText e = new EditText(a);
+        e.setHint("Auto");
+        e.setSingleLine(true);
+        e.setTextSize(14f);
+        e.setTextColor(Ui.TEXT_PRIMARY);
+        e.setHintTextColor(Ui.TEXT_DIM);
+        e.setBackgroundColor(Ui.BG_ELEVATED);
+        e.setInputType(android.text.InputType.TYPE_CLASS_NUMBER);
+        e.setPadding(Ui.dp(a, 10), Ui.dp(a, 8), Ui.dp(a, 10), Ui.dp(a, 8));
+        return e;
+    }
+
+    /** Parse a typed pixel dimension; anything outside 160..4096 = 0 (auto). */
+    private static int parseDim(String text) {
+        if (text == null) return 0;
+        String t = text.trim();
+        if (t.isEmpty()) return 0;
+        try {
+            int v = Integer.parseInt(t);
+            return (v >= 160 && v <= 4096) ? v : 0;
+        } catch (NumberFormatException e) {
+            return 0;
+        }
     }
 
     private static int indexOf(String key, String[] keys) {

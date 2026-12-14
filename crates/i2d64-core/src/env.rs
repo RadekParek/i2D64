@@ -424,6 +424,11 @@ pub struct Environment {
     /// escaping an active `i2d64_call_guest_asm` frame without unwinding
     /// across assembly/Mach-O frames.
     pub pending_stop: Mutex<HashMap<std::thread::ThreadId, GuestStop>>,
+    /// A noreturn host call the trampoline must tail-branch to (target,
+    /// x0..x2 args) once the dispatch frames are gone - e.g. `__cxa_throw`,
+    /// which must see the guest frames directly for the exception unwinder
+    /// to walk from the throw site to the guest's `catch`.
+    pub tail_forward: Option<(u64, [u64; 3])>,
     pub threads: ThreadManager,
     /// App sandbox root: guest paths are mapped under here.
     pub sandbox_root: PathBuf,
@@ -482,6 +487,7 @@ impl Environment {
             on_resolve_hle_variable: None,
             on_missing_symbol_fn: None,
             pending_stop: Mutex::new(HashMap::new()),
+            tail_forward: None,
             threads: ThreadManager::new(),
             sandbox_root: std::env::temp_dir(),
             app_bundle: None,
@@ -558,7 +564,7 @@ impl Environment {
     pub unsafe fn dispatch_from_asm(env: *mut Environment, index: u32, regs: *mut Regs) -> u64 {
         // SAFETY: forwarded from the caller contract above.
         let lock = unsafe { (*env).lock.clone() };
-        let _guard = lock.lock();
+        let guard = lock.lock();
         // SAFETY: we hold the environment lock; no other thread is
         // inside HLE code on this environment right now.
         let env_mut = unsafe { &mut *env };
@@ -567,7 +573,20 @@ impl Environment {
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             env_mut.dispatch_locked(index, regs_mut);
         })) {
-            Ok(()) => 0,
+            Ok(()) => {
+                if let Some((target, args)) = env_mut.tail_forward.take() {
+                    crate::abi::I2D64_TAIL_TARGET
+                        .store(target, std::sync::atomic::Ordering::Relaxed);
+                    for (slot, value) in crate::abi::I2D64_TAIL_ARGS.iter().zip(args) {
+                        slot.store(value, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    // Release the environment lock before the trampoline
+                    // abandons these frames for the tail branch.
+                    drop(guard);
+                    return 2;
+                }
+                0
+            }
             Err(payload) => {
                 if crate::abi::has_active_guest_frame() {
                     let stop = match payload.downcast::<GuestStop>() {

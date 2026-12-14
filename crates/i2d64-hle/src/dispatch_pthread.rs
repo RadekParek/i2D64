@@ -2294,11 +2294,17 @@ pub fn s_cxa_throw(env: &mut Environment, regs: &mut Regs) {
         env.symbolicate(regs.guest_lr).unwrap_or_default()
     );
     if let Some(eh) = crate::eh::host_eh() {
-        unsafe {
-            (eh.throw)(object as *mut u8, typeinfo as *mut u8, dtor as usize);
-        }
-        // __cxa_throw does not return; if the unwind finds no handler the
-        // host runtime terminates and our crash handler snapshots the log.
+        // Tail-forward: the host __cxa_throw must run with the guest frames
+        // directly under it so the exception unwinder can walk from the
+        // throw site to the guest's catch. Calling it from inside this
+        // dispatch frame would strand it below Rust frames with no unwind
+        // info and every throw would terminate (the ABSW2 crash). The
+        // trampoline performs the branch after the env lock is released.
+        env.tail_forward = Some((
+            eh.throw as usize as u64,
+            [object, typeinfo, dtor as usize as u64],
+        ));
+        return;
     }
     env.stop_with_report(&format!("guest threw a C++ exception: {what}"), regs);
 }
@@ -2342,9 +2348,11 @@ pub fn s_cxa_end_catch(_env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(0);
 }
 
-pub fn s_cxa_rethrow(_env: &mut Environment, regs: &mut Regs) {
+pub fn s_cxa_rethrow(env: &mut Environment, regs: &mut Regs) {
     if let Some(eh) = crate::eh::host_eh() {
-        unsafe { (eh.rethrow)() };
+        // Same tail-forward as __cxa_throw: noreturn + starts unwinding.
+        env.tail_forward = Some((eh.rethrow as usize as u64, [0, 0, 0]));
+        return;
     }
     regs.set_ret_int(0);
 }
