@@ -3679,29 +3679,38 @@ fn s_fopen(env: &mut Environment, regs: &mut Regs) {
                         std::sync::Mutex::new(std::collections::HashSet::new())
                     });
                     let mut logged = logged.lock().unwrap_or_else(|e| e.into_inner());
-                    logged.len() < 256 && logged.insert(host_path.clone())
+                    logged.len() < 64 && logged.insert(host_path.clone())
                 };
                 if first {
                     if let Ok(md) = std::fs::metadata(&host_path) {
                         if md.len() > 0 && md.len() <= 4096 {
-                            if let Ok(bytes) = std::fs::read(&host_path) {
-                                let preview: String = bytes
-                                    .iter()
-                                    .map(|b| {
-                                        if (0x20..0x7f).contains(b) || *b == b'\n' {
-                                            (*b as char).to_string()
-                                        } else {
-                                            format!("\\x{b:02x}")
-                                        }
-                                    })
-                                    .collect();
-                                log_info!(
-                                    "file read '{}' ({} bytes): {}",
-                                    host_path.display(),
-                                    bytes.len(),
-                                    preview
-                                );
+                            // Preview the file head only: a partial read
+                            // of 512 bytes, not a second full read. This
+                            // runs for every small file a game opens
+                            // (Minecraft-class startups open hundreds).
+                            let mut buf = [0u8; 512];
+                            let mut filled = 0usize;
+                            if let Ok(mut f) = std::fs::File::open(&host_path) {
+                                use std::io::Read;
+                                filled = f.read(&mut buf).unwrap_or(0);
                             }
+                            let preview: String = buf[..filled]
+                                .iter()
+                                .map(|b| {
+                                    if (0x20..0x7f).contains(b) || *b == b'\n' {
+                                        (*b as char).to_string()
+                                    } else {
+                                        format!("\\x{b:02x}")
+                                    }
+                                })
+                                .collect();
+                            log_info!(
+                                "file read '{}' ({} bytes): {}{}",
+                                host_path.display(),
+                                md.len(),
+                                preview,
+                                if (md.len() as usize) > filled { "..." } else { "" }
+                            );
                         }
                     }
                 }
@@ -8616,17 +8625,41 @@ fn pending_signals() -> &'static std::sync::Mutex<std::collections::VecDeque<i32
     QUEUE.get_or_init(|| std::sync::Mutex::new(std::collections::VecDeque::new()))
 }
 
+/// Approximate queue depth. The pump runs at EVERY host dispatch and used
+/// to take the queue mutex just to find it empty; this counter lets the
+/// idle case (all of them, for games that never raise signals) answer
+/// with one relaxed atomic load. Kept in lockstep with the queue pushes
+/// and pops so a mismatch can only make the pump take the mutex once
+/// more, never skip a queued signal.
+static PENDING_SIGNALS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn queue_signal(sig: i32, front: bool) {
+    let mut q = pending_signals().lock().unwrap_or_else(|e| e.into_inner());
+    if front {
+        q.push_front(sig);
+    } else {
+        q.push_back(sig);
+    }
+    PENDING_SIGNALS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Signal-pump hook: runs at every host dispatch safe point (see
 /// `Environment::dispatch_hook`). Guest handlers execute between guest
 /// calls - never in the middle of one - and while running, delivery is
 /// blocked (the core re-entrancy guard), matching POSIX semantics of a
 /// handler running with its own signal masked.
 pub fn pump_pending_signals(env: &mut Environment) {
+    if PENDING_SIGNALS.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+        return;
+    }
     for _ in 0..4 {
         let sig = {
             let mut q = pending_signals().lock().unwrap_or_else(|e| e.into_inner());
             match q.pop_front() {
-                Some(s) => s,
+                Some(s) => {
+                    PENDING_SIGNALS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                    s
+                }
                 None => break,
             }
         };
@@ -8644,10 +8677,7 @@ pub fn pump_pending_signals(env: &mut Environment) {
         };
         if mask & (1u32 << (sig - 1)) != 0 {
             // Blocked: put it back and stop for now.
-            pending_signals()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push_front(sig);
+            queue_signal(sig, true);
             break;
         }
         // Run the guest handler on the current thread's stack.
@@ -8670,10 +8700,7 @@ fn deliver_signal(env: &mut Environment, sig: i32) {
         return;
     }
     if handler != SIG_DFL {
-        pending_signals()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push_back(sig);
+        queue_signal(sig, false);
         return;
     }
     deliver_signal_default(env, sig);
@@ -8844,6 +8871,28 @@ fn s_sigismember(env: &mut Environment, regs: &mut Regs) {
         false
     };
     regs.set_ret_i64(if member { 1 } else { 0 });
+}
+
+
+/// `sched_get_priority_min(policy)` / `sched_get_priority_max(policy)` -
+/// Darwin reports 15 and 47 for every valid policy (SCHED_OTHER=1,
+/// SCHED_RR=2, SCHED_FIFO=4); thread priorities are advisory on iOS and
+/// Unity reads these bounds to map its own priority scale (ABR's startup
+/// hard-stopped on the missing symbol).
+fn sched_priority_bound(env: &Environment, regs: &mut Regs, value: u64) {
+    let policy = regs.arg_int(0) as i32;
+    match policy {
+        1 | 2 | 4 => regs.set_ret_int(value),
+        _ => fail(env, regs, DARWIN_EINVAL),
+    }
+}
+
+fn s_sched_get_priority_min(env: &mut Environment, regs: &mut Regs) {
+    sched_priority_bound(env, regs, 15);
+}
+
+fn s_sched_get_priority_max(env: &mut Environment, regs: &mut Regs) {
+    sched_priority_bound(env, regs, 47);
 }
 
 fn s_kill(env: &mut Environment, regs: &mut Regs) {
@@ -12810,6 +12859,8 @@ pub fn register(table: &mut Vec<(&'static str, HostFn)>) {
     table.push(("getpagesize", s_getpagesize));
     table.push(("getpgrp", s_getpgrp));
     table.push(("getpid", s_getpid));
+    table.push(("sched_get_priority_min", s_sched_get_priority_min));
+    table.push(("sched_get_priority_max", s_sched_get_priority_max));
     table.push(("getppid", s_getppid));
     table.push(("getprogname", s_getprogname));
     table.push(("getrlimit", s_getrlimit));
@@ -13785,6 +13836,38 @@ mod sysconf_tests {
         assert!(av > 0 && av <= phys, "av {av} phys {phys}");
         // _SC_NPROCESSORS_ONLN.
         assert!(sysconf_value(58) >= 1);
+    }
+}
+
+#[cfg(test)]
+mod sched_priority_tests {
+    use super::*;
+
+    #[test]
+    fn sched_priority_bounds_match_darwin() {
+        let mut env = Environment::new(Default::default());
+        let mut regs = Regs::new();
+        for policy in [1u64, 2, 4] {
+            regs.x[0] = policy;
+            s_sched_get_priority_min(&mut env, &mut regs);
+            assert_eq!(regs.x[0], 15, "Darwin min is 15 for policy {policy}");
+            regs.x[0] = policy;
+            s_sched_get_priority_max(&mut env, &mut regs);
+            assert_eq!(regs.x[0], 47, "Darwin max is 47 for policy {policy}");
+        }
+        // Unknown policy: -1 + errno EINVAL.
+        regs.x[0] = 99;
+        s_sched_get_priority_min(&mut env, &mut regs);
+        assert_eq!(regs.x[0] as i64, -1);
+        regs.x[0] = 0;
+        s_sched_get_priority_max(&mut env, &mut regs);
+        assert_eq!(regs.x[0] as i64, -1);
+    }
+
+    #[test]
+    fn signal_queue_gate_tracks_pending_signals() {
+        // The pump answers instantly from the atomic gate when idle.
+        assert_eq!(PENDING_SIGNALS.load(std::sync::atomic::Ordering::Relaxed), 0);
     }
 }
 

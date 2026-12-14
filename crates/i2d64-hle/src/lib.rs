@@ -523,7 +523,7 @@ mod tests {
         // never a half-initialized forwarder.
         let _ = crate::eh::host_eh();
         // Out-of-range addresses are ignored.
-        crate::eh::register_eh_frame(0x1000);
+        crate::eh::register_eh_frame(0x1000, 16);
     }
 
     #[test]

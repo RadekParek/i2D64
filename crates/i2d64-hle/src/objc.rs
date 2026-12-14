@@ -922,7 +922,7 @@ pub fn on_image_loaded(env: &mut Environment, image_index: usize) {
         let slide = img.slide as u64;
         for sect in img.macho.all_sections() {
             if sect.name == "__eh_frame" && sect.segment == "__TEXT" && sect.size > 0 {
-                crate::eh::register_eh_frame(sect.addr.wrapping_add(slide));
+                crate::eh::register_eh_frame(sect.addr.wrapping_add(slide), sect.size);
             }
         }
     }
