@@ -21,6 +21,29 @@ use std::collections::HashMap;
 pub struct HostFnEntry {
     pub name: String,
     pub func: HostFn,
+    /// Precomputed once at registration: whether this call is worth a
+    /// crash-ring entry. The check used to run name matching on EVERY
+    /// HLE call in trace mode (Minecraft: 100k+/sec).
+    pub ring_eligible: bool,
+}
+
+/// Whether a symbol is worth recording in the crash-call ring (see the
+/// noise policy in `i2d64_log::trace_is_noise` and the ARC/msgSend spam
+/// exclusions).
+fn compute_ring_eligible(name: &str) -> bool {
+    let clean = name.strip_prefix('_').unwrap_or(name);
+    let is_noisy_arc = matches!(
+        clean,
+        "objc_retain"
+            | "objc_release"
+            | "objc_autorelease"
+            | "objc_retainAutoreleasedReturnValue"
+            | "objc_autoreleaseReturnValue"
+            | "objc_retainAutorelease"
+            | "objc_retainAutoreleaseReturnValue"
+            | "objc_claimAutoreleasedReturnValue"
+    );
+    !is_noisy_arc && !clean.starts_with("objc_msgSend") && !i2d64_log::trace_is_noise(name.trim())
 }
 
 /// Look up `name` in a symbol table, tolerating the Mach-O
@@ -64,6 +87,7 @@ impl DyldRegistry {
         self.by_index.push(HostFnEntry {
             name: name.to_string(),
             func,
+            ring_eligible: compute_ring_eligible(name),
         });
         index
     }

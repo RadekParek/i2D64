@@ -4797,6 +4797,311 @@ fn plist_value_to_objc(env: &mut Environment, v: &i2d64_ipa::plist::Value) -> Gu
 }
 
 
+
+// ---------------------------------------------------------------------------
+// NSRegularExpression - real matching over the compact regex engine
+// ---------------------------------------------------------------------------
+
+fn regex_store() -> &'static std::sync::Mutex<std::collections::HashMap<u64, std::sync::Arc<crate::regex_lite::Regex>>>
+{
+    static TABLE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<u64, std::sync::Arc<crate::regex_lite::Regex>>>,
+    > = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// `+[NSRegularExpression regularExpressionWithPattern:options:error:]`.
+fn hm_nsregex_new(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
+    let Some(pattern) = crate::state(env).objc.read_nsstring(regs.x[2]) else {
+        regs.set_ret_int(0);
+        return;
+    };
+    let options = regs.x[3] as u32;
+    match crate::regex_lite::Regex::new(&pattern, options) {
+        Ok(re) => {
+            let obj = crate::state(env).objc.alloc_object("NSRegularExpression");
+            if let Some(o) = crate::state(env).objc.objects.get_mut(&obj) {
+                o.props.insert("pattern_len".to_string(), pattern.len() as u64);
+            }
+            regex_store()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(obj, std::sync::Arc::new(re));
+            regs.set_ret_int(obj);
+        }
+        Err(_) => {
+            regs.set_ret_int(0);
+        }
+    }
+}
+
+fn regex_of(env: &Environment, obj: GuestUSize) -> Option<std::sync::Arc<crate::regex_lite::Regex>> {
+    regex_store()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&obj)
+        .cloned()
+}
+
+fn text_checking_result(env: &mut Environment, m: &crate::regex_lite::Match) -> GuestUSize {
+    let obj = crate::state(env).objc.alloc_object("NSTextCheckingResult");
+    if let Some(o) = crate::state(env).objc.objects.get_mut(&obj) {
+        o.props.insert("range_loc".to_string(), m.start as u64);
+        o.props.insert("range_len".to_string(), (m.end - m.start) as u64);
+        o.props.insert("group_count".to_string(), m.groups.len() as u64);
+        for (i, g) in m.groups.iter().enumerate() {
+            let (loc, len) = match g {
+                Some((a, b)) => (*a as u64, (b - a) as u64),
+                None => (u64::MAX, 0),
+            };
+            o.props.insert(format!("g{i}_loc"), loc);
+            o.props.insert(format!("g{i}_len"), len);
+        }
+    }
+    obj
+}
+
+/// `-[NSTextCheckingResult range]` (NSRange: loc in x0, len in x1).
+fn hm_nstcr_range(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
+    let (loc, len) = match crate::state(env).objc.objects.get(&recv) {
+        Some(o) => (
+            o.props.get("range_loc").copied().unwrap_or(0),
+            o.props.get("range_len").copied().unwrap_or(0),
+        ),
+        None => (0, 0),
+    };
+    regs.x[0] = loc;
+    regs.x[1] = len;
+}
+
+/// `-[NSTextCheckingResult rangeAtIndex:]`.
+fn hm_nstcr_range_at(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
+    let idx = regs.x[2];
+    let (loc, len) = match crate::state(env).objc.objects.get(&recv) {
+        Some(o) => (
+            o.props.get(&format!("g{idx}_loc")).copied().unwrap_or(u64::MAX),
+            o.props.get(&format!("g{idx}_len")).copied().unwrap_or(0),
+        ),
+        None => (u64::MAX, 0),
+    };
+    regs.x[0] = loc;
+    regs.x[1] = len;
+}
+
+/// `-[NSTextCheckingResult numberOfRanges]`.
+fn hm_nstcr_number_of_ranges(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
+    let n = crate::state(env)
+        .objc
+        .objects
+        .get(&recv)
+        .and_then(|o| o.props.get("group_count").copied())
+        .unwrap_or(1);
+    regs.set_ret_int(n);
+}
+
+fn regex_text_range(env: &Environment, text: &str, loc: u64, len: u64) -> (usize, usize) {
+    let total = text.chars().count();
+    let start = (loc as usize).min(total);
+    let end = if len == u64::MAX {
+        total
+    } else {
+        (loc as usize + len as usize).min(total)
+    };
+    (start, end.max(start))
+}
+
+/// `-[NSRegularExpression numberOfMatchesInString:options:range:]`.
+fn hm_nsregex_count(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
+    let Some(re) = regex_of(env, recv) else {
+        regs.set_ret_int(0);
+        return;
+    };
+    let Some(text) = crate::state(env).objc.read_nsstring(regs.x[2]) else {
+        regs.set_ret_int(0);
+        return;
+    };
+    let (start, end) = regex_text_range(env, &text, regs.x[4], regs.x[5]);
+    let chars: Vec<char> = text.chars().skip(start).take(end - start).collect();
+    let n = re.find_iter(&chars, 0).len();
+    regs.set_ret_int(n as u64);
+}
+
+/// `-[NSRegularExpression firstMatchInString:options:range:]`.
+fn hm_nsregex_first(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
+    let Some(re) = regex_of(env, recv) else {
+        regs.set_ret_int(0);
+        return;
+    };
+    let Some(text) = crate::state(env).objc.read_nsstring(regs.x[2]) else {
+        regs.set_ret_int(0);
+        return;
+    };
+    let (start, end) = regex_text_range(env, &text, regs.x[4], regs.x[5]);
+    let chars: Vec<char> = text.chars().collect();
+    let window: Vec<char> = chars.iter().skip(start).take(end - start).copied().collect();
+    match re.find_at(&window, 0) {
+        Some(m) => {
+            // Rebase to full-string indices.
+            let mut m = m;
+            m.start += start;
+            m.end += start;
+            for g in m.groups.iter_mut() {
+                if let Some((a, b)) = g {
+                    *a += start;
+                    *b += start;
+                }
+            }
+            regs.set_ret_int(text_checking_result(env, &m));
+        }
+        None => regs.set_ret_int(0),
+    }
+}
+
+/// `-[NSRegularExpression matchesInString:options:range:]`.
+fn hm_nsregex_matches(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
+    let Some(re) = regex_of(env, recv) else {
+        regs.set_ret_int(0);
+        return;
+    };
+    let Some(text) = crate::state(env).objc.read_nsstring(regs.x[2]) else {
+        regs.set_ret_int(0);
+        return;
+    };
+    let (start, end) = regex_text_range(env, &text, regs.x[4], regs.x[5]);
+    let chars: Vec<char> = text.chars().collect();
+    let window: Vec<char> = chars.iter().skip(start).take(end - start).copied().collect();
+    let mut items = Vec::new();
+    for mut m in re.find_iter(&window, 0) {
+        m.start += start;
+        m.end += start;
+        for g in m.groups.iter_mut() {
+            if let Some((a, b)) = g {
+                *a += start;
+                *b += start;
+            }
+        }
+        items.push(text_checking_result(env, &m));
+    }
+    let arr = crate::state(env).objc.alloc_object("NSMutableArray");
+    if let Some(o) = crate::state(env).objc.objects.get_mut(&arr) {
+        o.array_val = items;
+    }
+    regs.set_ret_int(arr);
+}
+
+/// `-[NSRegularExpression stringByReplacingMatchesInString:options:range:withTemplate:]`
+/// - `$0`..`$9` and `\\N` group references.
+fn hm_nsregex_replace(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
+    let Some(re) = regex_of(env, recv) else {
+        regs.set_ret_int(regs.x[2]);
+        return;
+    };
+    let Some(text) = crate::state(env).objc.read_nsstring(regs.x[2]) else {
+        regs.set_ret_int(0);
+        return;
+    };
+    let Some(tmpl) = crate::state(env).objc.read_nsstring(regs.x[6]) else {
+        regs.set_ret_int(regs.x[2]);
+        return;
+    };
+    let (start, end) = regex_text_range(env, &text, regs.x[4], regs.x[5]);
+    let chars: Vec<char> = text.chars().collect();
+    let window: Vec<char> = chars.iter().skip(start).take(end - start).copied().collect();
+    let matches = re.find_iter(&window, 0);
+    let mut out = String::new();
+    out.extend(chars.iter().take(start));
+    let mut at = 0usize;
+    for m in &matches {
+        out.extend(window.iter().take(m.start).skip(at));
+        // Expand the template.
+        let mut tchars = tmpl.chars().peekable();
+        while let Some(c) = tchars.next() {
+            if (c == '$' && tchars.peek().is_some_and(|p| p.is_ascii_digit()))
+                || (c == '\\' && tchars.peek().is_some_and(|p| p.is_ascii_digit()))
+            {
+                let idx = tchars.next().unwrap_or('0') as usize - '0' as usize;
+                if let Some(Some((a, b))) = m.groups.get(idx) {
+                    out.extend(window.iter().take(*b).skip(*a));
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        at = m.end;
+    }
+    out.extend(window.iter().skip(at));
+    out.extend(chars.iter().skip(end));
+    let s = crate::state(env).objc.alloc_nsstring(&out);
+    regs.set_ret_int(s);
+}
+
+// ---------------------------------------------------------------------------
+// Compatibility: small Foundation APIs games hit in startup paths
+// ---------------------------------------------------------------------------
+
+/// `-[NSFileManager URLsForDirectory:inDomains:]` - real sandbox URLs for
+/// the standard directories (NSDocumentDirectory=9, NSLibraryDirectory=5,
+/// NSCachesDirectory=13, NSApplicationSupportDirectory=14).
+fn hm_nsfilemanager_urls_for_directory(
+    env: &mut Environment,
+    regs: &mut Regs,
+    _recv: GuestUSize,
+    _sel: &str,
+) {
+    let dir = regs.x[2];
+    let sub = match dir {
+        9 => "Documents",
+        5 => "Library",
+        13 => "Library/Caches",
+        14 => "Library/Application Support",
+        1 => "Documents", // NSApplicationDirectory
+        _ => "",
+    };
+    let sandbox = env.sandbox_root.clone();
+    let mut items = Vec::new();
+    if !sub.is_empty() {
+        let full = format!("{}/{sub}", sandbox.display());
+        let _ = std::fs::create_dir_all(&full);
+        let path_obj = crate::state(env).objc.alloc_nsstring(&full);
+        let url = crate::state(env).objc.alloc_object("NSURL");
+        if let Some(o) = crate::state(env).objc.objects.get_mut(&url) {
+            o.props.insert("path".to_string(), path_obj);
+        }
+        items.push(url);
+    }
+    let arr = crate::state(env).objc.alloc_object("NSMutableArray");
+    if let Some(o) = crate::state(env).objc.objects.get_mut(&arr) {
+        o.array_val = items;
+    }
+    regs.set_ret_int(arr);
+}
+
+/// `-[NSLocale displayNameForKey:value:]` - the display name of a value is
+/// the value itself for the identifiers games query.
+fn hm_nslocale_display_name(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
+    let value = crate::state(env)
+        .objc
+        .read_nsstring(regs.x[3])
+        .unwrap_or_default();
+    let obj = crate::state(env).objc.alloc_nsstring(&value);
+    regs.set_ret_int(obj);
+}
+
+/// `-[NSURL setResourceValue:forKey:error:]` - file attribute writes
+/// (NSFileProtectionKey and friends) succeed without side effects.
+fn hm_nsurl_set_resource_value(
+    env: &mut Environment,
+    regs: &mut Regs,
+    _recv: GuestUSize,
+    _sel: &str,
+) {
+    let err = regs.x[4];
+    if err != 0 {
+        unsafe { crate::guest_write_u64(err, 0) };
+    }
+    regs.set_ret_int(1);
+}
+
 // ---------------------------------------------------------------------------
 // NSKeyedUnarchiver - real keyed-archive decoding (NSKeyedArchiver format)
 // ---------------------------------------------------------------------------
@@ -6063,6 +6368,53 @@ fn hm_nsstring_size_with_font(env: &mut Environment, regs: &mut Regs, recv: Gues
         "NSKeyedUnarchiver",
         "unarchiveObjectWithData:",
         MethodImp::Host(hm_nskeyedunarchiver_data),
+    );
+    // NSRegularExpression - real matching (the compact engine).
+    objc.add_class_method(
+        "NSRegularExpression",
+        "regularExpressionWithPattern:options:error:",
+        MethodImp::Host(hm_nsregex_new),
+    );
+    for sel in [
+        "numberOfMatchesInString:options:range:",
+        "firstMatchInString:options:range:",
+        "matchesInString:options:range:",
+    ] {
+        let imp = match sel {
+            "numberOfMatchesInString:options:range:" => hm_nsregex_count,
+            "firstMatchInString:options:range:" => hm_nsregex_first,
+            _ => hm_nsregex_matches,
+        };
+        objc.add_instance_method("NSRegularExpression", sel, MethodImp::Host(imp));
+    }
+    objc.add_instance_method(
+        "NSRegularExpression",
+        "stringByReplacingMatchesInString:options:range:withTemplate:",
+        MethodImp::Host(hm_nsregex_replace),
+    );
+    for cls in ["NSTextCheckingResult", "NSTextCheckingResult"] {
+        objc.add_instance_method(cls, "range", MethodImp::Host(hm_nstcr_range));
+        objc.add_instance_method(cls, "rangeAtIndex:", MethodImp::Host(hm_nstcr_range_at));
+        objc.add_instance_method(
+            cls,
+            "numberOfRanges",
+            MethodImp::Host(hm_nstcr_number_of_ranges),
+        );
+    }
+    objc.add_instance_method(
+        "NSFileManager",
+        "URLsForDirectory:inDomains:",
+        MethodImp::Host(hm_nsfilemanager_urls_for_directory),
+    );
+    objc.add_instance_method(
+        "NSLocale",
+        "displayNameForKey:value:",
+        MethodImp::Host(hm_nslocale_display_name),
+    );
+    objc.add_instance_method(
+        "NSURL",
+        "setResourceValue:forKey:error:",
+        MethodImp::Host(hm_nsurl_set_resource_value),
     );
     objc.add_class_method("NSUUID", "UUID", MethodImp::Host(hm_nsuuid_new));
     objc.add_instance_method("NSUUID", "init", MethodImp::Host(hm_nsuuid_new));

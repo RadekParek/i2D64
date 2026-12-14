@@ -101,8 +101,14 @@ pub struct MethodHandle {
 pub struct ObjCState {
     /// Selector name -> guest C-string address (`SEL`).
     pub sel_to_addr: HashMap<String, GuestUSize>,
+    /// Leaked selector names by pointer (see `sel_name_ref`).
     /// Guest `SEL` address -> selector name.
     pub addr_to_sel: HashMap<GuestUSize, String>,
+    /// Leaked (`'static`) selector names keyed by selector pointer: the hot
+    /// msgSend path hands names to host IMPs on every call and cloning
+    /// Strings there cost more than many IMP bodies. Names are interned
+    /// for the process lifetime anyway.
+    pub sel_names_static: HashMap<GuestUSize, &'static str>,
     /// Class name -> ClassInfo.
     pub classes: HashMap<String, ClassInfo>,
     /// Guest class/metaclass pointer ->(class_name, is_metaclass).
@@ -199,6 +205,7 @@ impl ObjCState {
         Self {
             sel_to_addr: HashMap::new(),
             addr_to_sel: HashMap::new(),
+            sel_names_static: HashMap::new(),
             classes: HashMap::new(),
             ptr_to_class: HashMap::new(),
             objects: HashMap::new(),
@@ -241,11 +248,27 @@ impl ObjCState {
         let addr = guest_strdup(name);
         self.sel_to_addr.insert(name.to_string(), addr);
         self.addr_to_sel.insert(addr, name.to_string());
+        self.sel_names_static.insert(addr, Box::leak(name.to_string().into_boxed_str()));
         addr
     }
 
     /// Resolve a `SEL` pointer to its selector string. If the guest
     /// passed an un-interned C string pointer directly, read and intern it.
+    /// Zero-alloc selector name (process-lifetime string). Used by the
+    /// msgSend fast path when a host IMP needs the name.
+    pub fn sel_name_ref(&mut self, sel: GuestUSize) -> &'static str {
+        if sel == 0 {
+            return "";
+        }
+        if let Some(&s) = self.sel_names_static.get(&sel) {
+            return s;
+        }
+        let s = self.sel_name(sel);
+        let leaked: &'static str = Box::leak(s.into_boxed_str());
+        self.sel_names_static.insert(sel, leaked);
+        leaked
+    }
+
     pub fn sel_name(&mut self, sel: GuestUSize) -> String {
         if sel == 0 {
             return String::new();
@@ -2277,8 +2300,8 @@ pub fn s_objc_msgSend(env: &mut Environment, regs: &mut Regs) {
                     return;
                 }
                 Some(Some(MethodImp::Host(func))) => {
-                    let sel_name = crate::state(env).objc.sel_name(sel_ptr);
-                    func(env, regs, receiver, &sel_name);
+                    let sel_name = crate::state(env).objc.sel_name_ref(sel_ptr);
+                    func(env, regs, receiver, sel_name);
                     return;
                 }
                 _ => {}
@@ -2424,6 +2447,50 @@ pub fn s_objc_msgSendSuper2(env: &mut Environment, regs: &mut Regs) {
 /// (the fast path may only dispatch for initialized classes - first
 /// messages must take the full path through [dispatch_method]).
 fn fast_dispatch_key(
+    env: &mut Environment,
+    receiver: GuestUSize,
+) -> Option<(GuestUSize, bool, bool)> {
+    // Thread-local two-entry receiver cache: the same receivers (views,
+    // delegates, singletons) repeat constantly, so this skips up to five
+    // hash lookups per send. Entries are only stored for initialized
+    // classes; a stale class pointer degrades to a miss (the method
+    // caches then fall through to the full path, which re-resolves).
+    type RecvEntry = std::cell::Cell<(GuestUSize, GuestUSize, u8)>;
+    thread_local! {
+        static RECV_A: RecvEntry = const { std::cell::Cell::new((0, 0, 0)) };
+        static RECV_B: RecvEntry = const { std::cell::Cell::new((0, 0, 0)) };
+    }
+    let cached = RECV_A.with(|a| {
+        let v = a.get();
+        if v.0 == receiver {
+            return Some(v);
+        }
+        RECV_B.with(|b| {
+            let w = b.get();
+            if w.0 == receiver {
+                Some(w)
+            } else {
+                None
+            }
+        })
+    });
+    if let Some(v) = cached {
+        if v.2 & 2 != 0 {
+            return Some((v.1, v.2 & 1 != 0, true));
+        }
+    }
+    let result = fast_dispatch_key_slow(env, receiver);
+    if let Some((cp, is_cls, true)) = result {
+        let entry = (receiver, cp, (1u8 << 1) | if is_cls { 1 } else { 0 });
+        RECV_A.with(|a| {
+            let old = a.replace(entry);
+            RECV_B.with(|b| b.set(old));
+        });
+    }
+    result
+}
+
+fn fast_dispatch_key_slow(
     env: &mut Environment,
     receiver: GuestUSize,
 ) -> Option<(GuestUSize, bool, bool)> {

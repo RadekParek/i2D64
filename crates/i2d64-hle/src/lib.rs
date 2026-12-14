@@ -61,6 +61,7 @@ pub mod crypto;
 mod darwin_math;
 pub mod dispatch_pthread;
 pub mod eh;
+pub mod regex_lite;
 pub mod extra_apis;
 pub mod foundation;
 mod legacy_nib;

@@ -3535,6 +3535,63 @@ fn hm_uiscreen_scale(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, 
     regs.set_ret_f64(screen_scale(env));
 }
 
+
+// ---------------------------------------------------------------------------
+// Compatibility: startup/lifecycle shims seen missing in device logs
+// ---------------------------------------------------------------------------
+
+/// `-[UIDevice batteryState]` (UIDeviceBatteryStateUnplugged = 1).
+fn hm_uidevice_battery_state(_env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
+    regs.set_ret_int(1);
+}
+
+/// `-[UIDevice batteryLevel]` - full battery.
+fn hm_uidevice_battery_level(_env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
+    regs.set_ret_f32(1.0);
+}
+
+/// `-[UIDevice beginGeneratingDeviceOrientationNotifications]` / `end...` -
+/// orientation delivery already flows through the view controller path.
+fn hm_uidevice_noop(_env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
+    regs.set_ret_int(0);
+}
+
+/// UIViewController lifecycle forwards: base implementations are no-ops
+/// (guest subclasses override them and call super).
+fn hm_uiviewcontroller_noop(_env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
+    regs.set_ret_int(0);
+}
+
+/// `+[GCController controllers]` - empty list (discovery is not emulated).
+fn hm_gccontroller_controllers(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
+    let arr = crate::state(env).objc.alloc_object("NSMutableArray");
+    regs.set_ret_int(arr);
+}
+
+/// `+[GCController startWirelessControllerDiscoveryWithCompletionHandler:]` -
+/// nothing to discover; the completion handler is simply not invoked.
+fn hm_gccontroller_discovery(_env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
+    regs.set_ret_int(0);
+}
+
+/// `+[GCController stopWirelessControllerDiscovery]`.
+fn hm_gccontroller_stop(_env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
+    regs.set_ret_int(0);
+}
+
+/// `+[SLComposeViewController isAvailableForServiceType:]` - social
+/// compose is not available.
+fn hm_slcompose_available(_env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
+    regs.set_ret_int(0);
+}
+
+/// `-[CTTelephonyNetworkInfo subscriberCellularProvider]` /
+/// `currentRadioAccessTechnology` - nil, registered so startup does not
+/// log them as missing.
+fn hm_cttelephony_nil(_env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
+    regs.set_ret_int(0);
+}
+
 fn hm_uidevice_current(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
     let d = crate::state(env).graphics.current_device;
     regs.set_ret_int(d);
@@ -8392,6 +8449,63 @@ pub fn init(env: &mut Environment) {
     );
     for sel in ["model", "localizedModel", "name"] {
         objc.add_instance_method("UIDevice", sel, MethodImp::Host(hm_uidevice_model));
+    }
+    // Compatibility: startup/lifecycle shims from device logs.
+    objc.add_instance_method(
+        "UIDevice",
+        "batteryState",
+        MethodImp::Host(hm_uidevice_battery_state),
+    );
+    objc.add_instance_method(
+        "UIDevice",
+        "batteryLevel",
+        MethodImp::Host(hm_uidevice_battery_level),
+    );
+    for sel in [
+        "beginGeneratingDeviceOrientationNotifications",
+        "endGeneratingDeviceOrientationNotifications",
+    ] {
+        objc.add_instance_method("UIDevice", sel, MethodImp::Host(hm_uidevice_noop));
+    }
+    for sel in [
+        "viewWillAppear:",
+        "viewDidAppear:",
+        "viewWillDisappear:",
+        "viewDidDisappear:",
+        "viewDidLoad",
+    ] {
+        objc.add_instance_method("UIViewController", sel, MethodImp::Host(hm_uiviewcontroller_noop));
+    }
+    objc.add_class_method(
+        "GCController",
+        "controllers",
+        MethodImp::Host(hm_gccontroller_controllers),
+    );
+    objc.add_class_method(
+        "GCController",
+        "startWirelessControllerDiscoveryWithCompletionHandler:",
+        MethodImp::Host(hm_gccontroller_discovery),
+    );
+    objc.add_class_method(
+        "GCController",
+        "stopWirelessControllerDiscovery",
+        MethodImp::Host(hm_gccontroller_stop),
+    );
+    objc.add_class_method(
+        "SLComposeViewController",
+        "isAvailableForServiceType:",
+        MethodImp::Host(hm_slcompose_available),
+    );
+    for sel in [
+        "subscriberCellularProvider",
+        "currentRadioAccessTechnology",
+        "currentSubscriberCellularProvider",
+    ] {
+        objc.add_instance_method(
+            "CTTelephonyNetworkInfo",
+            sel,
+            MethodImp::Host(hm_cttelephony_nil),
+        );
     }
     objc.add_instance_method(
         "UIDevice",
