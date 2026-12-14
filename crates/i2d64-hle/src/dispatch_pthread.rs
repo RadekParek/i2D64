@@ -7340,6 +7340,211 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
     tables.extend_from_slice(entries);
 }
 
+// ---------------------------------------------------------------------------
+// C++ RTTI vtables
+// ---------------------------------------------------------------------------
+
+/// Names compare like `std::type_info` equality across images: pointer
+/// equality first, then the mangled name (the `__name` field at +8).
+/// Public for the Swift runtime's dynamic-cast type identity checks.
+pub unsafe fn rtti_names_equal_pub(a: u64, b: u64) -> bool {
+    rtti_names_equal(a, b)
+}
+
+unsafe fn rtti_names_equal(a: u64, b: u64) -> bool {
+    if a == b {
+        return true;
+    }
+    let na = crate::guest_read_u64(a + 8);
+    let nb = crate::guest_read_u64(b + 8);
+    if na == 0 || nb == 0 {
+        return false;
+    }
+    crate::guest_string(na) == crate::guest_string(nb)
+}
+
+/// `__class_type_info::__do_catch(thrown, adjusted_ptr, outer)` - same type
+/// only. Virtual slot 4 (vtable value + 32).
+unsafe extern "C" fn rtti_class_do_catch(this: u64, thrown: u64, _adj: u64, _outer: u32) -> u32 {
+    if rtti_names_equal(this, thrown) {
+        1
+    } else {
+        0
+    }
+}
+
+/// `__class_type_info::__do_upcast(dst_type, obj_ptr)` - slot 5 (+40).
+unsafe extern "C" fn rtti_class_do_upcast(this: u64, dst: u64, _adj: u64) -> u32 {
+    if rtti_names_equal(this, dst) {
+        1
+    } else {
+        0
+    }
+}
+
+unsafe fn rtti_virtual(up_this: u64, dst: u64, adj: u64, slot: u64) -> u32 {
+    let vt = crate::guest_read_u64(up_this);
+    let fn_ptr = crate::guest_read_u64(vt + slot);
+    if fn_ptr < 0x10000 {
+        return 0;
+    }
+    let f: extern "C" fn(u64, u64, u64) -> u32 = std::mem::transmute(fn_ptr);
+    f(up_this, dst, adj)
+}
+
+/// `__si_class_type_info::__do_upcast` - walk the single base chain (the
+/// primary base of a single-inheritance class sits at offset 0).
+unsafe extern "C" fn rtti_si_do_upcast(this: u64, dst: u64, adj: u64) -> u32 {
+    if rtti_names_equal(this, dst) {
+        return 1;
+    }
+    let base = crate::guest_read_u64(this + 16);
+    if base == 0 {
+        return 0;
+    }
+    rtti_virtual(base, dst, adj, 40)
+}
+
+/// `__si_class_type_info::__do_catch` - equal type, else upcast the thrown
+/// object to this base through the thrown type's own `__do_upcast`.
+unsafe extern "C" fn rtti_si_do_catch(this: u64, thrown: u64, adj: u64, _outer: u32) -> u32 {
+    if rtti_names_equal(this, thrown) {
+        return 1;
+    }
+    rtti_virtual(thrown, this, adj, 40)
+}
+
+/// `__vmi_class_type_info::__do_upcast` - walk the base list honouring the
+/// public bit and the recorded offsets (`offset_flags = offset<<8 | flags`).
+unsafe extern "C" fn rtti_vmi_do_upcast(this: u64, dst: u64, adj: u64) -> u32 {
+    if rtti_names_equal(this, dst) {
+        return 1;
+    }
+    let count = crate::guest_read_u32(this + 20) as u64;
+    if count > 16 {
+        return 0;
+    }
+    for i in 0..count {
+        let entry = this + 24 + i * 16;
+        let base = crate::guest_read_u64(entry);
+        let offset_flags = crate::guest_read_u64(entry + 8);
+        if base == 0 || offset_flags & 2 == 0 {
+            continue; // non-public base cannot be caught across the boundary
+        }
+        let offset = (offset_flags as i64) >> 8;
+        if rtti_virtual(base, dst, adj, 40) != 0 {
+            if adj != 0 && offset != 0 {
+                let p = crate::guest_read_u64(adj);
+                crate::guest_write_u64(adj, (p as i64).wrapping_add(offset) as u64);
+            }
+            return 1;
+        }
+    }
+    0
+}
+
+unsafe extern "C" fn rtti_vmi_do_catch(this: u64, thrown: u64, adj: u64, _outer: u32) -> u32 {
+    if rtti_names_equal(this, thrown) {
+        return 1;
+    }
+    rtti_virtual(thrown, this, adj, 40)
+}
+
+unsafe extern "C" fn rtti_is_pointer(_this: u64) -> u32 {
+    0
+}
+
+unsafe extern "C" fn rtti_noop(_this: u64) {}
+
+unsafe extern "C" fn rtti_deleting_dtor(this: u64) {
+    let _ = this;
+}
+
+/// Build a real vtable in guest memory: {offset-to-top, rtti, dtor, deleting
+/// dtor, __is_pointer_p, __is_function_p, __do_catch, __do_upcast}. The
+/// returned value is the OBJECT form (symbol + 16).
+fn build_rtti_vtable(do_catch: usize, do_upcast: usize) -> GuestUSize {
+    let vt = guest_malloc(128u64).to_bits();
+    if vt == 0 {
+        return 0;
+    }
+    unsafe {
+        crate::guest_zero(vt, 128);
+        // [0] offset-to-top, [8] rtti pointer: a self-referential typeinfo
+        // block is not needed by catch matching; leave the rtti slot as a
+        // stable dummy typeinfo object.
+        let rtti = guest_malloc(32u64).to_bits();
+        if rtti != 0 {
+            crate::guest_write_u64(rtti + 8, 0);
+        }
+        crate::guest_write_u64(vt + 8, rtti);
+        crate::guest_write_u64(vt + 16, rtti_noop as usize as u64);
+        crate::guest_write_u64(vt + 24, rtti_deleting_dtor as usize as u64);
+        crate::guest_write_u64(vt + 32, rtti_is_pointer as usize as u64);
+        crate::guest_write_u64(vt + 40, rtti_is_pointer as usize as u64);
+        crate::guest_write_u64(vt + 48, do_catch as u64);
+        crate::guest_write_u64(vt + 56, do_upcast as u64);
+    }
+    vt + 16
+}
+
+/// Resolve the HOST libc++abi's real vtable (object form = symbol + 16).
+fn host_rtti_vtable(mangled: &str) -> GuestUSize {
+    extern "C" {
+        fn dlsym(handle: *mut core::ffi::c_void, sym: *const core::ffi::c_char)
+            -> *mut core::ffi::c_void;
+    }
+    let cname = std::ffi::CString::new(mangled).unwrap_or_default();
+    let p = unsafe { dlsym(std::ptr::null_mut(), cname.as_ptr()) } as u64;
+    if p > 0x10000 {
+        p + 16
+    } else {
+        0
+    }
+}
+
+/// Register the C++ ABI RTTI vtables for guest typeinfo objects. These must
+/// be REAL vtables: catch matching calls `__do_catch` through them, and the
+/// previous dummy block aliased the iostream objects, so stream writes
+/// corrupted the vtable and virtual calls jumped into heap buffers (the
+/// ABSW2 SIGILL at a heap PC right after the JSON ParseError throw).
+fn register_rtti_vtables(env: &mut Environment) {
+    let kinds: [(&str, &str, u64, u64); 3] = [
+        (
+            "N10__cxxabiv117__class_type_infoE",
+            "_ZTVN10__cxxabiv117__class_type_infoE",
+            rtti_class_do_catch as usize as u64,
+            rtti_class_do_upcast as usize as u64,
+        ),
+        (
+            "N10__cxxabiv120__si_class_type_infoE",
+            "_ZTVN10__cxxabiv120__si_class_type_infoE",
+            rtti_si_do_catch as usize as u64,
+            rtti_si_do_upcast as usize as u64,
+        ),
+        (
+            "N10__cxxabiv121__vmi_class_type_infoE",
+            "_ZTVN10__cxxabiv121__vmi_class_type_infoE",
+            rtti_vmi_do_catch as usize as u64,
+            rtti_vmi_do_upcast as usize as u64,
+        ),
+    ];
+    for (name, mangled, do_catch, do_upcast) in kinds {
+        let value = host_rtti_vtable(mangled);
+        let (value, src) = if value != 0 {
+            (value, "host libc++abi")
+        } else {
+            (build_rtti_vtable(do_catch as usize, do_upcast as usize), "built-in")
+        };
+        if value == 0 {
+            continue;
+        }
+        i2d64_log::log_info!("RTTI vtable for {name}: {src}");
+        env.register_hle_variable(mangled, value);
+        env.register_hle_variable(&format!("__{mangled}"), value);
+    }
+}
+
 pub fn init(env: &mut Environment) {
     let main_q = crate::state(env).objc.alloc_object("OS_dispatch_queue");
     let global_q = crate::state(env).objc.alloc_object("OS_dispatch_queue");
@@ -7359,7 +7564,10 @@ pub fn init(env: &mut Environment) {
     env.register_hle_variable("_NSConcreteGlobalBlock", blk_cls);
     env.register_hle_variable("_NSConcreteMallocBlock", blk_cls);
 
-    // Allocate dummy stream/locale/vtable globals for libc++ / C++ ABI
+    // libc++ stream/locale globals + C++ ABI RTTI vtables. Every object
+    // gets its OWN storage: stream state writes must never alias each
+    // other or the RTTI vtables (the ABSW2 crash was a virtual call
+    // through a vtable that std::cout writes had corrupted).
     let cpp_globals = guest_malloc(2048).to_bits();
     if cpp_globals != 0 {
         env.register_hle_variable(CODECVT_CHAR_ID, cpp_globals + 96);
@@ -7385,27 +7593,36 @@ pub fn init(env: &mut Environment) {
         for sym in [COLLATE_CHAR_ID, COLLATE_CHAR_ID_ALT] {
             env.register_hle_variable(sym, cpp_globals + 240);
         }
-        for sym in [
-            "__ZNSt3__14coutE",
-            "_ZNSt3__14coutE",
-            "__ZNSt3__14cerrE",
-            "_ZNSt3__14cerrE",
-            "__ZNSt3__14clogE",
-            "_ZNSt3__14clogE",
-            "__ZNSt3__13cinE",
-            "_ZNSt3__13cinE",
-            "__ZSt7nothrow",
-            "_ZSt7nothrow",
-            "__ZTVN10__cxxabiv117__class_type_infoE",
-            "_ZTVN10__cxxabiv117__class_type_infoE",
-            "__ZTVN10__cxxabiv120__si_class_type_infoE",
-            "_ZTVN10__cxxabiv120__si_class_type_infoE",
-            "__ZTVN10__cxxabiv121__vmi_class_type_infoE",
-            "_ZTVN10__cxxabiv121__vmi_class_type_infoE",
-        ] {
-            env.register_hle_variable(sym, cpp_globals + 64);
+    }
+    // std::cout/cerr/clog/cin: one 256-byte zeroed object each.
+    for (i, names) in [
+        ["__ZNSt3__14coutE", "_ZNSt3__14coutE"],
+        ["__ZNSt3__14cerrE", "_ZNSt3__14cerrE"],
+        ["__ZNSt3__14clogE", "_ZNSt3__14clogE"],
+        ["__ZNSt3__13cinE", "_ZNSt3__13cinE"],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let obj = guest_malloc(256u64).to_bits();
+        if obj == 0 {
+            continue;
+        }
+        unsafe { crate::guest_zero(obj, 256) };
+        for sym in names {
+            env.register_hle_variable(sym, obj);
+        }
+        let _ = i;
+    }
+    for sym in ["__ZSt7nothrow", "_ZSt7nothrow"] {
+        let obj = guest_malloc(16u64).to_bits();
+        if obj != 0 {
+            unsafe { crate::guest_zero(obj, 16) };
+            env.register_hle_variable(sym, obj);
         }
     }
+    // Real RTTI vtables (host libc++abi when available, built-in otherwise).
+    register_rtti_vtables(env);
 }
 
 #[cfg(test)]

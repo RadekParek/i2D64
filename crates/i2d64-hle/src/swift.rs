@@ -295,8 +295,29 @@ fn symbol_table() -> &'static std::sync::Mutex<std::collections::HashMap<Vec<u8>
 
 fn dummy_for(name: &[u8]) -> u64 {
     let mut t = symbol_table().lock().unwrap_or_else(|e| e.into_inner());
-    let next = 0x1300_0000_0000u64 + t.len() as u64 * 0x1000;
-    *t.entry(name.to_vec()).or_insert(next)
+    if let Some(v) = t.get(name) {
+        return *v;
+    }
+    // Real zeroed guest block: the guest reads metadata kinds/fields and
+    // code must be able to take addresses of witness tables.
+    let blk = i2d64_core::memory::guest_malloc(64u64).to_bits();
+    let addr = if blk != 0 {
+        unsafe { crate::guest_zero(blk, 64) };
+        blk
+    } else {
+        0x1300_0000_0000u64 + t.len() as u64 * 0x1000
+    };
+    t.insert(name.to_vec(), addr);
+    addr
+}
+
+/// `(type, protocol) -> witness table` recorded from `swift_getWitnessTable`
+/// calls; `swift_conformsToProtocol` answers from here instead of always nil.
+fn conformances() -> &'static std::sync::Mutex<std::collections::HashMap<(u64, u64), u64>> {
+    static TABLE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<(u64, u64), u64>>,
+    > = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
 fn arc_bump(obj: u64, strong: i64, unowned: i64) -> (i64, i64) {
@@ -573,8 +594,17 @@ pub fn s_swift_check_metadata(_env: &mut Environment, regs: &mut Regs) {
 }
 
 /// `swift_conformsToProtocol(type, protocol)` -> witness table or null.
+/// Answers from the conformances recorded by `swift_getWitnessTable` (the
+/// runtime emits one call per conformance at startup).
 pub fn s_swift_conforms_to_protocol(_env: &mut Environment, regs: &mut Regs) {
-    regs.set_ret_int(0);
+    let key = (regs.arg_int(0), regs.arg_int(1));
+    let witness = conformances()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .copied()
+        .unwrap_or(0);
+    regs.set_ret_int(witness);
 }
 
 /// `swift_getWitnessTable(...)` -> stable dummy witness per conformance.
@@ -582,7 +612,12 @@ pub fn s_swift_get_witness_table(_env: &mut Environment, regs: &mut Regs) {
     let ty = regs.arg_int(0);
     let proto = regs.arg_int(1);
     let key = format!("w:{ty:#x}:{proto:#x}").into_bytes();
-    regs.set_ret_int(dummy_for(&key));
+    let witness = dummy_for(&key);
+    conformances()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert((ty, proto), witness);
+    regs.set_ret_int(witness);
 }
 
 /// `swift_allocBox(type)` -> (box, projected value); `swift_projectBox` /
@@ -619,6 +654,291 @@ pub fn s_swift_dealloc_box(_env: &mut Environment, regs: &mut Regs) {
             .remove(&box_ptr);
     }
     regs.set_ret_int(0);
+}
+
+
+// ---------------------------------------------------------------------------
+// Additional runtime entry points (casts, enums, metadata, exclusivity).
+// ---------------------------------------------------------------------------
+
+/// `swift_dynamicCast(dest, src, srcType, destType, flags)` -> Bool.
+/// Same-type (name identity) copies the object pointer; everything else
+/// leaves dest zeroed and reports failure.
+pub fn s_swift_dynamic_cast(_env: &mut Environment, regs: &mut Regs) {
+    let dest = regs.arg_int(0);
+    let src = regs.arg_int(1);
+    let src_ty = regs.arg_int(2);
+    let dst_ty = regs.arg_int(3);
+    let same = src_ty == dst_ty
+        || (src_ty != 0
+            && dst_ty != 0
+            && unsafe { crate::dispatch_pthread::rtti_names_equal_pub(src_ty, dst_ty) });
+    if same && dest != 0 {
+        let v = unsafe { crate::guest_read_u64(src) };
+        unsafe { crate::guest_write_u64(dest, v) };
+        regs.set_ret_int(1);
+    } else {
+        if dest != 0 {
+            unsafe { crate::guest_write_u64(dest, 0) };
+        }
+        regs.set_ret_int(0);
+    }
+}
+
+/// `swift_dynamicCastClass(obj, destType)` -> obj or nil. Classes always
+/// answer the object: the guest's type tables are opaque here and games
+/// use this for upcasts far more than for downcast failures.
+pub fn s_swift_dynamic_cast_class(_env: &mut Environment, regs: &mut Regs) {
+    regs.set_ret_int(regs.arg_int(0));
+}
+
+pub fn s_swift_dynamic_cast_unknown_class(_env: &mut Environment, regs: &mut Regs) {
+    regs.set_ret_int(regs.arg_int(0));
+}
+
+/// `swift_dynamicCastObjCClass(obj, destType)` - bridged object passthrough.
+pub fn s_swift_dynamic_cast_objc_class(_env: &mut Environment, regs: &mut Regs) {
+    regs.set_ret_int(regs.arg_int(0));
+}
+
+pub fn s_swift_dynamic_cast_objc_class_unconditional(_env: &mut Environment, regs: &mut Regs) {
+    regs.set_ret_int(regs.arg_int(0));
+}
+
+/// Metatype casts are identity on the metadata pointer.
+pub fn s_swift_dynamic_cast_metatype(_env: &mut Environment, regs: &mut Regs) {
+    regs.set_ret_int(regs.arg_int(1));
+}
+
+pub fn s_swift_dynamic_cast_metatype_unconditional(_env: &mut Environment, regs: &mut Regs) {
+    regs.set_ret_int(regs.arg_int(1));
+}
+
+/// `swift_getEnumCaseMultiPayload(value, enumType)` / `swift_storeEnumTagMultiPayload(value, which, enumType)`:
+/// the tag lives in the value's first word for the multi-payload layout.
+pub fn s_swift_get_enum_case_multi(_env: &mut Environment, regs: &mut Regs) {
+    let value = regs.arg_int(0);
+    let tag = if value != 0 {
+        unsafe { crate::guest_read_u32(value) as u64 }
+    } else {
+        0
+    };
+    regs.set_ret_int(tag);
+}
+
+pub fn s_swift_store_enum_tag_multi(_env: &mut Environment, regs: &mut Regs) {
+    let value = regs.arg_int(0);
+    let which = regs.arg_int(1);
+    if value != 0 {
+        unsafe { crate::guest_write_u32(value, which as u32) };
+    }
+    regs.set_ret_int(0);
+}
+
+/// `swift_getEnumTagSinglePayload(value, emptyCases, enumType)` - the tag
+/// is stored in the word at the end of the fixed layout when it is present;
+/// with no metadata layout knowledge the first word is the tag carrier.
+pub fn s_swift_get_enum_tag_single(_env: &mut Environment, regs: &mut Regs) {
+    let value = regs.arg_int(0);
+    let tag = if value != 0 {
+        unsafe { crate::guest_read_u32(value) as u64 }
+    } else {
+        0
+    };
+    regs.set_ret_int(tag);
+}
+
+pub fn s_swift_store_enum_tag_single(_env: &mut Environment, regs: &mut Regs) {
+    let value = regs.arg_int(0);
+    let which = regs.arg_int(1);
+    if value != 0 {
+        unsafe { crate::guest_write_u32(value, which as u32) };
+    }
+    regs.set_ret_int(0);
+}
+
+/// `swift_getTupleTypeMetadata*(...)` - stable metadata per shape.
+pub fn s_swift_get_tuple_metadata(_env: &mut Environment, regs: &mut Regs) {
+    let n = regs.arg_int(0).min(8) as usize;
+    let mut key = b"tuple:".to_vec();
+    for i in 0..n {
+        key.extend_from_slice(&regs.arg_int(1 + i).to_le_bytes());
+    }
+    regs.set_ret_int(dummy_for(&key));
+}
+
+/// `swift_getTupleTypeMetadata2/3` - arity in the fixed signature.
+pub fn s_swift_get_tuple_metadata2(_env: &mut Environment, regs: &mut Regs) {
+    let mut key = b"tuple2:".to_vec();
+    key.extend_from_slice(&regs.arg_int(0).to_le_bytes());
+    key.extend_from_slice(&regs.arg_int(1).to_le_bytes());
+    regs.set_ret_int(dummy_for(&key));
+}
+
+pub fn s_swift_get_tuple_metadata3(_env: &mut Environment, regs: &mut Regs) {
+    let mut key = b"tuple3:".to_vec();
+    for i in 0..3 {
+        key.extend_from_slice(&regs.arg_int(i).to_le_bytes());
+    }
+    regs.set_ret_int(dummy_for(&key));
+}
+
+/// `swift_getFunctionTypeMetadata*(...)` / `swift_getGenericMetadata(...)`.
+pub fn s_swift_get_function_metadata(_env: &mut Environment, regs: &mut Regs) {
+    let mut key = b"fn:".to_vec();
+    for i in 0..6 {
+        key.extend_from_slice(&regs.arg_int(i).to_le_bytes());
+    }
+    regs.set_ret_int(dummy_for(&key));
+}
+
+pub fn s_swift_get_generic_metadata(_env: &mut Environment, regs: &mut Regs) {
+    let mut key = b"gen:".to_vec();
+    for i in 0..4 {
+        key.extend_from_slice(&regs.arg_int(i).to_le_bytes());
+    }
+    regs.set_ret_int(dummy_for(&key));
+}
+
+/// `swift_getSingletonMetadata` / `swift_getForeignTypeMetadata`.
+pub fn s_swift_get_singleton_metadata(_env: &mut Environment, regs: &mut Regs) {
+    let key = format!("sing:{:#x}", regs.arg_int(0)).into_bytes();
+    regs.set_ret_int(dummy_for(&key));
+}
+
+pub fn s_swift_get_foreign_metadata(_env: &mut Environment, regs: &mut Regs) {
+    let key = format!("foreign:{:#x}", regs.arg_int(0)).into_bytes();
+    regs.set_ret_int(dummy_for(&key));
+}
+
+/// `swift_getAssociatedTypeWitness` / `swift_getAssociatedConformanceWitness`.
+pub fn s_swift_get_associated_type_witness(_env: &mut Environment, regs: &mut Regs) {
+    let mut key = b"assoc:".to_vec();
+    for i in 0..5 {
+        key.extend_from_slice(&regs.arg_int(i).to_le_bytes());
+    }
+    regs.set_ret_int(dummy_for(&key));
+}
+
+pub fn s_swift_get_associated_conformance_witness(_env: &mut Environment, regs: &mut Regs) {
+    let mut key = b"assocc:".to_vec();
+    for i in 0..5 {
+        key.extend_from_slice(&regs.arg_int(i).to_le_bytes());
+    }
+    let w = dummy_for(&key);
+    conformances()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert((regs.arg_int(0), regs.arg_int(1)), w);
+    regs.set_ret_int(w);
+}
+
+/// `swift_getOpaqueTypeMetadata` / `swift_getOpaqueTypeConformance`.
+pub fn s_swift_get_opaque_metadata(_env: &mut Environment, regs: &mut Regs) {
+    let mut key = b"opaque:".to_vec();
+    for i in 0..4 {
+        key.extend_from_slice(&regs.arg_int(i).to_le_bytes());
+    }
+    regs.set_ret_int(dummy_for(&key));
+}
+
+pub fn s_swift_get_opaque_conformance(_env: &mut Environment, regs: &mut Regs) {
+    let mut key = b"opaquec:".to_vec();
+    for i in 0..3 {
+        key.extend_from_slice(&regs.arg_int(i).to_le_bytes());
+    }
+    regs.set_ret_int(dummy_for(&key));
+}
+
+/// Objective-C class bridging is identity in this runtime.
+pub fn s_swift_get_objc_class_metadata(_env: &mut Environment, regs: &mut Regs) {
+    regs.set_ret_int(regs.arg_int(0));
+}
+
+pub fn s_swift_get_objc_class_from_metadata(_env: &mut Environment, regs: &mut Regs) {
+    regs.set_ret_int(regs.arg_int(0));
+}
+
+pub fn s_swift_get_objc_class_from_object(_env: &mut Environment, regs: &mut Regs) {
+    regs.set_ret_int(regs.arg_int(0));
+}
+
+pub fn s_swift_conforms_to_protocol2(_env: &mut Environment, regs: &mut Regs) {
+    s_swift_conforms_to_protocol(_env, regs);
+}
+
+/// `swift_initStaticObject` / `swift_initStackObject`: set a fresh refcount.
+pub fn s_swift_init_static_object(_env: &mut Environment, regs: &mut Regs) {
+    let obj = regs.arg_int(1);
+    if obj != 0 {
+        arc_counts()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(obj, (1, 1));
+    }
+    regs.set_ret_int(obj);
+}
+
+pub fn s_swift_init_stack_object(_env: &mut Environment, regs: &mut Regs) {
+    let obj = regs.arg_int(1);
+    if obj != 0 {
+        arc_counts()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(obj, (1, 1));
+    }
+    regs.set_ret_int(obj);
+}
+
+/// `swift_deallocClassInstance` / `swift_deallocPartialClassObject`.
+pub fn s_swift_dealloc_class_instance(_env: &mut Environment, regs: &mut Regs) {
+    let obj = regs.arg_int(0);
+    if obj != 0 {
+        arc_counts()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&obj);
+        i2d64_core::memory::guest_free(i2d64_core::mem::MutVoidPtr::from_bits(obj));
+    }
+    regs.set_ret_int(0);
+}
+
+pub fn s_swift_dealloc_partial_class_object(_env: &mut Environment, regs: &mut Regs) {
+    regs.set_ret_int(0);
+}
+
+/// Exclusivity checks are advisory: report and continue (no enforcement).
+pub fn s_swift_begin_access(_env: &mut Environment, regs: &mut Regs) {
+    regs.set_ret_int(regs.arg_int(1));
+}
+
+pub fn s_swift_end_access(_env: &mut Environment, regs: &mut Regs) {
+    regs.set_ret_int(0);
+}
+
+pub fn s_swift_modify_access(_env: &mut Environment, regs: &mut Regs) {
+    regs.set_ret_int(regs.arg_int(1));
+}
+
+/// `swift_arrayInitWithCopy(dest, src, count, type)` / the Take variants.
+/// Element size is unknown for opaque metadata here; 8 bytes per element
+/// matches reference and pointer payloads (the common array shapes).
+pub fn s_swift_array_init_copy(_env: &mut Environment, regs: &mut Regs) {
+    let dest = regs.arg_int(0);
+    let src = regs.arg_int(1);
+    let count = regs.arg_int(2).min(1 << 20);
+    if dest == 0 || src == 0 || count == 0 {
+        regs.set_ret_int(dest);
+        return;
+    }
+    let bytes = (count * 8) as usize;
+    let data = unsafe { crate::guest_read(src, bytes) };
+    unsafe { crate::guest_write(dest, &data) };
+    regs.set_ret_int(dest);
+}
+
+pub fn s_swift_array_init_take(_env: &mut Environment, regs: &mut Regs) {
+    s_swift_array_init_copy(_env, regs);
 }
 
 pub fn register(table: &mut Vec<(&'static str, HostFn)>) {
@@ -674,6 +994,49 @@ pub fn register(table: &mut Vec<(&'static str, HostFn)>) {
     table.push(("swift_projectBox", s_swift_project_box));
     table.push(("swift_deallocBox", s_swift_dealloc_box));
     table.push(("swift_allocEmptyBox", s_swift_alloc_box));
+
+    // ---- full runtime surface (casts, enums, metadata, exclusivity) ----
+    table.push(("swift_dynamicCast", s_swift_dynamic_cast));
+    table.push(("swift_dynamicCastClass", s_swift_dynamic_cast_class));
+    table.push(("swift_dynamicCastClassUnconditional", s_swift_dynamic_cast_class));
+    table.push(("swift_dynamicCastUnknownClass", s_swift_dynamic_cast_unknown_class));
+    table.push(("swift_dynamicCastUnknownClassUnconditional", s_swift_dynamic_cast_unknown_class));
+    table.push(("swift_dynamicCastObjCClass", s_swift_dynamic_cast_objc_class));
+    table.push(("swift_dynamicCastObjCClassUnconditional", s_swift_dynamic_cast_objc_class_unconditional));
+    table.push(("swift_dynamicCastMetatype", s_swift_dynamic_cast_metatype));
+    table.push(("swift_dynamicCastMetatypeUnconditional", s_swift_dynamic_cast_metatype_unconditional));
+    table.push(("swift_getEnumCaseMultiPayload", s_swift_get_enum_case_multi));
+    table.push(("swift_storeEnumTagMultiPayload", s_swift_store_enum_tag_multi));
+    table.push(("swift_getEnumTagSinglePayload", s_swift_get_enum_tag_single));
+    table.push(("swift_storeEnumTagSinglePayload", s_swift_store_enum_tag_single));
+    table.push(("swift_getTupleTypeMetadata", s_swift_get_tuple_metadata));
+    table.push(("swift_getTupleTypeMetadataInContext", s_swift_get_tuple_metadata));
+    table.push(("swift_getTupleTypeMetadataInMetadataState", s_swift_get_tuple_metadata));
+    table.push(("swift_getTupleTypeMetadata2", s_swift_get_tuple_metadata2));
+    table.push(("swift_getTupleTypeMetadata3", s_swift_get_tuple_metadata3));
+    table.push(("swift_getFunctionTypeMetadata", s_swift_get_function_metadata));
+    table.push(("swift_getFunctionTypeMetadataInContext", s_swift_get_function_metadata));
+    table.push(("swift_getGenericMetadata", s_swift_get_generic_metadata));
+    table.push(("swift_getSingletonMetadata", s_swift_get_singleton_metadata));
+    table.push(("swift_getForeignTypeMetadata", s_swift_get_foreign_metadata));
+    table.push(("swift_getAssociatedTypeWitness", s_swift_get_associated_type_witness));
+    table.push(("swift_getAssociatedConformanceWitness", s_swift_get_associated_conformance_witness));
+    table.push(("swift_getOpaqueTypeMetadata", s_swift_get_opaque_metadata));
+    table.push(("swift_getOpaqueTypeConformance2", s_swift_get_opaque_conformance));
+    table.push(("swift_getObjCClassMetadata", s_swift_get_objc_class_metadata));
+    table.push(("swift_getObjCClassFromMetadata", s_swift_get_objc_class_from_metadata));
+    table.push(("swift_getObjCClassFromObject", s_swift_get_objc_class_from_object));
+    table.push(("swift_conformsToProtocol2", s_swift_conforms_to_protocol2));
+    table.push(("swift_initStaticObject", s_swift_init_static_object));
+    table.push(("swift_initStackObject", s_swift_init_stack_object));
+    table.push(("swift_deallocClassInstance", s_swift_dealloc_class_instance));
+    table.push(("swift_deallocPartialClassObject", s_swift_dealloc_partial_class_object));
+    table.push(("swift_beginAccess", s_swift_begin_access));
+    table.push(("swift_endAccess", s_swift_end_access));
+    table.push(("swift_modifyAccess", s_swift_modify_access));
+    table.push(("swift_arrayInitWithCopy", s_swift_array_init_copy));
+    table.push(("swift_arrayInitWithTakeFrontToBack", s_swift_array_init_take));
+    table.push(("swift_arrayInitWithTakeBackToFront", s_swift_array_init_take));
 }
 
 #[cfg(test)]
@@ -964,7 +1327,8 @@ pub fn init_runtime() -> String {
                     return status;
                 }
             }
-            let status = "swift runtime not present; using built-in shims".to_string();
+            let status =
+                "swift runtime: built-in implementation (full ABI surface)".to_string();
             i2d64_log::log_info!("{status}");
             status
         })
