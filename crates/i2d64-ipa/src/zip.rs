@@ -8,9 +8,10 @@
 //! ([ZipArchive]) and seekable on-disk files ([FileZipArchive]).
 
 use crate::inflate::{inflate, inflate_prefix};
+use flate2::read::DeflateDecoder;
 use std::fmt;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -578,15 +579,14 @@ impl FileZipArchive {
         }
     }
 
-    /// Extract `entry` to `out_path`, streaming stored (`method == 0`) entries in
-    /// 256 KB chunks so multi-gigabyte game assets do not require contiguous RAM.
+    /// Extract `entry` to `out_path`, streaming both stored and DEFLATE entries
+    /// so large game bundles do not require contiguous RAM.
     pub fn extract_entry_to_file(
         &mut self,
         entry: &ZipEntryInfo,
         out_path: &Path,
         max_output: usize,
     ) -> Result<(), ZipError> {
-        use std::io::Write;
         if entry.method == 0 {
             let data_start = self.seek_to_entry_data(entry)?;
             let avail = self.file_len.saturating_sub(data_start);
@@ -605,8 +605,68 @@ impl FileZipArchive {
             }
             return Ok(());
         }
-        let bytes = self.read_entry_info(entry, max_output)?;
-        std::fs::write(out_path, &bytes).map_err(|_| ZipError::Truncated)
+        if entry.method != 8 {
+            return Err(ZipError::UnsupportedMethod(entry.method));
+        }
+        if entry.uncompressed_size != 0xffff_ffff && entry.uncompressed_size > max_output as u64 {
+            return Err(ZipError::TooLarge);
+        }
+
+        let data_start = self.seek_to_entry_data(entry)?;
+        let available = self.file_len.saturating_sub(data_start);
+        if entry.compressed_size > available {
+            return Err(ZipError::Truncated);
+        }
+
+        let mut out = File::create(out_path).map_err(|_| ZipError::Truncated)?;
+        let result = (|| {
+            let compressed = (&mut self.file).take(entry.compressed_size);
+            let mut decoder = DeflateDecoder::new(compressed);
+            let mut chunk = [0u8; 256 * 1024];
+            let mut total = 0u64;
+            let mut crc = 0xffff_ffffu32;
+
+            loop {
+                let count = decoder.read(&mut chunk).map_err(|_| ZipError::Truncated)?;
+                if count == 0 {
+                    break;
+                }
+                total = total.checked_add(count as u64).ok_or(ZipError::TooLarge)?;
+                if total > max_output as u64
+                    || (entry.uncompressed_size != 0
+                        && entry.uncompressed_size != 0xffff_ffff
+                        && total > entry.uncompressed_size)
+                {
+                    return Err(ZipError::TooLarge);
+                }
+
+                for &byte in &chunk[..count] {
+                    crc = CRC_TABLE[((crc ^ byte as u32) & 0xff) as usize] ^ (crc >> 8);
+                }
+                out.write_all(&chunk[..count])
+                    .map_err(|_| ZipError::Truncated)?;
+            }
+
+            if entry.uncompressed_size != 0
+                && entry.uncompressed_size != 0xffff_ffff
+                && total != entry.uncompressed_size
+            {
+                return Err(ZipError::Truncated);
+            }
+            let actual_crc = crc ^ 0xffff_ffff;
+            if actual_crc != entry.crc32 {
+                return Err(ZipError::BadCrc {
+                    expected: entry.crc32,
+                    actual: actual_crc,
+                });
+            }
+            out.flush().map_err(|_| ZipError::Truncated)
+        })();
+
+        if result.is_err() {
+            let _ = std::fs::remove_file(out_path);
+        }
+        result
     }
 }
 
@@ -624,6 +684,38 @@ mod tests {
         assert_eq!(stored, b"<plist>stored</plist>");
         let deflated = archive.read_entry("Test.app/data.bin", 4096).unwrap();
         assert_eq!(deflated, b"deflated-data-".repeat(20));
+    }
+
+    #[test]
+    fn file_extraction_streams_deflate_and_checks_integrity() {
+        let path = std::env::temp_dir().join(format!("i2d64-zip-{}.zip", std::process::id()));
+        let out_path = std::env::temp_dir().join(format!("i2d64-zip-{}.out", std::process::id()));
+        std::fs::write(&path, ZIP_FIXTURE).unwrap();
+        let mut archive = FileZipArchive::open(&path).unwrap();
+        let entry = archive.find("Test.app/data.bin").unwrap();
+        archive
+            .extract_entry_to_file(&entry, &out_path, 4096)
+            .unwrap();
+        assert_eq!(
+            std::fs::read(&out_path).unwrap(),
+            b"deflated-data-".repeat(20)
+        );
+        std::fs::remove_file(&out_path).unwrap();
+
+        let mut bad_crc = entry.clone();
+        bad_crc.crc32 ^= 1;
+        assert!(matches!(
+            archive.extract_entry_to_file(&bad_crc, &out_path, 4096),
+            Err(ZipError::BadCrc { .. })
+        ));
+        assert!(!out_path.exists());
+
+        assert!(matches!(
+            archive.extract_entry_to_file(&entry, &out_path, 2),
+            Err(ZipError::TooLarge)
+        ));
+        assert!(!out_path.exists());
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]

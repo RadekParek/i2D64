@@ -10,6 +10,7 @@ description = "IPA/.app scanning, plist parsing, ZIP reading and image decoding 
 [dependencies]
 i2d64-core = { path = "../i2d64-core" }
 i2d64-log = { path = "../i2d64-log" }
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 
 [lints]
 workspace = true
