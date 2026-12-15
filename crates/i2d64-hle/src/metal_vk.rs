@@ -18,6 +18,8 @@ use i2d64_core::env::Environment;
 use i2d64_core::mem::GuestUSize;
 use i2d64_core::memory::guest_malloc;
 use i2d64_log::{log_info, log_once};
+#[cfg(target_os = "android")]
+use i2d64_log::log_warn;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
