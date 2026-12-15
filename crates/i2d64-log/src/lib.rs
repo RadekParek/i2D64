@@ -37,6 +37,7 @@ use std::collections::VecDeque;
 use std::fs::File;
 use std::io::Write;
 use std::sync::Mutex;
+use std::sync::atomic::AtomicU64;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Version reported in crash reports. The workspace version is the single
@@ -296,6 +297,64 @@ fn push_ring<T>(ring: &mut VecDeque<T>, capacity: usize, value: T) {
 }
 
 static LOGGER: Mutex<Option<Logger>> = Mutex::new(None);
+
+// ---- always-on lock-free call breadcrumbs ---------------------------------
+//
+// The rich call ring (record_call_raw) only fills when tracing is on -
+// but crashes need the last HLE calls REGARDLESS (an untraced ABR run
+// died with "no HLE calls recorded yet" and no suspect at all). This
+// ring is always fed: four relaxed atomics per call, no lock, no alloc.
+// The symbol names live in the process-global dyld registry (never
+// freed), so the stored pointers stay valid until the crash reader
+// formats them.
+const FAST_CALL_SLOTS: usize = 64;
+const FAST_CALL_MASK: usize = FAST_CALL_SLOTS - 1;
+static FAST_CALL_PTR: [AtomicU64; FAST_CALL_SLOTS] = [const { AtomicU64::new(0) }; FAST_CALL_SLOTS];
+static FAST_CALL_LEN: [AtomicU64; FAST_CALL_SLOTS] = [const { AtomicU64::new(0) }; FAST_CALL_SLOTS];
+static FAST_CALL_PC: [AtomicU64; FAST_CALL_SLOTS] = [const { AtomicU64::new(0) }; FAST_CALL_SLOTS];
+static FAST_CALL_AUX: [AtomicU64; FAST_CALL_SLOTS] = [const { AtomicU64::new(0) }; FAST_CALL_SLOTS];
+static FAST_CALL_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// One breadcrumb: which HLE symbol ran, from which guest PC, with what
+/// return value. Cheap enough for every dispatch.
+pub fn note_call_fast(sym: &str, pc: u64, ret: u64, tid: u32) {
+    let seq = FAST_CALL_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let i = (seq as usize) & FAST_CALL_MASK;
+    // Publish the payload first; the pointer store is the publish flag.
+    FAST_CALL_PC[i].store(pc, std::sync::atomic::Ordering::Relaxed);
+    FAST_CALL_AUX[i].store(
+        (ret & 0xffff_ffff) | ((tid as u64) << 32),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    FAST_CALL_LEN[i].store(sym.len() as u64, std::sync::atomic::Ordering::Relaxed);
+    FAST_CALL_PTR[i].store(sym.as_ptr() as u64, std::sync::atomic::Ordering::Release);
+}
+
+/// The breadcrumbs, oldest first: `symbol (pc 0x..) -> 0x.. [tid N]`.
+pub fn recent_calls_fast() -> Vec<String> {
+    let seq = FAST_CALL_SEQ.load(std::sync::atomic::Ordering::Relaxed);
+    let n = (seq.min(FAST_CALL_SLOTS as u64)) as usize;
+    let mut out = Vec::with_capacity(n);
+    for k in 0..n {
+        let i = (seq - n as u64 + k as u64) as usize & FAST_CALL_MASK;
+        let ptr = FAST_CALL_PTR[i].load(std::sync::atomic::Ordering::Acquire);
+        if ptr == 0 {
+            continue;
+        }
+        let len = (FAST_CALL_LEN[i].load(std::sync::atomic::Ordering::Relaxed) as usize).min(256);
+        let pc = FAST_CALL_PC[i].load(std::sync::atomic::Ordering::Relaxed);
+        let aux = FAST_CALL_AUX[i].load(std::sync::atomic::Ordering::Relaxed);
+        // SAFETY: the name strings live in the process-global dyld entry
+        // registry (never dropped); the length is capped above.
+        let name = unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(ptr as *const u8, len)) };
+        out.push(format!(
+            "{name} (pc {pc:#x}) -> {:#x} [tid {}]",
+            aux & 0xffff_ffff,
+            aux >> 32
+        ));
+    }
+    out
+}
 
 /// Fast-path flags: `debug_enabled`/`record_call` are called on very hot
 /// paths (every objc_msgSend debug probe, every HLE call). When nothing is
@@ -754,7 +813,12 @@ impl CrashReport {
     /// Fill in the rolling buffers from the global logger.
     pub fn capture_buffers(&mut self) {
         if self.traced_calls.is_empty() {
-            self.traced_calls = recent_calls();
+            let rich = recent_calls();
+            self.traced_calls = if rich.is_empty() {
+                recent_calls_fast()
+            } else {
+                rich
+            };
         }
         if self.log_lines.is_empty() {
             // Pull a wide window, drop pure spam (ObjC class registration
@@ -889,6 +953,17 @@ mod tests {
     use std::sync::Mutex;
 
     static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn fast_call_ring_keeps_crumbs() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        note_call_fast("fread", 0x1000_0234, 42, 7);
+        note_call_fast("fclose", 0x1000_0468, 0, 7);
+        let crumbs = recent_calls_fast();
+        assert!(crumbs.iter().any(|c| c.contains("fread") && c.contains("0x10000234")));
+        assert!(crumbs.iter().any(|c| c.contains("fclose")));
+        assert!(crumbs.iter().any(|c| c.contains("-> 0x2a")));
+    }
 
     #[test]
     fn ring_keeps_last_lines() {
