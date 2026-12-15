@@ -667,6 +667,28 @@ macro_rules! log_once {
 ///
 /// The Android crash screen renders [CrashReport::summary] and offers
 /// [CrashReport::to_text] for copy/share/export.
+/// Per-image DWARF EH registration outcomes (`register_eh_frame`), kept
+/// process-global so crash reports can show whether guest unwinding was
+/// actually wired up - the one fact that decides if a C++ throw lands in
+/// a guest catch block or in garbage.
+static EH_REGISTRATIONS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Record one EH registration outcome line (load time, once per image).
+pub fn note_eh_registration(line: impl Into<String>) {
+    let mut v = EH_REGISTRATIONS.lock().unwrap_or_else(|e| e.into_inner());
+    if v.len() < 64 {
+        v.push(line.into());
+    }
+}
+
+/// The recorded EH registration lines (crash reports).
+pub fn eh_registrations() -> Vec<String> {
+    EH_REGISTRATIONS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct CrashReport {
     /// Why the run stopped, in one human-readable sentence.
@@ -693,6 +715,8 @@ pub struct CrashReport {
     pub auto_stubbed: Vec<String>,
     /// Guest memory map, one region per line.
     pub memory_map: Vec<String>,
+    /// Per-image `__eh_frame` registration outcomes (guest C++ unwinding).
+    pub eh_registration: Vec<String>,
     pub app_name: String,
     pub app_arch: String,
     pub device_info: String,
@@ -785,6 +809,12 @@ impl CrashReport {
             out.push_str("\nloaded images:\n");
             for image in &self.images {
                 out.push_str(&format!("  {image}\n"));
+            }
+        }
+        if !self.eh_registration.is_empty() {
+            out.push_str("\neh frame registration:\n");
+            for line in &self.eh_registration {
+                out.push_str(&format!("  {line}\n"));
             }
         }
         if !self.auto_stubbed.is_empty() {

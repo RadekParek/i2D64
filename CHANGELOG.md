@@ -1,3 +1,38 @@
+## Round 55 — real per-FDE EH registration (ABSW2/ABR crash fix) + lock-free malloc family
+
+- **C++ throw catch fix (Angry Birds Star Wars II "ParseError" SIGILL,
+  ABR/MC worker SIGILL/SIGSEGV after throws)**: `register_eh_frame` now
+  walks the `__TEXT,__eh_frame` section itself (bounds-checked,
+  64-bit-length aware) and registers **each FDE entry individually**.
+  LLVM libunwind's `__register_frame` is `__unw_add_dynamic_fde` = ONE
+  FDE per call (the JIT API); the old whole-section call registered at
+  most one bogus entry, so a covering FDE was never found and the
+  personality read garbage (LSDA from a heap pointer) and landed the
+  throw on a heap address (SIGILL executing data). CIE entries (id word
+  0) are skipped; each FDE's backward CIE pointer must resolve inside
+  the section.
+- **Same-unwinder symbol pairing**: `host_eh` now picks the runtime
+  library by `__cxa_throw` and takes `__unw_add_dynamic_fde` /
+  `__register_frame` from that SAME library, so registrations land in
+  the cache the throw actually reads (processes can hold several
+  unwinder copies: our Rust-linked one, libc++_shared's, ...).
+  Falls back to `__register_frame` with identical one-FDE semantics.
+- **EH registration visible in crash reports**: every image logs its
+  per-FDE registration outcome ("N FDEs registered, M skipped,
+  coverage") into a new "eh frame registration" crash-report section -
+  the ground truth for whether guest unwinding was wired up.
+- **Performance - malloc family is bare dispatch now** (`malloc`,
+  `calloc`, `realloc`, `reallocf`, `free`, `memalign`,
+  `aligned_alloc`, `posix_memalign`, `valloc`, `malloc_size`,
+  `mallopt`): no environment lock on the single hottest
+  cross-thread path in world generation and loading. Tracking moved to
+  a process-global lock-free heap-size table (open addressing, 1M live
+  blocks, atomic counters); `malloc_size`/`mstats` read it directly.
+  `valloc`/`reallocf` now track their blocks like the rest of the
+  family (Darwin `malloc_size` compat).
+- Terminator swap / mprotect registration fallback deleted: the
+  per-FDE walk is bounds-checked and needs no terminator.
+
 # Changelog
 
 ## Round 54 — correct C++ unwinding in place + lock-free hot dispatch

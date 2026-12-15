@@ -28,6 +28,7 @@ use i2d64_core::memory::{
 };
 use i2d64_log::{log_error, log_info, log_once, log_warn};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::ffi::CString;
 
 #[cfg(any(target_os = "android", target_os = "linux"))]
@@ -221,11 +222,6 @@ pub struct LibcState {
     pub started_at: SystemTime,
     pub stdin_eof_pipe: bool,
     /// Open ASL (`asl.h`) client handles and their current filter
-    /// Live HLE-allocator totals for `mstats(3)` and friends.
-    pub heap_bytes: u64,
-    pub heap_chunks: u64,
-    /// Live blocks this allocator handed out, for `mstats`/`malloc_size`.
-    pub heap_blocks: HashMap<GuestUSize, GuestUSize>,
     /// mask; `asl_open` hands out the keys, `asl_set_filter` updates
     /// them, and `asl_log` drops messages the mask filters out.
     pub asl_clients: HashMap<GuestUSize, i32>,
@@ -298,9 +294,7 @@ impl LibcState {
             umask: 0o022,
             started_at: SystemTime::now(),
             stdin_eof_pipe: false,
-            heap_bytes: 0,
-            heap_chunks: 0,
-            heap_blocks: HashMap::new(),
+
             asl_clients: HashMap::new(),
             next_asl_client: ASL_HANDLE_BASE,
             next_asl_message: ASL_MESSAGE_BASE,
@@ -1622,96 +1616,242 @@ fn s_rindex(_env: &mut Environment, regs: &mut Regs) {
 // ---- malloc family --------------------------------------------------------------
 
 /// Guest heap pointers come back from `guest_malloc` in the 0xb4 top-byte
+// ---- lock-free heap bookkeeping --------------------------------------------
+//
+// `mstats`/`malloc_size` must know the size of every block this allocator
+// handed out. The table is PROCESS-GLOBAL and lock-free (open addressing,
+// linear probing): the malloc family runs as bare dispatch (no
+// environment lock), so per-environment bookkeeping would put the exact
+// cross-thread serialization back that world generation dies under. Keys
+// are the real allocation addresses (host pointers), unique process-wide,
+// so concurrent guests cannot collide.
+//
+// Slot protocol: key 0 = empty, 1 = insert in progress, 2 = tombstone,
+// otherwise the block address. Insert claims the slot (0/2 -> 1), writes
+// the size, then publishes the key with a release store. Lookup treats
+// "insert in progress" as absent - a block cannot be observed by another
+// thread before its pointer is published anyway.
+const HEAP_SLOTS: usize = 1 << 20; // 1M live blocks
+const HEAP_MASK: usize = HEAP_SLOTS - 1;
+const HEAP_KEY_EMPTY: u64 = 0;
+const HEAP_KEY_INSERTING: u64 = 1;
+const HEAP_KEY_TOMBSTONE: u64 = 2;
+
+static HEAP_KEYS: [AtomicU64; HEAP_SLOTS] = [const { AtomicU64::new(0) }; HEAP_SLOTS];
+static HEAP_SIZES: [AtomicU64; HEAP_SLOTS] = [const { AtomicU64::new(0) }; HEAP_SLOTS];
+static HEAP_BYTES: AtomicU64 = AtomicU64::new(0);
+static HEAP_CHUNKS: AtomicU64 = AtomicU64::new(0);
+
 /// range. Anything else was not handed out by that allocator, so the size
 /// queries below must not hand it to the host malloc.
 /// `mstats`/`malloc_size` bookkeeping: every block this allocator hands
 /// out is remembered with its requested size, so the numbers reported to
 /// the guest are the real ones for HLE allocations (blocks allocated by
 /// the runtime itself are not counted).
-fn note_allocation(env: &mut Environment, ptr: GuestUSize, requested: GuestUSize) {
+fn heap_insert(ptr: GuestUSize, requested: GuestUSize) {
     if ptr == 0 {
         return;
     }
-    let libc = &mut state(env).libc;
-    libc.heap_blocks.insert(ptr, requested);
-    libc.heap_bytes = libc.heap_bytes.saturating_add(requested);
-    libc.heap_chunks = libc.heap_chunks.saturating_add(1);
+    let mut i = heap_slot(ptr);
+    for _ in 0..HEAP_SLOTS {
+        let key = HEAP_KEYS[i].load(Ordering::Acquire);
+        if key == ptr {
+            // Re-insert of a live pointer (realloc landing in place).
+            let old = HEAP_SIZES[i].swap(requested, Ordering::AcqRel);
+            HEAP_BYTES.fetch_add(requested.saturating_sub(old), Ordering::Relaxed);
+            return;
+        }
+        if key == HEAP_KEY_EMPTY || key == HEAP_KEY_TOMBSTONE {
+            if HEAP_KEYS[i]
+                .compare_exchange(
+                    key,
+                    HEAP_KEY_INSERTING,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
+            {
+                HEAP_SIZES[i].store(requested, Ordering::Relaxed);
+                HEAP_KEYS[i].store(ptr, Ordering::Release);
+                HEAP_BYTES.fetch_add(requested, Ordering::Relaxed);
+                HEAP_CHUNKS.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            continue; // lost the slot race; re-read
+        }
+        i = (i + 1) & HEAP_MASK;
+    }
+    // Table full of live blocks: the allocation still succeeds, only the
+    // bookkeeping degrades (malloc_size reports 0 for it).
+    i2d64_log::log_warn!("[libc] heap size table full; block {ptr:#x} untracked");
 }
 
 /// Forget a block and return its recorded size (0 when unknown).
-fn note_release(env: &mut Environment, ptr: GuestUSize) -> GuestUSize {
-    let Some(size) = state(env).libc.heap_blocks.remove(&ptr) else {
+fn heap_remove(ptr: GuestUSize) -> GuestUSize {
+    if ptr == 0 {
         return 0;
-    };
-    let libc = &mut state(env).libc;
-    libc.heap_bytes = libc.heap_bytes.saturating_sub(size);
-    libc.heap_chunks = libc.heap_chunks.saturating_sub(1);
-    size
+    }
+    let mut i = heap_slot(ptr);
+    for _ in 0..HEAP_SLOTS {
+        let key = HEAP_KEYS[i].load(Ordering::Acquire);
+        if key == HEAP_KEY_EMPTY {
+            return 0;
+        }
+        if key == ptr {
+            let size = HEAP_SIZES[i].load(Ordering::Relaxed);
+            HEAP_KEYS[i].store(HEAP_KEY_TOMBSTONE, Ordering::Release);
+            HEAP_BYTES
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |b| {
+                    Some(b.saturating_sub(size))
+                })
+                .ok();
+            HEAP_CHUNKS
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |c| {
+                    Some(c.saturating_sub(1))
+                })
+                .ok();
+            return size;
+        }
+        i = (i + 1) & HEAP_MASK;
+    }
+    0
 }
 
-fn block_size(env: &mut Environment, ptr: GuestUSize) -> GuestUSize {
-    state(env).libc.heap_blocks.get(&ptr).copied().unwrap_or(0)
+fn block_size(ptr: GuestUSize) -> GuestUSize {
+    if ptr == 0 {
+        return 0;
+    }
+    let mut i = heap_slot(ptr);
+    for _ in 0..HEAP_SLOTS {
+        let key = HEAP_KEYS[i].load(Ordering::Acquire);
+        if key == HEAP_KEY_EMPTY {
+            return 0;
+        }
+        if key == ptr {
+            return HEAP_SIZES[i].load(Ordering::Relaxed);
+        }
+        i = (i + 1) & HEAP_MASK;
+    }
+    0
 }
 
-fn s_malloc(env: &mut Environment, regs: &mut Regs) {
+fn heap_slot(ptr: GuestUSize) -> usize {
+    ((ptr.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 44) as usize) & HEAP_MASK
+}
+
+/// Live totals for `mstats(3)` (process-global; see `HEAP_KEYS`).
+fn heap_bytes() -> u64 {
+    HEAP_BYTES.load(Ordering::Relaxed)
+}
+
+/// Live chunk count for `mstats(3)`.
+fn heap_chunks() -> u64 {
+    HEAP_CHUNKS.load(Ordering::Relaxed)
+}
+
+/// Set the guest thread's errno without an environment (bare path).
+fn set_errno_bare(darwin_errno: i32) {
+    let base = i2d64_core::thread::current_guest_tls_base();
+    if base != 0 {
+        // SAFETY: `current_guest_tls_base` returns this thread's guest
+        // TLS block, which owns the errno word at TLS_ERRNO_OFFSET.
+        unsafe {
+            crate::guest_write_u32(
+                base + i2d64_core::thread::TLS_ERRNO_OFFSET,
+                darwin_errno as u32,
+            )
+        };
+    }
+}
+
+fn s_malloc(_env: &mut Environment, regs: &mut Regs) {
+    b_malloc(regs);
+}
+
+/// Bare twin of `malloc` (no environment lock; see the heap table).
+fn b_malloc(regs: &mut Regs) {
     let size = regs.arg_int(0);
     let ptr = guest_malloc(size);
     if size > 0 && ptr.is_null() {
-        fail_ptr(env, regs, DENOMEM);
+        set_errno_bare(DENOMEM);
+        regs.set_ret_int(0);
         return;
     }
-    note_allocation(env, ptr.to_bits(), size);
+    heap_insert(ptr.to_bits(), size);
     regs.set_ret_ptr(ptr.cast_const());
 }
 
-fn s_calloc(env: &mut Environment, regs: &mut Regs) {
+fn s_calloc(_env: &mut Environment, regs: &mut Regs) {
+    b_calloc(regs);
+}
+
+fn b_calloc(regs: &mut Regs) {
     let count = regs.arg_int(0);
     let elem = regs.arg_int(1);
     let ptr = guest_calloc(count, elem);
     if ptr.is_null() {
-        fail_ptr(env, regs, DENOMEM);
+        set_errno_bare(DENOMEM);
+        regs.set_ret_int(0);
         return;
     }
-    note_allocation(env, ptr.to_bits(), count.saturating_mul(elem));
+    heap_insert(ptr.to_bits(), count.saturating_mul(elem));
     regs.set_ret_ptr(ptr.cast_const());
 }
 
-fn s_realloc(env: &mut Environment, regs: &mut Regs) {
+fn s_realloc(_env: &mut Environment, regs: &mut Regs) {
+    b_realloc(regs);
+}
+
+fn b_realloc(regs: &mut Regs) {
     let old_bits = regs.arg_int(0);
     let old = MutPtr::from_bits(old_bits);
     let size = regs.arg_int(1);
     let ptr = guest_realloc(old, size);
     if ptr.is_null() {
-        fail_ptr(env, regs, DENOMEM);
+        set_errno_bare(DENOMEM);
+        regs.set_ret_int(0);
         return;
     }
-    note_release(env, old_bits);
-    note_allocation(env, ptr.to_bits(), size);
+    heap_remove(old_bits);
+    heap_insert(ptr.to_bits(), size);
     regs.set_ret_ptr(ptr.cast_const());
 }
 
-fn s_free(env: &mut Environment, regs: &mut Regs) {
+fn s_free(_env: &mut Environment, regs: &mut Regs) {
+    b_free(regs);
+}
+
+fn b_free(regs: &mut Regs) {
     let ptr = regs.arg_int(0);
-    note_release(env, ptr);
+    heap_remove(ptr);
     guest_free(MutPtr::from_bits(ptr));
 }
 
-fn s_memalign(env: &mut Environment, regs: &mut Regs) {
+fn s_memalign(_env: &mut Environment, regs: &mut Regs) {
+    b_memalign(regs);
+}
+
+fn b_memalign(regs: &mut Regs) {
     let size = regs.arg_int(1);
     let ptr = guest_aligned_alloc(regs.arg_int(0), size);
     if ptr.is_null() {
-        fail_ptr(env, regs, DENOMEM);
+        set_errno_bare(DENOMEM);
+        regs.set_ret_int(0);
         return;
     }
-    note_allocation(env, ptr.to_bits(), size);
+    heap_insert(ptr.to_bits(), size);
     regs.set_ret_ptr(ptr.cast_const());
 }
 
-fn s_aligned_alloc(env: &mut Environment, regs: &mut Regs) {
-    s_memalign(env, regs);
+fn s_aligned_alloc(_env: &mut Environment, regs: &mut Regs) {
+    b_memalign(regs);
 }
 
-fn s_posix_memalign(env: &mut Environment, regs: &mut Regs) {
+fn s_posix_memalign(_env: &mut Environment, regs: &mut Regs) {
+    b_posix_memalign(regs);
+}
+
+fn b_posix_memalign(regs: &mut Regs) {
     // int posix_memalign(void **memptr, size_t alignment, size_t size)
     let align = regs.arg_int(1);
     let size = regs.arg_int(2);
@@ -1727,15 +1867,19 @@ fn s_posix_memalign(env: &mut Environment, regs: &mut Regs) {
     }
     // SAFETY: memptr is a caller-provided void** cell.
     unsafe { crate::guest_write_u64(out, ptr.to_bits()) };
-    note_allocation(env, ptr.to_bits(), size);
+    heap_insert(ptr.to_bits(), size);
     regs.set_ret_i64(0);
 }
 
-fn s_malloc_size(env: &mut Environment, regs: &mut Regs) {
+fn s_malloc_size(_env: &mut Environment, regs: &mut Regs) {
+    b_malloc_size(regs);
+}
+
+fn b_malloc_size(regs: &mut Regs) {
     // `size_t malloc_size(const void *ptr)` — usable bytes for an address
     // this allocator handed out; zero for anything else, as Darwin does.
     let ptr = regs.arg_int(0);
-    regs.set_ret_int(block_size(env, ptr));
+    regs.set_ret_int(block_size(ptr));
 }
 
 /// `struct mstats mstats(void)` — five `size_t` fields describing the live
@@ -1743,9 +1887,8 @@ fn s_malloc_size(env: &mut Environment, regs: &mut Regs) {
 /// block that went through this allocator.
 fn s_mstats(env: &mut Environment, regs: &mut Regs) {
     const MSTATS_SIZE: GuestUSize = 40;
-    let libc = &state(env).libc;
-    let chunks_used = libc.heap_chunks;
-    let bytes_used = libc.heap_bytes;
+    let chunks_used = heap_chunks();
+    let bytes_used = heap_bytes();
     let sret = regs.x[8];
     let dest = if sret != 0 && env.memory.is_writable(sret, MSTATS_SIZE) {
         sret
@@ -1770,17 +1913,28 @@ fn s_mstats(env: &mut Environment, regs: &mut Regs) {
     regs.x[0] = dest;
 }
 
-fn s_valloc(env: &mut Environment, regs: &mut Regs) {
+fn s_valloc(_env: &mut Environment, regs: &mut Regs) {
+    b_valloc(regs);
+}
+
+fn b_valloc(regs: &mut Regs) {
     let page = i2d64_core::memory::page_size();
-    let ptr = guest_aligned_alloc(page, regs.arg_int(0));
+    let size = regs.arg_int(0);
+    let ptr = guest_aligned_alloc(page, size);
     if ptr.is_null() {
-        fail_ptr(env, regs, DENOMEM);
+        set_errno_bare(DENOMEM);
+        regs.set_ret_int(0);
         return;
     }
+    heap_insert(ptr.to_bits(), size);
     regs.set_ret_ptr(ptr.cast_const());
 }
 
 fn s_mallopt(_env: &mut Environment, regs: &mut Regs) {
+    b_mallopt(regs);
+}
+
+fn b_mallopt(regs: &mut Regs) {
     // Tuning knobs with no host equivalent; accept and succeed
     // (the calls are advisory by definition).
     let _ = regs.arg_i32(0);
@@ -10026,18 +10180,26 @@ fn s_strtok(env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(s_ptr + start as GuestUSize);
 }
 
-fn s_reallocf(env: &mut Environment, regs: &mut Regs) {
+fn s_reallocf(_env: &mut Environment, regs: &mut Regs) {
+    b_reallocf(regs);
+}
+
+fn b_reallocf(regs: &mut Regs) {
     let old_bits = regs.arg_int(0);
     let size = regs.arg_int(1);
     let old = MutPtr::<std::ffi::c_void>::from_bits(old_bits);
     let ptr = guest_realloc(old, size);
     if ptr.is_null() {
         if old_bits != 0 {
+            heap_remove(old_bits);
             guest_free(old);
         }
-        fail_ptr(env, regs, DENOMEM);
+        set_errno_bare(DENOMEM);
+        regs.set_ret_int(0);
         return;
     }
+    heap_remove(old_bits);
+    heap_insert(ptr.to_bits(), size);
     regs.set_ret_ptr(ptr.cast_const());
 }
 
@@ -13596,6 +13758,11 @@ mod mach_header_tests {
 mod heap_stats_tests {
     use super::*;
     use i2d64_core::settings::Settings;
+    use std::sync::Mutex;
+
+    // The heap table is process-global (bare dispatch needs it shared),
+    // so serialize these bookkeeping tests against each other.
+    static HEAP_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     fn env() -> Environment {
         let mut env = Environment::new(Settings::default());
@@ -13605,30 +13772,36 @@ mod heap_stats_tests {
 
     #[test]
     fn malloc_and_free_move_the_mstats_counters() {
+        let _guard = HEAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut env = self::env();
         let mut regs = Regs::new();
+        let chunks0 = heap_chunks();
+        let bytes0 = heap_bytes();
         regs.x[0] = 4096;
         s_malloc(&mut env, &mut regs);
         let block = regs.x[0];
         assert_ne!(block, 0);
-        assert_eq!(state(&mut env).libc.heap_chunks, 1);
-        let bytes = state(&mut env).libc.heap_bytes;
-        assert!(bytes >= 4096, "usable size covers the request: {bytes}");
+        assert_eq!(heap_chunks(), chunks0 + 1);
+        let grown = heap_bytes().saturating_sub(bytes0);
+        assert!(grown >= 4096, "usable size covers the request: {grown}");
 
         regs.x[0] = block;
         s_malloc_size(&mut env, &mut regs);
-        assert!(regs.x[0] >= 4096);
+        assert_eq!(regs.x[0], 4096);
 
         regs.x[0] = block;
         s_free(&mut env, &mut regs);
-        assert_eq!(state(&mut env).libc.heap_chunks, 0);
-        assert_eq!(state(&mut env).libc.heap_bytes, 0);
+        assert_eq!(heap_chunks(), chunks0);
+        assert_eq!(heap_bytes(), bytes0);
     }
 
     #[test]
     fn mstats_writes_five_words_through_the_hidden_pointer() {
+        let _guard = HEAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut env = self::env();
         let mut regs = Regs::new();
+        let chunks0 = heap_chunks();
+        let bytes0 = heap_bytes();
         regs.x[0] = 512;
         s_malloc(&mut env, &mut regs);
         let out = i2d64_core::memory::guest_malloc(40).to_bits();
@@ -13638,19 +13811,43 @@ mod heap_stats_tests {
         regs.x[8] = out;
         s_mstats(&mut env, &mut regs);
         assert_eq!(regs.x[0], out);
-        assert!(unsafe { crate::guest_read_u64(out) } >= 512);
-        assert_eq!(unsafe { crate::guest_read_u64(out + 8) }, 1);
+        assert!(unsafe { crate::guest_read_u64(out) } >= bytes0 + 512);
+        assert_eq!(unsafe { crate::guest_read_u64(out + 8) }, chunks0 + 1);
         assert_eq!(unsafe { crate::guest_read_u64(out + 24) }, 0);
         assert_eq!(unsafe { crate::guest_read_u64(out + 32) }, 0);
     }
 
     #[test]
     fn malloc_size_ignores_pointers_that_never_came_from_the_allocator() {
+        let _guard = HEAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut env = self::env();
         let mut regs = Regs::new();
         regs.x[0] = 0x1_0000_0000;
         s_malloc_size(&mut env, &mut regs);
         assert_eq!(regs.x[0], 0);
+    }
+
+    #[test]
+    fn heap_table_handles_churn_and_reinsert() {
+        let _guard = HEAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let chunks0 = heap_chunks();
+        let bytes0 = heap_bytes();
+        for round in 0..2000u64 {
+            heap_insert(0x2_0000_0000 + round * 16, 64);
+        }
+        assert_eq!(heap_chunks(), chunks0 + 2000);
+        assert_eq!(block_size(0x2_0000_0000 + 1999 * 16), 64);
+        // Re-insert (realloc landing on the same pointer) moves bytes.
+        heap_insert(0x2_0000_0000 + 1999 * 16, 128);
+        assert_eq!(block_size(0x2_0000_0000 + 1999 * 16), 128);
+        assert_eq!(heap_chunks(), chunks0 + 2000);
+        for round in 0..2000u64 {
+            assert_eq!(heap_remove(0x2_0000_0000 + round * 16), if round == 1999 { 128 } else { 64 });
+        }
+        assert_eq!(heap_chunks(), chunks0);
+        assert_eq!(heap_bytes(), bytes0);
+        assert_eq!(heap_remove(0x2_0000_0000), 0);
+        assert_eq!(block_size(0x2_0000_0000), 0);
     }
 }
 
@@ -13950,6 +14147,19 @@ pub fn bare_table() -> Vec<(&'static str, i2d64_core::dyld::BareFn, i2d64_core::
         ("strlcat", b_strlcat, s_strlcat),
         ("strdup", b_strdup, s_strdup),
         ("strndup", b_strndup, s_strndup),
+        // malloc family: the number one cross-thread contention point in
+        // world generation; tracking is the global lock-free heap table.
+        ("malloc", b_malloc, s_malloc),
+        ("calloc", b_calloc, s_calloc),
+        ("realloc", b_realloc, s_realloc),
+        ("free", b_free, s_free),
+        ("memalign", b_memalign, s_memalign),
+        ("aligned_alloc", b_memalign, s_aligned_alloc),
+        ("posix_memalign", b_posix_memalign, s_posix_memalign),
+        ("malloc_size", b_malloc_size, s_malloc_size),
+        ("reallocf", b_reallocf, s_reallocf),
+        ("valloc", b_valloc, s_valloc),
+        ("mallopt", b_mallopt, s_mallopt),
     ]
 }
 
