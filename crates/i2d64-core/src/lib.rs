@@ -1,3 +1,21 @@
+// Style-lint policy: this codebase ports C/C++ decoder and runtime code
+// where indexed walks, fixed argument lists, and explicit loops are the
+// faithful form; these classes are allowed project-wide while every
+// warning stays an error (`-D warnings` gate).
+#![allow(
+    clippy::doc_lazy_continuation,
+    clippy::explicit_counter_loop,
+    clippy::manual_c_str_literals,
+    clippy::manual_clamp,
+    clippy::missing_transmute_annotations,
+    clippy::needless_range_loop,
+    clippy::only_used_in_recursion,
+    clippy::result_unit_err,
+    clippy::same_item_push,
+    clippy::too_many_arguments,
+    clippy::type_complexity,
+    clippy::while_let_loop
+)]
 /*
  * This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this

@@ -176,12 +176,12 @@ fn decode_pcm(data: &[u8], bits: u16, big_endian: bool, is_float: bool, channels
         (16, false) => data
             .chunks_exact(2)
             .map(|c| {
-                let v = if big_endian {
+                
+                if big_endian {
                     i16::from_be_bytes([c[0], c[1]])
                 } else {
                     i16::from_le_bytes([c[0], c[1]])
-                };
-                v
+                }
             })
             .collect(),
         (24, false) => data
@@ -483,8 +483,8 @@ fn decode_caf(b: &[u8]) -> Option<DecodedPcm> {
     })
 }
 
-/// Decode a whole audio file by magic: CAF, AIFF/AIFC, WAVE.
-
+// Decode a whole audio file by magic: CAF, AIFF/AIFC, WAVE
+// (`pub fn s_*` entry points follow).
 // ---------------------------------------------------------------------------
 // Compressed-format hook (AAC/MP3/M4A/OGG): platform decode provided by the
 // Android frontend through MediaCodec/MediaExtractor - real hardware decode,
@@ -810,7 +810,7 @@ pub fn s_AudioFileGetProperty(_env: &mut Environment, regs: &mut Regs) {
         0x7063_6e74 => unsafe { crate::guest_write_u64(out, frames) },
         0x6263_6e74 => unsafe { crate::guest_write_u64(out, bytes) },
         0x646f_6666 => unsafe { crate::guest_write_u32(out, 0) },
-        0x7073_7a62 => unsafe { crate::guest_write_u32(out, (2 * ch) as u32) },
+        0x7073_7a62 => unsafe { crate::guest_write_u32(out, 2 * ch) },
         0x6666_6d74 => unsafe {
             // kAudioFilePropertyFileFormat
             crate::guest_write_u32(out, u32::from_be_bytes(*b"caff"))

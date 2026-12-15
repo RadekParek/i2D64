@@ -7,7 +7,7 @@
 //! (`Foundation.framework`) high-level emulation.
 
 use crate::objc::{msg_send_1, MethodImp};
-use crate::{guest_read_u64, guest_strdup, guest_string, guest_write_u32, guest_write_u64};
+use crate::{guest_read_u64, guest_strdup, guest_string, guest_write_u64};
 use i2d64_core::abi::{HostFn, Regs};
 use i2d64_core::env::Environment;
 use i2d64_core::mem::GuestUSize;
@@ -44,6 +44,12 @@ pub struct FoundationState {
     pub cstr_cache: HashMap<String, GuestUSize>,
     keychain: Vec<HashMap<String, GuestUSize>>,
     sec_keys: HashMap<GuestUSize, (SigningKey, bool)>,
+}
+
+impl Default for FoundationState {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl FoundationState {
@@ -1870,7 +1876,7 @@ fn nsthread_run_selector(env: &mut Environment, sel_ptr: u64, target: u64, objec
         call.x[0] = target;
         call.x[1] = sel_ptr;
         call.x[2] = object;
-        let _ = crate::objc::s_objc_msgSend(env, &mut call);
+        crate::objc::s_objc_msgSend(env, &mut call);
         return;
     };
     let handle = NEXT_TID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1889,7 +1895,7 @@ fn nsthread_run_selector(env: &mut Environment, sel_ptr: u64, target: u64, objec
                 call.x[0] = target;
                 call.x[1] = sel_ptr;
                 call.x[2] = object;
-                let _ = crate::objc::s_objc_msgSend(env, &mut call);
+                crate::objc::s_objc_msgSend(env, &mut call);
                 drop(guard);
             }));
             if outcome.is_err() {
@@ -1913,7 +1919,7 @@ fn nsthread_run_selector(env: &mut Environment, sel_ptr: u64, target: u64, objec
             call.x[0] = target;
             call.x[1] = sel_ptr;
             call.x[2] = object;
-            let _ = crate::objc::s_objc_msgSend(env, &mut call);
+            crate::objc::s_objc_msgSend(env, &mut call);
         }
     }
 }
@@ -1941,7 +1947,7 @@ fn hm_perform_selector_thread(env: &mut Environment, regs: &mut Regs, _recv: Gue
         call.x[0] = recv;
         call.x[1] = selector;
         call.x[2] = object;
-        let _ = crate::objc::s_objc_msgSend(env, &mut call);
+        crate::objc::s_objc_msgSend(env, &mut call);
     } else {
         nsthread_run_selector(env, selector, recv, object, 0.0);
     }
@@ -3302,11 +3308,9 @@ pub fn s_SecItemCopyMatching(env: &mut Environment, regs: &mut Regs) {
         && env
             .symbolicate(regs.pc)
             .is_some_and(|caller| caller.starts_with("Xal+"))
-    {
-        if generate_sec_keypair(env, &query).is_some() {
+        && generate_sec_keypair(env, &query).is_some() {
             matches = matching_keychain_items(env, &query);
         }
-    }
     let mut results = Vec::new();
     for &index in matches.iter().take(if all { usize::MAX } else { 1 }) {
         let attrs = crate::state(env).foundation.keychain[index].clone();
@@ -3787,12 +3791,10 @@ impl<'a> JsonParser<'a> {
                             } else {
                                 hi
                             };
-                            match char::from_u32(cp) {
-                                Some(c) => {
-                                    let mut tmp = [0u8; 4];
-                                    out.extend_from_slice(c.encode_utf8(&mut tmp).as_bytes());
-                                }
-                                None => return None,
+                            {
+                                let c = char::from_u32(cp)?;
+                                let mut tmp = [0u8; 4];
+                                out.extend_from_slice(c.encode_utf8(&mut tmp).as_bytes());
                             }
                         }
                         _ => return None,
@@ -4835,7 +4837,7 @@ fn hm_nsregex_new(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _se
     }
 }
 
-fn regex_of(env: &Environment, obj: GuestUSize) -> Option<std::sync::Arc<crate::regex_lite::Regex>> {
+fn regex_of(_env: &Environment, obj: GuestUSize) -> Option<std::sync::Arc<crate::regex_lite::Regex>> {
     regex_store()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -4899,7 +4901,7 @@ fn hm_nstcr_number_of_ranges(env: &mut Environment, regs: &mut Regs, recv: Guest
     regs.set_ret_int(n);
 }
 
-fn regex_text_range(env: &Environment, text: &str, loc: u64, len: u64) -> (usize, usize) {
+fn regex_text_range(_env: &Environment, text: &str, loc: u64, len: u64) -> (usize, usize) {
     let total = text.chars().count();
     let start = (loc as usize).min(total);
     let end = if len == u64::MAX {
@@ -4945,11 +4947,9 @@ fn hm_nsregex_first(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _s
             let mut m = m;
             m.start += start;
             m.end += start;
-            for g in m.groups.iter_mut() {
-                if let Some((a, b)) = g {
-                    *a += start;
-                    *b += start;
-                }
+            for (a, b) in m.groups.iter_mut().flatten() {
+                *a += start;
+                *b += start;
             }
             regs.set_ret_int(text_checking_result(env, &m));
         }
@@ -4974,11 +4974,9 @@ fn hm_nsregex_matches(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, 
     for mut m in re.find_iter(&window, 0) {
         m.start += start;
         m.end += start;
-        for g in m.groups.iter_mut() {
-            if let Some((a, b)) = g {
-                *a += start;
-                *b += start;
-            }
+        for (a, b) in m.groups.iter_mut().flatten() {
+            *a += start;
+            *b += start;
         }
         items.push(text_checking_result(env, &m));
     }
@@ -5090,7 +5088,7 @@ fn hm_nslocale_display_name(env: &mut Environment, regs: &mut Regs, _recv: Guest
 /// `-[NSURL setResourceValue:forKey:error:]` - file attribute writes
 /// (NSFileProtectionKey and friends) succeed without side effects.
 fn hm_nsurl_set_resource_value(
-    env: &mut Environment,
+    _env: &mut Environment,
     regs: &mut Regs,
     _recv: GuestUSize,
     _sel: &str,
@@ -5139,7 +5137,7 @@ fn resolve_keyed(
         .and_then(|v| v.as_str())
         .unwrap_or("");
     let get = |key: &str| fields.iter().find(|(k, _)| k == key).map(|(_, v)| v);
-    let mut refs = |key: &str| -> Vec<Value> {
+    let refs = |key: &str| -> Vec<Value> {
         match get(key) {
             Some(Value::Array(items)) => items
                 .iter()
@@ -6481,7 +6479,7 @@ mod nsjson_tests {
         let t = crate::state(&mut env).objc.intern_nsbool(true);
         let one = crate::state(&mut env)
             .objc
-            .intern_nsnumber(1, (1i64 as f64).to_bits());
+            .intern_nsnumber(1, 1_f64.to_bits());
         let half = crate::state(&mut env)
             .objc
             .intern_nsnumber(0, 2.5f64.to_bits());
@@ -6566,7 +6564,7 @@ mod nsjson_tests {
         let yes = crate::state(&mut env).objc.intern_nsbool(true);
         let one = crate::state(&mut env)
             .objc
-            .intern_nsnumber(1, (1i64 as f64).to_bits());
+            .intern_nsnumber(1, 1_f64.to_bits());
         assert_ne!(yes, one);
         assert_eq!(
             crate::state(&mut env).objc.dict_key(yes),
@@ -6604,14 +6602,14 @@ mod nsdict_semantics_tests {
         let mut env = Environment::new(Settings::default());
         let a = crate::state(&mut env)
             .objc
-            .intern_nsnumber(5, (5i64 as f64).to_bits());
+            .intern_nsnumber(5, 5_f64.to_bits());
         let b = crate::state(&mut env)
             .objc
-            .intern_nsnumber(5, (5i64 as f64).to_bits());
+            .intern_nsnumber(5, 5_f64.to_bits());
         assert_eq!(a, b);
         let c = crate::state(&mut env)
             .objc
-            .intern_nsnumber(9, (9i64 as f64).to_bits());
+            .intern_nsnumber(9, 9_f64.to_bits());
         assert_ne!(a, c);
         // `@5` and `@5.0` share one key form.
         let five_oh = crate::state(&mut env)
@@ -6645,13 +6643,13 @@ mod nsdict_semantics_tests {
         regs.x[2] = val;
         regs.x[3] = crate::state(&mut env)
             .objc
-            .intern_nsnumber(7, (7i64 as f64).to_bits());
+            .intern_nsnumber(7, 7_f64.to_bits());
         hm_nsdict_set_object(&mut env, &mut regs, d, "setObject:forKey:");
         // Look up with a *different* NSNumber(7) built like a game would.
         let mut regs = Regs::new();
         regs.x[2] = crate::state(&mut env)
             .objc
-            .intern_nsnumber(7, (7i64 as f64).to_bits());
+            .intern_nsnumber(7, 7_f64.to_bits());
         hm_nsdict_object_for_key(&mut env, &mut regs, d, "objectForKey:");
         assert_eq!(regs.x[0], val);
     }
@@ -6764,12 +6762,12 @@ mod nsuserdefaults_tests {
         let num = crate::state(&mut env).objc.alloc_object("__NSCFNumber");
         if let Some(o) = crate::state(&mut env).objc.objects.get_mut(&num) {
             o.props.insert("int".to_string(), 5);
-            o.props.insert("double".to_string(), (5i64 as f64).to_bits());
+            o.props.insert("double".to_string(), 5_f64.to_bits());
         }
         let num2 = crate::state(&mut env).objc.alloc_object("__NSCFNumber");
         if let Some(o) = crate::state(&mut env).objc.objects.get_mut(&num2) {
             o.props.insert("int".to_string(), 5);
-            o.props.insert("double".to_string(), (5i64 as f64).to_bits());
+            o.props.insert("double".to_string(), 5_f64.to_bits());
         }
         assert_ne!(num, num2);
         assert_eq!(

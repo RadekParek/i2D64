@@ -23,7 +23,7 @@ use i2d64_core::abi::{self, HostFn, Regs};
 use i2d64_core::env::Environment;
 use i2d64_core::mem::GuestUSize;
 use i2d64_core::memory::guest_malloc;
-use i2d64_log::{log_dbg, log_info, log_warn};
+use i2d64_log::{log_dbg, log_warn};
 use std::collections::HashMap;
 
 /// Host method implementation signature: receives `(env, regs, self_ptr, sel_name)`.
@@ -196,6 +196,12 @@ thread_local! {
         std::cell::Cell::new(InlineCacheEntry::default());
     static INLINE_B: std::cell::Cell<InlineCacheEntry> =
         std::cell::Cell::new(InlineCacheEntry::default());
+}
+
+impl Default for ObjCState {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl ObjCState {
@@ -406,8 +412,7 @@ impl ObjCState {
             let len = guest_read_u64(ptr + 24) as usize;
             let cstr_top = cstr_ptr >> 56;
             let cstr_untagged = cstr_ptr & 0x00ff_ffff_ffff_ffff;
-            if cstr_untagged >= 0x10000
-                && cstr_untagged < (1u64 << 48)
+            if (0x10000..(1u64 << 48)).contains(&cstr_untagged)
                 && (cstr_top == 0 || cstr_top == 0xb4)
                 && len < 65536
             {
@@ -892,8 +897,8 @@ pub fn resolve_dynamic_hle_variable(env: &mut Environment, symbol: &str) -> Opti
         || clean.starts_with("UIContentSizeCategory")
         || clean.starts_with("UIAccessibility");
     let is_const_key = has_k_prefix || (has_framework_prefix && has_const_suffix);
-    if is_const_key && !clean.contains('(') {
-        if env.host_stub_for_symbol(symbol).is_none() {
+    if is_const_key && !clean.contains('(')
+        && env.host_stub_for_symbol(symbol).is_none() {
             let ns = crate::state(env).objc.alloc_nsstring(clean);
             let cell = guest_malloc(8).to_bits();
             if cell != 0 {
@@ -909,7 +914,6 @@ pub fn resolve_dynamic_hle_variable(env: &mut Environment, symbol: &str) -> Opti
             env.hle_variables.insert(format!("_{clean}"), ns);
             return Some(ns);
         }
-    }
     None
 }
 
@@ -2082,17 +2086,36 @@ pub fn s_objc_release(env: &mut Environment, regs: &mut Regs) {
 }
 
 pub fn s_objc_autorelease(_env: &mut Environment, regs: &mut Regs) {
+    b_objc_autorelease(regs);
+}
+
+/// Bare twin of [s_objc_autorelease].
+pub fn b_objc_autorelease(regs: &mut Regs) {
     let obj = regs.arg_int(0);
     regs.set_ret_int(obj);
 }
 
 pub fn s_objc_storeStrong(_env: &mut Environment, regs: &mut Regs) {
+    b_objc_storeStrong(regs);
+}
+
+/// Bare twin of [s_objc_storeStrong].
+pub fn b_objc_storeStrong(regs: &mut Regs) {
     let slot = regs.arg_int(0);
     let val = regs.arg_int(1);
     if slot != 0 {
         unsafe { guest_write_u64(slot, val) };
     }
     regs.set_ret_int(0);
+}
+
+/// Bare handlers contributed by this module (ARC traffic that touches no
+/// object tables).
+pub fn bare_table() -> Vec<(&'static str, i2d64_core::dyld::BareFn, i2d64_core::abi::HostFn)> {
+    vec![
+        ("objc_autorelease", b_objc_autorelease, s_objc_autorelease),
+        ("objc_storeStrong", b_objc_storeStrong, s_objc_storeStrong),
+    ]
 }
 
 pub fn s_objc_storeWeak(_env: &mut Environment, regs: &mut Regs) {
@@ -2518,8 +2541,7 @@ fn fast_dispatch_key_slow(
     }
     let top_byte = receiver >> 56;
     let untagged = receiver & 0x00ff_ffff_ffff_ffff;
-    if untagged >= 0x10000
-        && untagged < (1u64 << 48)
+    if (0x10000..(1u64 << 48)).contains(&untagged)
         && (top_byte == 0 || top_byte == 0xb4)
         && (untagged & 0x7) == 0
     {
@@ -2560,8 +2582,7 @@ fn resolve_receiver_class(env: &mut Environment, receiver: GuestUSize) -> (Strin
     // Inspect isa pointer at offset 0 of the guest object.
     let top_byte = receiver >> 56;
     let untagged = receiver & 0x00ff_ffff_ffff_ffff;
-    if untagged >= 0x10000
-        && untagged < (1u64 << 48)
+    if (0x10000..(1u64 << 48)).contains(&untagged)
         && (top_byte == 0 || top_byte == 0xb4)
         && (untagged & 0x7) == 0
     {
@@ -3414,7 +3435,7 @@ fn property_has_backing_storage(
 pub fn s_objc_getProperty(env: &mut Environment, regs: &mut Regs) {
     let obj = regs.arg_int(0);
     let offset = regs.arg_int(2) as i64;
-    if obj >= 0x10000 && offset >= 0 && offset < 65536 {
+    if obj >= 0x10000 && (0..65536).contains(&offset) {
         let slot = (obj as i64 + offset) as GuestUSize;
         if property_has_backing_storage(env, obj, offset as u64, slot) {
             let val = unsafe { guest_read_u64(slot) };
@@ -3439,7 +3460,7 @@ pub fn s_objc_setProperty(env: &mut Environment, regs: &mut Regs) {
     let obj = regs.arg_int(0);
     let offset = regs.arg_int(2) as i64;
     let new_val = regs.arg_int(3);
-    if obj >= 0x10000 && offset >= 0 && offset < 65536 {
+    if obj >= 0x10000 && (0..65536).contains(&offset) {
         let slot = (obj as i64 + offset) as GuestUSize;
         if property_has_backing_storage(env, obj, offset as u64, slot) {
             unsafe { guest_write_u64(slot, new_val) };
@@ -3456,7 +3477,7 @@ pub fn s_objc_setProperty_specialized(env: &mut Environment, regs: &mut Regs) {
     let obj = regs.arg_int(0);
     let new_val = regs.arg_int(2);
     let offset = regs.arg_int(3) as i64;
-    if obj >= 0x10000 && offset >= 0 && offset < 65536 {
+    if obj >= 0x10000 && (0..65536).contains(&offset) {
         let slot = (obj as i64 + offset) as GuestUSize;
         if property_has_backing_storage(env, obj, offset as u64, slot) {
             unsafe { guest_write_u64(slot, new_val) };
@@ -3560,7 +3581,9 @@ fn s_imp_block_trampoline(env: &mut Environment, regs: &mut Regs) {
     regs.x[6] = arg4;
     regs.x[7] = arg5;
     let stack_top = env.threads.current_stack_top();
-    abi::call_guest_function(env, invoke_fn, regs, &[], stack_top);
+    // A GuestStop from this nested invoke must not unwind through the
+    // msgSend fast path; the caller sees whatever the callee left in x0.
+    let _ = abi::call_guest_function(env, invoke_fn, regs, &[], stack_top);
 }
 
 pub fn s_imp_implementationWithBlock(env: &mut Environment, regs: &mut Regs) {

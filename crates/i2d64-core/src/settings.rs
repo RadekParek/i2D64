@@ -576,10 +576,12 @@ mod tests {
 
     #[test]
     fn effective_resolution_scales_and_clamps() {
-        let mut settings = Settings::default();
         // Pinned to a fixed model so this is independent of the default.
-        settings.device_model_id = "iphone15promax".to_string();
-        settings.render_scale = 0.5;
+        let mut settings = Settings {
+            device_model_id: "iphone15promax".to_string(),
+            render_scale: 0.5,
+            ..Settings::default()
+        };
         assert_eq!(settings.effective_resolution(), (590, 1278));
         settings.render_scale = 99.0;
         assert_eq!(settings.effective_resolution(), (4096, 4096));

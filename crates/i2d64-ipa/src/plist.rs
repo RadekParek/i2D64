@@ -140,7 +140,7 @@ pub fn parse(data: &[u8]) -> Result<Value, PlistError> {
 const B64_ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 pub fn base64_encode(data: &[u8]) -> String {
-    let mut out = String::with_capacity((data.len() + 2) / 3 * 4);
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
     for chunk in data.chunks(3) {
         let b0 = chunk[0] as u32;
         let b1 = *chunk.get(1).unwrap_or(&0) as u32;
@@ -474,10 +474,8 @@ fn decode_entities(text: &str) -> Option<String> {
             _ => {
                 let code = if let Some(hex) = entity.strip_prefix("#x") {
                     u32::from_str_radix(hex, 16).ok()?
-                } else if let Some(dec) = entity.strip_prefix('#') {
-                    dec.parse::<u32>().ok()?
                 } else {
-                    return None;
+                    entity.strip_prefix('#')?.parse::<u32>().ok()?
                 };
                 out.push(char::from_u32(code)?);
             }
@@ -507,6 +505,7 @@ pub fn parse_xml(data: &[u8]) -> Result<Value, PlistError> {
 struct BinaryParser<'a> {
     data: &'a [u8],
     ref_size: usize,
+    #[allow(dead_code)] // mirrors the on-disk trailer layout
     num_objects: usize,
     offsets: Vec<usize>,
 }
@@ -572,7 +571,7 @@ impl<'a> BinaryParser<'a> {
             .get(off)
             .ok_or_else(|| self.err("object truncated"))?;
         let kind = marker >> 4;
-        let mut pos = off + 1;
+        let pos = off + 1;
         match kind {
             0x0 => match marker & 0x0f {
                 0x0 => Ok(Value::String(String::new())), // null -> empty string (never in practice)

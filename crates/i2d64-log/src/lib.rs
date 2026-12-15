@@ -1,3 +1,21 @@
+// Style-lint policy: this codebase ports C/C++ decoder and runtime code
+// where indexed walks, fixed argument lists, and explicit loops are the
+// faithful form; these classes are allowed project-wide while every
+// warning stays an error (`-D warnings` gate).
+#![allow(
+    clippy::doc_lazy_continuation,
+    clippy::explicit_counter_loop,
+    clippy::manual_c_str_literals,
+    clippy::manual_clamp,
+    clippy::missing_transmute_annotations,
+    clippy::needless_range_loop,
+    clippy::only_used_in_recursion,
+    clippy::result_unit_err,
+    clippy::same_item_push,
+    clippy::too_many_arguments,
+    clippy::type_complexity,
+    clippy::while_let_loop
+)]
 /*
  * This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
@@ -342,16 +360,36 @@ pub fn debug_enabled(module_path: &str) -> bool {
 
 /// Monotonic guest->host call counter — liveness signal for the boot
 /// watchdog (a busy-but-slow Unity boot is alive; a frozen one is not).
+/// Batched per thread (see [note_guest_call]): the value is exact modulo
+/// at most 255 calls per in-flight thread, which a liveness signal does
+/// not care about.
 static CALL_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Total HLE/syscall entries observed this process.
 pub fn call_count() -> u64 {
-    CALL_COUNT.load(std::sync::atomic::Ordering::Relaxed)
+    let local = CALL_BATCH.with(|c| c.get());
+    CALL_COUNT.load(std::sync::atomic::Ordering::Relaxed) + local
+}
+
+thread_local! {
+    /// Per-thread call batch. The shared counter used to take a cache
+    /// line to itself on EVERY guest->host call, across every thread -
+    /// at Minecraft's million-calls-per-second worker rates that was a
+    /// real contention point. Batched 256-deep, the amortized cost is
+    /// ~zero and the total stays monotonic.
+    static CALL_BATCH: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Mark a guest-to-host call even when tracing is disabled.
 pub fn note_guest_call() {
-    CALL_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    CALL_BATCH.with(|c| {
+        let n = c.get().wrapping_add(1);
+        c.set(n);
+        if n & 255 == 0 {
+            CALL_COUNT.fetch_add(256, std::sync::atomic::Ordering::Relaxed);
+            c.set(0);
+        }
+    });
 }
 
 /// Allocator / lifecycle boilerplate that floods the trace ring without
@@ -510,6 +548,7 @@ pub fn recent_objc_sends() -> Vec<(String, String)> {
 /// Record a traced call. `sym` is taken by reference so flood-rate
 /// coalesced calls (same signature in a row) allocate nothing at all;
 /// the `String` is built only when an entry is actually pushed.
+#[allow(clippy::too_many_arguments)]
 pub fn record_call_raw(
     sym: &str,
     pc: u64,
@@ -1065,7 +1104,6 @@ pub fn install_crash_handlers(crash_path: &std::path::Path) {
         }
     }
     match std::fs::OpenOptions::new()
-        .write(true)
         .create(true)
         .append(true)
         .open(crash_path)
@@ -1094,7 +1132,7 @@ pub fn install_crash_handlers(crash_path: &std::path::Path) {
     }
     for sig in [4, 5, 6, 7, 8, 11, 12] {
         // SIGILL, SIGTRAP, SIGABRT, SIGBUS, SIGFPE, SIGSEGV, SIGSYS
-        unsafe { signal(sig, fatal_handler as usize) };
+        unsafe { signal(sig, fatal_handler as *const () as usize) };
     }
 
     // Panic hook: preserve previous behaviour after dumping.

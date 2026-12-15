@@ -21,8 +21,8 @@ use std::cell::Cell;
 use std::collections::HashMap;
 
 thread_local! {
-    static CURRENT_GUEST_THREAD: Cell<u64> = Cell::new(0);
-    static CURRENT_GUEST_TLS_BASE: Cell<GuestUSize> = Cell::new(0);
+    static CURRENT_GUEST_THREAD: Cell<u64> = const { Cell::new(0) };
+    static CURRENT_GUEST_TLS_BASE: Cell<GuestUSize> = const { Cell::new(0) };
 }
 
 /// The guest thread id running on this host thread (0 = none).

@@ -637,11 +637,7 @@ pub fn parse_chained_fixups(data: &[u8]) -> Result<ChainedFixups, FixupError> {
                     add,
                 )
             }
-            other => {
-                return Err(FixupError::BadChainedHeader(match other {
-                    _ => "imports_format",
-                }))
-            }
+            _ => return Err(FixupError::BadChainedHeader("imports_format")),
         };
         let name = cstr_at(data, symbols_offset + name_offset)?;
         imports.push(ChainedImport {
@@ -1215,7 +1211,7 @@ mod tests {
         arena.put_u64(base + 0x38, 0x1000_0200);
         let stream = [
             REBASE_OPCODE_SET_TYPE_IMM | REBASE_TYPE_POINTER,
-            REBASE_OPCODE_SET_SEGMENT_AND_OFFSET_ULEB | 0,
+            REBASE_OPCODE_SET_SEGMENT_AND_OFFSET_ULEB,
             0x10,
             REBASE_OPCODE_DO_REBASE_ADD_ADDR_ULEB,
             0x20, // extra = 0x20 -> next offset = 0x10 + 8 + 0x20 = 0x38
@@ -1238,7 +1234,7 @@ mod tests {
         let stream = [
             BIND_OPCODE_THREADED | BIND_SUBOPCODE_THREADED_SET_BIND_ORDINAL_TABLE_SIZE_ULEB,
             0x00,
-            BIND_OPCODE_SET_SEGMENT_AND_OFFSET_ULEB | 0,
+            BIND_OPCODE_SET_SEGMENT_AND_OFFSET_ULEB,
             0x20,
             BIND_OPCODE_THREADED | BIND_SUBOPCODE_THREADED_APPLY,
             BIND_OPCODE_DONE,

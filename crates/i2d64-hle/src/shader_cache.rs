@@ -1,3 +1,7 @@
+// The cache pipeline (keying, blob encode/decode, disk paths) runs on
+// android builds and is pinned by host tests; on host lib builds the
+// entry points are only reached from android-gated code.
+#![cfg_attr(not(target_os = "android"), allow(dead_code))]
 //! Persistent GLES program-binary cache ("compile once, launch fast").
 //!
 //! MC links its GLSL materials as worlds load; through ANGLE that is
@@ -30,6 +34,8 @@ use i2d64_log::log_info;
 #[cfg(target_os = "android")]
 use crate::android_gles::{current, driver, gl_lib_handle, software};
 
+// On-disk cache format + GL constants: exercised by the android path;
+// kept (not stripped) on host builds so the format stays in one place.
 const BLOB_MAGIC: &[u8; 4] = b"i2S1";
 const BLOB_VERSION: u32 = 1;
 #[cfg(target_os = "android")]

@@ -999,6 +999,7 @@ fn ensure_signal_handlers_installed() {
 }
 
 #[cfg(not(all(target_arch = "aarch64", unix, not(target_os = "macos"))))]
+#[allow(dead_code)] // aarch64-only call sites are cfg'd out on this host
 fn ensure_signal_handlers_installed() {}
 
 /// Dispatcher invoked from assembly. `index` is the raw `x16` value
@@ -1006,6 +1007,10 @@ fn ensure_signal_handlers_installed() {}
 /// Returns 0 to resume guest execution, or a non-zero saved host `sp`
 /// to abort the current guest call frame and return to `call_guest_function`.
 #[no_mangle]
+// SAFETY: the signature is fixed by the assembly stubs (they call this
+// directly with the environment pointer they were started with); the
+// pointers are validated by dispatch_from_asm's invariants.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "C-unwind" fn i2d64_dispatch_asm(
     env: *mut Environment,
     index: u64,

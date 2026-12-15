@@ -122,6 +122,7 @@ impl<T, const MUT: bool> Ptr<T, MUT> {
     }
 
     /// Pointer to the element `count` elements ahead.
+    #[allow(clippy::should_implement_trait)] // pre-existing name, hot call sites
     pub fn add(self, count: GuestUSize) -> Self {
         self.byte_offset((count as GuestISize).wrapping_mul(std::mem::size_of::<T>() as GuestISize))
     }

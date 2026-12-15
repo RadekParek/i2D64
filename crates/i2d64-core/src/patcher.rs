@@ -244,7 +244,7 @@ pub fn encode_mov_reg(rd: u32, rm: u32) -> u32 {
 
 /// `adrp xRd, page` at `pc` for an absolute page address.
 pub fn encode_adrp(rd: u32, pc: GuestUSize, page: GuestUSize) -> Option<u32> {
-    let imm = ((page as i64).wrapping_sub((pc & !0xfff) as i64) >> 12) as i64;
+    let imm = (page as i64).wrapping_sub((pc & !0xfff) as i64) >> 12;
     if !(-0x10_0000..0x10_0000).contains(&imm) {
         return None;
     }

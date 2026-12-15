@@ -228,8 +228,8 @@ pub fn decode(data: &[u8]) -> Result<Image, PngError> {
             if X0[pass] >= width as usize || Y0[pass] >= height as usize {
                 continue;
             }
-            let pw = (width as usize - X0[pass] + DX[pass] - 1) / DX[pass];
-            let ph = (height as usize - Y0[pass] + DY[pass] - 1) / DY[pass];
+            let pw = (width as usize - X0[pass]).div_ceil(DX[pass]);
+            let ph = (height as usize - Y0[pass]).div_ceil(DY[pass]);
             let prow_bytes = (pw * bits_per_pixel).div_ceil(8);
             let mut prev_row = vec![0u8; prow_bytes];
             let mut cur_row = vec![0u8; prow_bytes];

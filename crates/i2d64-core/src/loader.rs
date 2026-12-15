@@ -303,14 +303,12 @@ impl BindResolver for LoaderResolver<'_> {
         _bind_type: u8,
     ) -> Result<u64, FixupError> {
         self.resolve_symbol(lib_ordinal, symbol, self.weak_stream)
-            .map(|a| a)
     }
 }
 
 impl ImportResolver for LoaderResolver<'_> {
     fn resolve_import(&mut self, import: &ChainedImport) -> Result<u64, FixupError> {
         self.resolve_symbol(import.lib_ordinal, &import.name, import.weak)
-            .map(|a| a)
     }
 }
 
@@ -1192,7 +1190,7 @@ pub fn run_main(
     // BEFORE running __mod_init_func initializers, since both initializers and
     // LC_MAIN entry expect (argc, argv, envp, apple, vars) in x0..x4.
     let mut stack_image: Vec<u8> = Vec::new();
-    let mut push_u64 = |v: u64, image: &mut Vec<u8>| image.extend_from_slice(&v.to_le_bytes());
+    let push_u64 = |v: u64, image: &mut Vec<u8>| image.extend_from_slice(&v.to_le_bytes());
     let alloc_cstr = |s: &str| -> GuestUSize {
         let ptr = crate::memory::guest_malloc(s.len() as GuestUSize + 1);
         if !ptr.is_null() {
@@ -1277,7 +1275,7 @@ pub fn run_main(
             init_fns.last().copied().unwrap_or(0)
         );
     }
-    for (_i, func) in init_fns.iter().enumerate() {
+    for func in init_fns.iter() {
         let mut regs = Regs::new();
         regs.x[0] = argc;
         regs.x[1] = argv_ptr;

@@ -1,3 +1,21 @@
+// Style-lint policy: this codebase ports C/C++ decoder and runtime code
+// where indexed walks, fixed argument lists, and explicit loops are the
+// faithful form; these classes are allowed project-wide while every
+// warning stays an error (`-D warnings` gate).
+#![allow(
+    clippy::doc_lazy_continuation,
+    clippy::explicit_counter_loop,
+    clippy::manual_c_str_literals,
+    clippy::manual_clamp,
+    clippy::missing_transmute_annotations,
+    clippy::needless_range_loop,
+    clippy::only_used_in_recursion,
+    clippy::result_unit_err,
+    clippy::same_item_push,
+    clippy::too_many_arguments,
+    clippy::type_complexity,
+    clippy::while_let_loop
+)]
 /*
  * This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
@@ -39,6 +57,7 @@ use i2d64_core::memory::DARWIN_EINVAL;
 pub(crate) mod fastmem {
     extern "C" {
         pub fn i2d64_fill_rgba_span(dst: *mut u8, count: usize, px: u32);
+        #[allow(dead_code)] // C-side API kept for parity
         pub fn i2d64_fill_bytes(dst: *mut u8, count: usize, b: u8);
         #[allow(dead_code)]
         pub fn i2d64_f32_to_i16(dst: *mut i16, src: *const f32, n: usize);
@@ -83,6 +102,12 @@ pub struct State {
     pub foundation: foundation::FoundationState,
     pub graphics: metal_vk::GraphicsState,
     pub swift: swift::SwiftState,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl State {
@@ -357,6 +382,15 @@ pub fn register_all(env: &mut Environment) {
     }
     #[cfg(target_os = "android")]
     shader_cache::register(&mut tables);
+    // Bare (lock-free) handlers FIRST: these names must end up with
+    // BARE_TAG dispatcher indices; the ordinary register() keeps the
+    // first registration for a name.
+    let mut bare: Vec<(&'static str, i2d64_core::dyld::BareFn, i2d64_core::abi::HostFn)> =
+        Vec::new();
+    bare.extend(libc::bare_table());
+    bare.extend(dispatch_pthread::bare_table());
+    bare.extend(objc::bare_table());
+    env.dyld.register_all_bare(&bare);
     env.dyld.register_all(&tables);
     env.syscall_fn = Some(libc::syscall_dispatch);
     libc::init(env);

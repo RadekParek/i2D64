@@ -130,6 +130,7 @@ unsafe extern "C" {
     fn munmap(addr: *mut std::ffi::c_void, len: usize) -> i32;
     fn mprotect(addr: *mut std::ffi::c_void, len: usize, prot: i32) -> i32;
     fn sysconf(name: i32) -> i64;
+    #[allow(dead_code)] // guest_malloc prefers calloc; malloc kept for parity
     fn malloc(size: usize) -> *mut std::ffi::c_void;
     fn calloc(nmemb: usize, size: usize) -> *mut std::ffi::c_void;
     fn realloc(ptr: *mut std::ffi::c_void, size: usize) -> *mut std::ffi::c_void;

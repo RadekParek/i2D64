@@ -84,11 +84,13 @@ impl HuffTable {
         // Fill entries for codes of length <= 9.
         let mut code_val = 0i32;
         let mut idx = 0usize;
+        #[allow(clippy::needless_range_loop)] // C-style table walk, pinned by tests
         for l in 1..=9usize {
             for _ in 0..counts[l] {
                 let sym = symbols[idx] as i16;
                 let start = (code_val as usize) << (9 - l);
                 let span = 1usize << (9 - l);
+                #[allow(clippy::needless_range_loop)] // fast-table fill
                 for slot in start..start + span {
                     fast[slot] = (sym, l as u8);
                 }
@@ -215,7 +217,7 @@ impl<'a> BitReader<'a> {
         self.bit_cnt %= 8;
         self.bit_buf &= ((1u64 << self.bit_cnt) - 1) as u32;
         // Rewind the byte we may have peeked past.
-        self.pos = self.pos.saturating_sub(((self.bit_cnt + 7) / 8) as usize);
+        self.pos = self.pos.saturating_sub(self.bit_cnt.div_ceil(8) as usize);
         self.bit_cnt = 0;
         self.bit_buf = 0;
         // Now scan for 0xff followed by a restart marker.
@@ -424,6 +426,7 @@ struct CompSpec {
     ac_table: usize,
 }
 
+#[allow(clippy::too_many_arguments)] // decoder signature, pinned by tests
 fn decode_scan(
     data: &[u8],
     width: usize,
@@ -445,8 +448,8 @@ fn decode_scan(
     if components.iter().any(|c| c.h == 0 || c.v == 0) {
         return Err(JpegError::Unsupported("zero sampling factor"));
     }
-    let mcu_cols = (width + 8 * h_max - 1) / (8 * h_max);
-    let mcu_rows = (height + 8 * v_max - 1) / (8 * v_max);
+    let mcu_cols = width.div_ceil(8 * h_max);
+    let mcu_rows = height.div_ceil(8 * v_max);
 
     // Per-component coefficient planes (in blocks).
     struct Plane {
@@ -617,7 +620,7 @@ fn idct_block(coeffs: &[i32; 64], out: &mut [u8]) {
         for x in 0..8 {
             let mut sum = 0f32;
             for u in 0..8 {
-                let cu = if u == 0 { 0.70710678f32 } else { 1.0 };
+                let cu = if u == 0 { std::f32::consts::FRAC_1_SQRT_2 } else { 1.0 };
                 sum += cu
                     * coeffs[y * 8 + u] as f32
                     * (((2 * x + 1) as f32 * u as f32 * std::f32::consts::PI) / 16.0).cos();
@@ -630,7 +633,7 @@ fn idct_block(coeffs: &[i32; 64], out: &mut [u8]) {
         for y in 0..8 {
             let mut sum = 0f32;
             for v in 0..8 {
-                let cv = if v == 0 { 0.70710678f32 } else { 1.0 };
+                let cv = if v == 0 { std::f32::consts::FRAC_1_SQRT_2 } else { 1.0 };
                 sum += cv
                     * tmp[v * 8 + x]
                     * (((2 * y + 1) as f32 * v as f32 * std::f32::consts::PI) / 16.0).cos();

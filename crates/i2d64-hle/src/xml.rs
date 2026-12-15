@@ -60,7 +60,7 @@ fn write_word(env: &mut Environment, ptr: GuestUSize, offset: GuestUSize, value:
     unsafe { crate::guest_write_u64(ptr + offset, value) };
 }
 
-fn alloc_block(env: &mut Environment, size: GuestUSize, magic: u64) -> GuestUSize {
+fn alloc_block(_env: &mut Environment, size: GuestUSize, magic: u64) -> GuestUSize {
     let block = guest_malloc(size).to_bits();
     if block == 0 {
         return 0;
@@ -72,7 +72,8 @@ fn alloc_block(env: &mut Environment, size: GuestUSize, magic: u64) -> GuestUSiz
     block
 }
 
-fn copy_string(env: &mut Environment, text: Option<String>) -> GuestUSize {
+#[allow(dead_code)]
+fn copy_string(_env: &mut Environment, text: Option<String>) -> GuestUSize {
     match text {
         Some(text) => crate::guest_strdup(&text),
         None => 0,
@@ -265,7 +266,7 @@ pub fn s_xml_doc_set_root(env: &mut Environment, regs: &mut Regs) {
 }
 
 /// `xmlNodePtr xmlDocGetRootElement(const xmlDoc *doc)`.
-pub fn s_xml_doc_get_root(env: &mut Environment, regs: &mut Regs) {
+pub fn s_xml_doc_get_root(_env: &mut Environment, regs: &mut Regs) {
     let doc = regs.arg_int(0);
     regs.set_ret_int(read_word(doc, DOC_ROOT));
 }
@@ -411,7 +412,7 @@ pub fn s_xml_node_get_content(env: &mut Environment, regs: &mut Regs) {
 
 /// `void xmlFreeDoc(xmlDocPtr cur)` — releases the document, its nodes and
 /// their strings.
-pub fn s_xml_free_doc(env: &mut Environment, regs: &mut Regs) {
+pub fn s_xml_free_doc(_env: &mut Environment, regs: &mut Regs) {
     let doc = regs.arg_int(0);
     if doc == 0 {
         regs.set_ret_int(0);

@@ -208,7 +208,7 @@ impl ReentrantMutex {
     /// this thread waits; [reacquire] restores the count afterwards.
     /// The caller must not touch the Environment between the two.
     pub fn release_all(&self) -> u32 {
-        use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+        use std::sync::atomic::Ordering::{Acquire, Release};
         let tag = thread_tag();
         let cur = self.fast.load(Acquire);
         if (cur >> 32) != tag as u64 {
@@ -651,7 +651,52 @@ impl Environment {
             .remove(&std::thread::current().id())
     }
 
+    /// Dispatcher entered from the generated stubs with the environment
+    /// pointer `env` the stubs were started with, a raw dispatcher `index`
+    /// (plain, [crate::dyld::BARE_INDEX_TAG]- or
+    /// [crate::patcher::PATCH_INDEX_TAG]-tagged) and the guest register
+    /// frame `regs` the stub spilled.
+    ///
+    /// # Safety
+    /// `env` must be the live environment pointer for the running guest
+    /// instance and `regs` a valid spill frame for the current call; the
+    /// assembly stubs guarantee both by construction. The returned host
+    /// `sp` must only be passed to `i2d64_pop_host_sp`.
     pub unsafe fn dispatch_from_asm(env: *mut Environment, index: u32, regs: *mut Regs) -> u64 {
+        // Bare handlers (pure memory ops / no-op locks): no environment
+        // access, no lock, no timers. This is the volume class in C++
+        // games (memcpy family at Minecraft's worker rates) and it must
+        // not serialize worker threads on the environment lock. Falls
+        // through to the locked path on a stale/unpublished index.
+        if index & crate::dyld::BARE_INDEX_TAG != 0 {
+            if let Some(f) = crate::dyld::lookup_bare(index & !crate::dyld::BARE_INDEX_TAG) {
+                i2d64_log::note_guest_call();
+                // SAFETY: regs is the trampoline's saved register file.
+                let regs_mut = unsafe { &mut *regs };
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    f(regs_mut);
+                }));
+                if result.is_err() {
+                    // Bare handlers must not panic; if one does, stop the
+                    // guest cleanly like any HLE panic.
+                    let env_mut = unsafe { &mut *env };
+                    if crate::abi::has_active_guest_frame() {
+                        let stop = GuestStop {
+                            reason: "guest HLE panic (bare handler)".to_string(),
+                            exit_code: None,
+                        };
+                        env_mut
+                            .pending_stop
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(std::thread::current().id(), stop);
+                        return crate::abi::i2d64_pop_host_sp();
+                    }
+                    std::process::abort();
+                }
+                return 0;
+            }
+        }
         // SAFETY: forwarded from the caller contract above.
         let lock = unsafe { (*env).lock.clone() };
         let guard = lock.lock();
@@ -700,7 +745,7 @@ impl Environment {
                         let _ = std::io::stderr().flush();
                         let code = stop.exit_code.unwrap_or(70);
                         // SAFETY: _exit never returns.
-                        unsafe { libc_exit(code) }
+                        libc_exit(code)
                     }
                 }
                 std::panic::resume_unwind(payload);
@@ -871,7 +916,7 @@ impl Environment {
                         line.push_str(name);
                         line.push_str(" (pc ");
                         push_hex(&mut line, regs.pc);
-                        line.push_str(")");
+                        line.push(')');
                         line.push_str(&args);
                         line.push_str(" -> ");
                         push_hex(&mut line, regs.x[0]);
@@ -885,7 +930,7 @@ impl Environment {
             }
         }
         let perf_ns = perf_elapsed_ns(perf_t0);
-        let slot = index as usize;
+        let slot = (index & !(crate::dyld::BARE_INDEX_TAG | PATCH_INDEX_TAG)) as usize;
         if self.perf.hle_ns.len() <= slot {
             self.perf.hle_ns.resize(slot + 1, 0);
             self.perf.hle_calls.resize(slot + 1, 0);
@@ -925,7 +970,7 @@ impl Environment {
             hle_calls += calls;
             top.push((ns, calls, slot as u32));
         }
-        top.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        top.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
         top.truncate(8);
         let mut top_str = String::new();
         for (ns, calls, idx) in top {
@@ -1270,7 +1315,7 @@ impl Environment {
         // SAFETY: _exit never returns; flush stdio explicitly
         // because _exit skips destructors (the HLE layer already
         // flushed guest stdio buffers before calling us).
-        unsafe {
+        {
             use std::io::Write;
             let _ = std::io::stdout().flush();
             let _ = std::io::stderr().flush();
@@ -1502,7 +1547,7 @@ impl Environment {
         // SAFETY: _exit never returns and needs no cleanup; stdio and
         // the log file are flushed explicitly first because _exit
         // skips destructors.
-        unsafe {
+        {
             use std::io::Write;
             let _ = std::io::stdout().flush();
             let _ = std::io::stderr().flush();
@@ -1635,9 +1680,7 @@ impl Environment {
         if let Some((&addr, _)) = self.host_stubs.iter().find(|(_, &i)| i == index) {
             return Some(addr);
         }
-        if self.trampolines.is_none() {
-            return None;
-        }
+        self.trampolines.as_ref()?;
         // Allocate, growing the pool by mapping more pages after it
         // when full (the pool is mapped RWX for the whole run; see
         // loader docs for why that is acceptable here).
