@@ -1586,6 +1586,7 @@ impl Environment {
             })
             .collect();
         report.memory_map = self.memory.regions().iter().map(|r| r.describe()).collect();
+        report.eh_registration = i2d64_log::eh_registrations();
         report.auto_stubbed = {
             let mut hits: Vec<(&String, &AutoStubHit)> = self.auto_stub_hits.iter().collect();
             hits.sort_by(|a, b| a.0.cmp(b.0));
