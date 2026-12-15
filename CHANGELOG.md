@@ -1,3 +1,13 @@
+## Round 57 — Minecraft mid-game crashes and freezes: dead-initializer recovery + throw-site coverage guard
+
+R57 tackles the user report "games like minecraft 1.17.0 or 0.10.4 crash mid gameplay or just like freeze or get stucked" - two concrete mechanisms, both fixed with tests:
+
+- **call_once dead-initializer freeze (the "stuck" class).** A guest-thread signal death longjmps past Rust destructors (the signal path force-unlocks manually, proving Drop never runs), so `s_cpp_call_once`'s `ResetOnUnwind` never clears the once flag: the flag stays PENDING and every later `call_once` waiter 1ms-sleep-spins for the rest of the session - a self-reentrant initializer hits the same trap. Waiters now bound their wait (15s), steal the abandoned flag (`compare_exchange(PENDING, UNSET)`), and initialize themselves, with a loud warning. `claim_once_flag` extracted as pure logic with 5 unit tests (steal-after-death, complete, unset-claim, live-initializer-finishes, corrupt state).
+- **Throw-site coverage guard (the mid-game crash class).** Registration now decodes every FDE's pc range (mini `decodeFDE` mirroring libunwind's `getEncodedP`: CIE `zPLR` augmentation, pcrel/absptr/uleb/sdata forms, bounds-checked) into a coverage table. `__cxa_throw`/`__cxa_rethrow` contain a throw whose pc no registered entry covers - previously the unwinder took an invented landing pad (the ABSW2 garbage-jump class) or the host aborted. Containment reports the full registration summary ("N FDEs registered, M with decoded pc ranges, register_frame=found/MISSING") so the next log pinpoints the failure mode. The check stays permissive when any range is undecodable, so it can never kill a throw that would have unwound correctly.
+- **Audit clears SharedControlBlock:** `fetch_sub(1, AcqRel) == 0 -> destroy` is libc++'s `__shared_owners_` extra-owner convention (starts at 0 for one owner) - correct as-is, untouched.
+- **heap_insert live-ptr re-insert** tracks a signed delta: shrink re-inserts no longer drift `HEAP_BYTES` upward forever.
+- Env rebuild recipe restored and extended after the branch-switch reset: `# 2b` p256 tree (25 crates; group 0.13.0 fetched by release SHA since upstream skipped its tag; generic-array pinned 0.14.4 with the zeroize feature/impl backport + build.rs stub), `# 2c` flate2/crc32fast/zlib-rs, config writer dedupes by package name.
+
 ## Round 56 — throw containment + always-on crash breadcrumbs
 
 - **Throw forwarding is now gated on real registration**: before
