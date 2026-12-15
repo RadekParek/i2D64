@@ -25,7 +25,27 @@
 //! section ourselves (bounds-checked) and register each FDE entry
 //! individually, skipping CIEs (id word == 0) and validating that each
 //! FDE's CIE backward pointer resolves inside the section.
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
+
+/// How many FDEs the registration walks actually handed to the unwinder.
+static FDES_REGISTERED: AtomicU64 = AtomicU64::new(0);
+
+/// Total FDEs registered across all images (0 = guest unwinding is NOT
+/// wired up and throws must be contained instead of forwarded).
+pub fn fdes_registered() -> u64 {
+    FDES_REGISTERED.load(Ordering::Relaxed)
+}
+
+/// Whether a guest `__cxa_throw` may be forwarded to the host unwinder:
+/// only when the registration API exists AND at least one FDE made it
+/// into the cache. Forwarding without registration lets the unwinder
+/// run out of frames and `std::terminate()` aborts the WHOLE process -
+/// for a caught-in-game exception (Minecraft's http_exception) that
+/// would kill the session where the old code merely lost one worker.
+pub fn can_forward_throws() -> bool {
+    host_eh().and_then(|e| e.register_frame).is_some() && fdes_registered() > 0
+}
 
 /// Signatures of the libc++abi entry points we forward to.
 pub struct HostEh {
@@ -144,6 +164,20 @@ unsafe fn resolve() -> Option<HostEh> {
             register_frame: {
                 let p = sym("__unw_add_dynamic_fde");
                 let p = if p != 0 { p } else { sym("__register_frame") };
+                // Best effort beyond the paired library: the default
+                // namespace may surface another copy (some builds hide
+                // the IPI symbols from the shared runtime but export the
+                // GCC-compat `__register_frame`).
+                let p = if p != 0 {
+                    p
+                } else {
+                    lookup_in(RTLD_DEFAULT, "__unw_add_dynamic_fde") as usize
+                };
+                let p = if p != 0 {
+                    p
+                } else {
+                    lookup_in(RTLD_DEFAULT, "__register_frame") as usize
+                };
                 if p != 0 {
                     Some(std::mem::transmute(p))
                 } else {
@@ -207,6 +241,7 @@ pub fn register_eh_frame(eh_frame_runtime_addr: u64, eh_frame_size: u64) {
         EhWalk::Terminated | EhWalk::Unterminated => "complete",
         EhWalk::Malformed => "PARTIAL (malformed tail)",
     };
+    FDES_REGISTERED.fetch_add(registered, Ordering::Relaxed);
     let line = format!(
         "eh_frame {addr:#x} ({size} B): {registered} FDEs registered, {skipped} skipped, {coverage}"
     );

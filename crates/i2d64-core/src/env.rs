@@ -893,6 +893,18 @@ impl Environment {
                     }
                 }
                 func(self, regs);
+                // Always-on breadcrumbs: crash-time "last HLE calls"
+                // evidence even when tracing is off (the ABR null-deref
+                // crash died with no call data at all). Lock-free and
+                // allocation-free per call.
+                if let Some(name) = self.dyld.entry(index).map(|e| e.name.as_str()) {
+                    i2d64_log::note_call_fast(
+                        name,
+                        call_pc,
+                        regs.x[0],
+                        crate::thread::current_guest_thread_id() as u32,
+                    );
+                }
                 if keep {
                     // Re-lookup for the (static) name: the entry table is
                     // immutable after registration, and this keeps the hot

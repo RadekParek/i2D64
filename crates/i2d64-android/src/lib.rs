@@ -1830,7 +1830,14 @@ fn run_game_session(
 }
 
 fn report_crash(app_title: &str, reason: &str, full_report: Option<String>) {
-    let calls = i2d64_log::recent_calls();
+    let calls = {
+        let rich = i2d64_log::recent_calls();
+        if rich.is_empty() {
+            i2d64_log::recent_calls_fast()
+        } else {
+            rich
+        }
+    };
     let last_calls_summary = if calls.is_empty() {
         "(none)".to_string()
     } else {
@@ -2137,7 +2144,14 @@ pub extern "system" fn Java_org_i2d64_NativeBridge_nativeGetLogs(
         out.push_str("(no log lines yet)\n");
     }
     lines.clear();
-    let calls = i2d64_log::recent_calls();
+    let calls = {
+        let rich = i2d64_log::recent_calls();
+        if rich.is_empty() {
+            i2d64_log::recent_calls_fast()
+        } else {
+            rich
+        }
+    };
     out.push_str("\n== TRACED HLE CALLS ==\n");
     if calls.is_empty() {
         out.push_str("(no HLE calls recorded yet)\n");

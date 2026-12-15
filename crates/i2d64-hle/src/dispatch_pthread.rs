@@ -2335,6 +2335,19 @@ pub fn s_cxa_throw(env: &mut Environment, regs: &mut Regs) {
         object,
         env.symbolicate(regs.guest_lr).unwrap_or_default()
     );
+    if !crate::eh::can_forward_throws() {
+        // No guest unwind info is registered: forwarding would let the
+        // host unwinder run out of frames and std::terminate() aborts the
+        // PROCESS (killing a game whose code CATCHES this exception).
+        // Contain the throw at the guest-thread level instead - the
+        // worker ends cleanly and the session reports it.
+        env.stop_with_report(
+            &format!(
+                "guest threw a C++ exception {what} but no guest unwind info is registered (see 'eh frame registration'); contained - this guest thread stops here"
+            ),
+            regs,
+        );
+    }
     if let Some(eh) = crate::eh::host_eh() {
         // Tail-forward: the host __cxa_throw must run with the guest frames
         // directly under it so the exception unwinder can walk from the
@@ -2391,6 +2404,12 @@ pub fn s_cxa_end_catch(_env: &mut Environment, regs: &mut Regs) {
 }
 
 pub fn s_cxa_rethrow(env: &mut Environment, regs: &mut Regs) {
+    if !crate::eh::can_forward_throws() {
+        env.stop_with_report(
+            "guest rethrew a C++ exception but no guest unwind info is registered; contained - this guest thread stops here",
+            regs,
+        );
+    }
     if let Some(eh) = crate::eh::host_eh() {
         // Same tail-forward as __cxa_throw: noreturn + starts unwinding.
         env.tail_forward = Some((eh.rethrow as usize as u64, [0, 0, 0]));

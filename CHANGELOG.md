@@ -1,3 +1,32 @@
+## Round 56 — throw containment + always-on crash breadcrumbs
+
+- **Throw forwarding is now gated on real registration**: before
+  tail-forwarding a guest `__cxa_throw`/`__cxa_rethrow`, the dispatcher
+  verifies that guest unwind info actually made it into the host
+  unwinder (registration API found AND at least one FDE registered).
+  Forwarding without registration lets the unwinder run out of frames
+  and `std::terminate()` aborts the WHOLE process - for an exception the
+  game CATCHES (Minecraft's `web::http::http_exception` in worker
+  threads) that would kill the session where the old behavior merely
+  lost one worker. Unforwardable throws are contained at the guest
+  thread level (worker ends cleanly; main thread stops with a report)
+  and the report points at the "eh frame registration" section.
+- **Registration symbol search widened**: after the same-library pairing
+  (throw + `__unw_add_dynamic_fde`/`__register_frame` from one
+  unwinder instance), the default namespace is searched too (some
+  builds hide the IPI `__unw_add_dynamic_fde` but export the GCC-compat
+  `__register_frame`; per-FDE semantics identical).
+- **Always-on lock-free call breadcrumbs**: every HLE dispatch now
+  records `symbol (pc) -> ret [tid]` into a 64-entry atomic ring (no
+  lock, no alloc). The ABR null-deref crash previously shipped with
+  "LAST HLE CALLS: (none)" and no way to name a suspect; the crash
+  screen and crash report now fall back to these breadcrumbs whenever
+  the rich trace ring is empty.
+- Build env hardened (offline vendoring recipe): generic-array 0.14.4
+  gets its missing `zeroize` feature + impl backported (0.14.5's), the
+  monorepo-relative `path =` dep keys are stripped so [patch] routing
+  works, and flate2/crc32fast/zlib-rs vendoring is part of the recipe.
+
 ## Round 55 — real per-FDE EH registration (ABSW2/ABR crash fix) + lock-free malloc family
 
 - **C++ throw catch fix (Angry Birds Star Wars II "ParseError" SIGILL,
