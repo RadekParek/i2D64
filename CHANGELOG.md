@@ -1,5 +1,27 @@
 # Changelog
 
+## Round 54 — correct C++ unwinding in place + lock-free hot dispatch
+
+- `__eh_frame` registration is now IN-PLACE (`__register_frame` on the live
+  section, with a temporary terminator only when the section is unterminated,
+  protected bytes restored afterwards). The r53 verbatim copy broke the
+  `pcrel|sdata4` FDE encodings, which is what sent C++ catches to garbage
+  landing pads (ABSW2/ABR exceptions, Minecraft worker deaths around
+  `N3web4http14http_exceptionE`). Bounded walker with overflow-safe bounds
+  (`eh_frame_walk`) plus four walker tests.
+- Bare lock-free dispatch: the volume class (`memcpy`/`memmove`/`memset`/
+  `memcmp`/`memchr`/`bzero`, the `str*` family, the pthread no-op family,
+  `objc_autorelease`/`objc_storeStrong`) now runs WITHOUT the environment
+  lock - plain fn pointers fetched from an atomic slot table, with the
+  locked twin kept for tests and fallback. Minecraft world generation and
+  C++ std::string churn no longer serialize worker threads on the env lock.
+- Guest-call counting batches per thread (fold every 256): 256x less global
+  atomic traffic on the trace counter at world-gen call rates.
+- Clippy is clean under `-D warnings` again with a documented style policy
+  (C-port keeps indexed walks, fixed arg lists); the sweep also fixed a real
+  overflow-check bug in the new eh walker bounds and pinned the JPEG
+  `1/sqrt(2)` constant to `f32::consts::FRAC_1_SQRT_2` (spec exact).
+
 ## Round 53 — ABSW2/ABR crash fixes from your logs + dispatch hot-path cuts
 
 ### Crash fixes (from the two new logs)

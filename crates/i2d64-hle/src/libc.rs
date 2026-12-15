@@ -35,10 +35,10 @@ use std::ffi::CString;
 mod kqueue;
 #[path = "network.rs"]
 mod network;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -82,6 +82,7 @@ pub const DEDQUOT: i32 = 69;
 pub const DEILSEQ: i32 = 92;
 
 const FILE_MAGIC: u64 = 0x494c_4531_3233_3435; // "ILE12345" (internal)
+#[allow(dead_code)]
 const DIR_MAGIC: u64 = 0x4944_4952_3132_3334; // "IDIR1234" (internal)
 const GUEST_FILE_SIZE: usize = 256;
 
@@ -240,6 +241,12 @@ pub struct LibcState {
     /// sandbox mutation calls [`LibcState::invalidate_stat_cache`], so a
     /// cached entry can never be observed stale by the guest.
     pub stat_cache: HashMap<(String, bool), Result<[u8; 144], i32>>,
+}
+
+impl Default for LibcState {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl LibcState {
@@ -844,6 +851,11 @@ fn now_unix() -> (i64, i64) {
 // ---- string / memory -----------------------------------------------------------
 
 fn s_strlen(_env: &mut Environment, regs: &mut Regs) {
+    b_strlen(regs);
+}
+
+/// Bare twin of [s_strlen] (regs-only; see i2d64_core::dyld::BareFn).
+fn b_strlen(regs: &mut Regs) {
     let ptr = regs.arg_int(0);
     let len = if i2d64_core::mem::is_valid_guest_ptr(ptr) {
         // SAFETY: ptr points to a NUL-terminated string in host-mapped guest memory.
@@ -855,6 +867,11 @@ fn s_strlen(_env: &mut Environment, regs: &mut Regs) {
 }
 
 fn s_strnlen(_env: &mut Environment, regs: &mut Regs) {
+    b_strnlen(regs);
+}
+
+/// Bare twin of [s_strnlen] (regs-only; see i2d64_core::dyld::BareFn).
+fn b_strnlen(regs: &mut Regs) {
     let ptr = regs.arg_int(0);
     let max = regs.arg_int(1) as usize;
     // SAFETY: bounded read of `max` bytes per the contract.
@@ -879,12 +896,22 @@ fn copy_bytes(dst: GuestUSize, src: GuestUSize, n: usize) {
 }
 
 fn s_memcpy(_env: &mut Environment, regs: &mut Regs) {
+    b_memcpy(regs);
+}
+
+/// Bare twin of [s_memcpy] (regs-only; see i2d64_core::dyld::BareFn).
+fn b_memcpy(regs: &mut Regs) {
     let (dst, src, n) = (regs.arg_int(0), regs.arg_int(1), regs.arg_int(2) as usize);
     copy_bytes(dst, src, n);
     regs.set_ret_int(dst);
 }
 
 fn s_memmove(_env: &mut Environment, regs: &mut Regs) {
+    b_memmove(regs);
+}
+
+/// Bare twin of [s_memmove] (regs-only; see i2d64_core::dyld::BareFn).
+fn b_memmove(regs: &mut Regs) {
     let (dst, src, n) = (regs.arg_int(0), regs.arg_int(1), regs.arg_int(2) as usize);
     if n != 0 && dst != 0 && src != 0 {
         // memmove permits overlap in both directions.
@@ -992,6 +1019,11 @@ fn s_strncpy_chk(env: &mut Environment, regs: &mut Regs) {
 }
 
 fn s_memset(_env: &mut Environment, regs: &mut Regs) {
+    b_memset(regs);
+}
+
+/// Bare twin of [s_memset] (regs-only; see i2d64_core::dyld::BareFn).
+fn b_memset(regs: &mut Regs) {
     let (dst, val, n) = (
         regs.arg_int(0),
         regs.arg_int(1) as u8,
@@ -1005,6 +1037,11 @@ fn s_memset(_env: &mut Environment, regs: &mut Regs) {
 }
 
 fn s_memchr(_env: &mut Environment, regs: &mut Regs) {
+    b_memchr(regs);
+}
+
+/// Bare twin of [s_memchr] (regs-only; see i2d64_core::dyld::BareFn).
+fn b_memchr(regs: &mut Regs) {
     let (ptr, val, n) = (
         regs.arg_int(0),
         regs.arg_int(1) as u8,
@@ -1020,6 +1057,11 @@ fn s_memchr(_env: &mut Environment, regs: &mut Regs) {
 }
 
 fn s_memcmp(_env: &mut Environment, regs: &mut Regs) {
+    b_memcmp(regs);
+}
+
+/// Bare twin of [s_memcmp] (regs-only; see i2d64_core::dyld::BareFn).
+fn b_memcmp(regs: &mut Regs) {
     let (a, b, n) = (regs.arg_int(0), regs.arg_int(1), regs.arg_int(2) as usize);
     let valid_a = i2d64_core::mem::is_valid_guest_ptr(a);
     let valid_b = i2d64_core::mem::is_valid_guest_ptr(b);
@@ -1040,6 +1082,11 @@ fn read_cstr_arg(regs: &Regs, i: usize) -> Option<String> {
 }
 
 fn s_strcpy(_env: &mut Environment, regs: &mut Regs) {
+    b_strcpy(regs);
+}
+
+/// Bare twin of [s_strcpy] (regs-only; see i2d64_core::dyld::BareFn).
+fn b_strcpy(regs: &mut Regs) {
     let dst = regs.arg_int(0);
     let src = read_cstr_arg(regs, 1).unwrap_or_default();
     // SAFETY: strcpy contract (dst sized by caller).
@@ -1048,6 +1095,11 @@ fn s_strcpy(_env: &mut Environment, regs: &mut Regs) {
 }
 
 fn s_strncpy(_env: &mut Environment, regs: &mut Regs) {
+    b_strncpy(regs);
+}
+
+/// Bare twin of [s_strncpy] (regs-only; see i2d64_core::dyld::BareFn).
+fn b_strncpy(regs: &mut Regs) {
     let dst = regs.arg_int(0);
     let n = regs.arg_int(2) as usize;
     let src = read_cstr_arg(regs, 1).unwrap_or_default();
@@ -1060,6 +1112,11 @@ fn s_strncpy(_env: &mut Environment, regs: &mut Regs) {
 }
 
 fn s_strcat(_env: &mut Environment, regs: &mut Regs) {
+    b_strcat(regs);
+}
+
+/// Bare twin of [s_strcat] (regs-only; see i2d64_core::dyld::BareFn).
+fn b_strcat(regs: &mut Regs) {
     let dst = regs.arg_int(0);
     let src = read_cstr_arg(regs, 1).unwrap_or_default();
     // SAFETY: strcat contract.
@@ -1070,6 +1127,11 @@ fn s_strcat(_env: &mut Environment, regs: &mut Regs) {
 }
 
 fn s_strncat(_env: &mut Environment, regs: &mut Regs) {
+    b_strncat(regs);
+}
+
+/// Bare twin of [s_strncat] (regs-only; see i2d64_core::dyld::BareFn).
+fn b_strncat(regs: &mut Regs) {
     let dst = regs.arg_int(0);
     let n = regs.arg_int(2) as usize;
     let src = read_cstr_arg(regs, 1).unwrap_or_default();
@@ -1196,6 +1258,7 @@ unsafe fn cstr_casecmp_mem(env: &Environment, a: GuestUSize, b: GuestUSize, n: u
     0
 }
 
+#[allow(dead_code)]
 fn c_str_cmp(a: &[u8], b: &[u8]) -> i32 {
     for i in 0..a.len().max(b.len()) {
         let (x, y) = (
@@ -1474,6 +1537,11 @@ pub(crate) fn darwin_strerror(err: i32) -> String {
 }
 
 fn s_strlcpy(_env: &mut Environment, regs: &mut Regs) {
+    b_strlcpy(regs);
+}
+
+/// Bare twin of [s_strlcpy] (regs-only; see i2d64_core::dyld::BareFn).
+fn b_strlcpy(regs: &mut Regs) {
     let dst = regs.arg_int(0);
     let n = regs.arg_int(2) as usize;
     let src = read_cstr_arg(regs, 1).unwrap_or_default();
@@ -1489,6 +1557,11 @@ fn s_strlcpy(_env: &mut Environment, regs: &mut Regs) {
 }
 
 fn s_strlcat(_env: &mut Environment, regs: &mut Regs) {
+    b_strlcat(regs);
+}
+
+/// Bare twin of [s_strlcat] (regs-only; see i2d64_core::dyld::BareFn).
+fn b_strlcat(regs: &mut Regs) {
     let dst = regs.arg_int(0);
     let n = regs.arg_int(2) as usize;
     let src = read_cstr_arg(regs, 1).unwrap_or_default();
@@ -1506,11 +1579,21 @@ fn s_strlcat(_env: &mut Environment, regs: &mut Regs) {
 }
 
 fn s_strdup(_env: &mut Environment, regs: &mut Regs) {
+    b_strdup(regs);
+}
+
+/// Bare twin of [s_strdup] (regs-only; see i2d64_core::dyld::BareFn).
+fn b_strdup(regs: &mut Regs) {
     let src = read_cstr_arg(regs, 0).unwrap_or_default();
     regs.set_ret_int(crate::guest_strdup(&src));
 }
 
 fn s_strndup(_env: &mut Environment, regs: &mut Regs) {
+    b_strndup(regs);
+}
+
+/// Bare twin of [s_strndup] (regs-only; see i2d64_core::dyld::BareFn).
+fn b_strndup(regs: &mut Regs) {
     let src = read_cstr_arg(regs, 0).unwrap_or_default();
     let n = regs.arg_int(1) as usize;
     let text: String = src.chars().take(n).collect();
@@ -1518,6 +1601,11 @@ fn s_strndup(_env: &mut Environment, regs: &mut Regs) {
 }
 
 fn s_bzero(_env: &mut Environment, regs: &mut Regs) {
+    b_bzero(regs);
+}
+
+/// Bare twin of [s_bzero] (regs-only; see i2d64_core::dyld::BareFn).
+fn b_bzero(regs: &mut Regs) {
     let (dst, n) = (regs.arg_int(0), regs.arg_int(1) as usize);
     // SAFETY: bzero contract.
     unsafe { crate::guest_zero(dst, n) };
@@ -1546,7 +1634,7 @@ fn note_allocation(env: &mut Environment, ptr: GuestUSize, requested: GuestUSize
     }
     let libc = &mut state(env).libc;
     libc.heap_blocks.insert(ptr, requested);
-    libc.heap_bytes = libc.heap_bytes.saturating_add(requested as u64);
+    libc.heap_bytes = libc.heap_bytes.saturating_add(requested);
     libc.heap_chunks = libc.heap_chunks.saturating_add(1);
 }
 
@@ -1556,7 +1644,7 @@ fn note_release(env: &mut Environment, ptr: GuestUSize) -> GuestUSize {
         return 0;
     };
     let libc = &mut state(env).libc;
-    libc.heap_bytes = libc.heap_bytes.saturating_sub(size as u64);
+    libc.heap_bytes = libc.heap_bytes.saturating_sub(size);
     libc.heap_chunks = libc.heap_chunks.saturating_sub(1);
     size
 }
@@ -2055,11 +2143,11 @@ fn s_qsort(env: &mut Environment, regs: &mut Regs) {
     }
     let total = nmemb.saturating_mul(size);
     // SAFETY: guest array of nmemb*size bytes per qsort contract.
-    let mut data = unsafe { guest_read(base, total) };
+    let data = unsafe { guest_read(base, total) };
     // Stable merge sort (qsort need not be stable, but stability is
     // free here and friendlier to debug).
     let mut order: Vec<usize> = (0..nmemb).collect();
-    merge_sort_indices(env, cmp, base, size, &mut order, &mut data);
+    merge_sort_indices(env, cmp, base, size, &mut order, &data);
     // Write back in sorted order.
     let mut out = vec![0u8; total];
     for (new_i, &old_i) in order.iter().enumerate() {
@@ -2355,7 +2443,7 @@ fn s_rand_r(_env: &mut Environment, regs: &mut Regs) {
 
 /// `char *initstate(unsigned seed, char *state, size_t size)` - BSD
 /// stateful generator. Buffer layout: [type, deg, sep, 31 data words].
-fn s_initstate(env: &mut Environment, regs: &mut Regs) {
+fn s_initstate(_env: &mut Environment, regs: &mut Regs) {
     let seed = regs.arg_u32(0);
     let state_buf = regs.arg_int(1);
     let size = regs.arg_int(2) as usize;
@@ -2446,7 +2534,7 @@ fn run_atexit_handlers(env: &mut Environment) {
         std::mem::take(&mut s.libc.atexit_handlers)
     };
     for &handler in handlers.iter().rev() {
-        let mut builder = i2d64_core::abi::GuestCallBuilder::new();
+        let builder = i2d64_core::abi::GuestCallBuilder::new();
         let (mut cregs, stack) = builder.finish();
         let stack_top = env.threads.current_stack_top();
         let _ = i2d64_core::abi::call_guest_function(env, handler, &mut cregs, &stack, stack_top);
@@ -2726,6 +2814,7 @@ fn s_clock(_env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_i64(elapsed_us);
 }
 
+#[allow(dead_code)]
 const CLOCKS_PER_SEC_DARWIN: i64 = 1_000_000;
 
 fn s_clock_gettime(_env: &mut Environment, regs: &mut Regs) {
@@ -2785,7 +2874,7 @@ fn s_gettimeofday(env: &mut Environment, regs: &mut Regs) {
         let minutes_west = -(s.libc.tz_offset_secs / 60) as i32;
         // SAFETY: struct timezone is two ints.
         unsafe {
-            crate::guest_write_u64(tz, (minutes_west as u32 as u64) | ((0u64) << 32));
+            crate::guest_write_u64(tz, minutes_west as u32 as u64);
         }
     }
     regs.set_ret_i64(0);
@@ -2834,7 +2923,7 @@ fn s_localtime(env: &mut Environment, regs: &mut Regs) {
     write_tm(buf, &tm, static_zone_string());
     regs.set_ret_int(buf);
 }
-fn s_gmtime_r(env: &mut Environment, regs: &mut Regs) {
+fn s_gmtime_r(_env: &mut Environment, regs: &mut Regs) {
     let time = regs.arg_int(0);
     let out = regs.arg_int(1);
     if time == 0 || out == 0 {
@@ -2845,7 +2934,7 @@ fn s_gmtime_r(env: &mut Environment, regs: &mut Regs) {
     write_tm(out, &tm_from_unix(seconds, 0, 0), static_zone_string());
     regs.set_ret_int(out);
 }
-fn s_gmtime(env: &mut Environment, regs: &mut Regs) {
+fn s_gmtime(_env: &mut Environment, regs: &mut Regs) {
     let t_ptr = regs.arg_int(0);
     let t = if t_ptr == 0 {
         0
@@ -3552,7 +3641,7 @@ const FALLBACK_CA_PEM: &str = include_str!("fallback_ca.pem");
 
 fn base64_encode(input: &[u8]) -> String {
     const TBL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity((input.len() + 2) / 3 * 4);
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     for chunk in input.chunks(3) {
         let b = [
             chunk[0],
@@ -3595,7 +3684,7 @@ fn pem_cert_bytes(b: &[u8]) -> Option<Vec<u8>> {
     // a SEQUENCE (0x30) whose length uses the 0x81/0x82/0x83 long form —
     // real certificates are hundreds of bytes. The old mask check matched
     // nothing for the same reason.
-    if b.len() >= 256 && b[0] == 0x30 && matches!(b[1], 0x81 | 0x82 | 0x83) {
+    if b.len() >= 256 && b[0] == 0x30 && matches!(b[1], 0x81..=0x83) {
         return Some(der_to_pem(b));
     }
     None
@@ -4365,7 +4454,7 @@ fn s_tmpfile(env: &mut Environment, regs: &mut Regs) {
     let s = state(env);
     let _ = std::fs::create_dir_all(&sandbox);
     let template = sandbox.join(".i2d64-tmpXXXXXX");
-    let mut cpath = match std::ffi::CString::new(template.to_string_lossy().into_owned()) {
+    let cpath = match std::ffi::CString::new(template.to_string_lossy().into_owned()) {
         Ok(c) => c,
         Err(_) => {
             fail_ptr(env, regs, DEIO);
@@ -4466,7 +4555,7 @@ fn s_rename(env: &mut Environment, regs: &mut Regs) {
             );
             regs.set_ret_i64(0);
         }
-        Err(e) => {
+        Err(_e) => {
             // Retry once after creating the destination parent chain —
             // "write tmp + rename" flows die silently without it.
             if let Some(parent) = new_host.parent() {
@@ -4520,17 +4609,17 @@ fn pad_to_width(body: Vec<u8>, spec: &FmtSpec, prefix_len: usize, zero_ok: bool)
     let pad = width - body.len();
     if spec.minus {
         let mut out = body;
-        out.extend(std::iter::repeat(b' ').take(pad));
+        out.extend(std::iter::repeat_n(b' ', pad));
         out
     } else if spec.zero && zero_ok {
         let mut out = Vec::with_capacity(width);
         out.extend_from_slice(&body[..prefix_len.min(body.len())]);
-        out.extend(std::iter::repeat(b'0').take(pad));
+        out.extend(std::iter::repeat_n(b'0', pad));
         out.extend_from_slice(&body[prefix_len.min(body.len())..]);
         out
     } else {
         let mut out = Vec::with_capacity(width);
-        out.extend(std::iter::repeat(b' ').take(pad));
+        out.extend(std::iter::repeat_n(b' ', pad));
         out.extend_from_slice(&body);
         out
     }
@@ -5025,7 +5114,7 @@ pub(crate) fn format_bytes(fmt: &[u8], args: &mut VariadicArgs) -> Vec<u8> {
                     let digits = s.len() - 2;
                     if digits < min {
                         let mut ns = b"0x".to_vec();
-                        ns.extend(std::iter::repeat(b'0').take(min - digits));
+                        ns.extend(std::iter::repeat_n(b'0', min - digits));
                         ns.extend_from_slice(&s[2..]);
                         s = ns;
                     }
@@ -5085,7 +5174,7 @@ fn s_fprintf(env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_i64(n);
 }
 
-fn s_sprintf(env: &mut Environment, regs: &mut Regs) {
+fn s_sprintf(_env: &mut Environment, regs: &mut Regs) {
     let buf = regs.arg_int(0);
     let fmt = read_cstr_arg(regs, 1).unwrap_or_default().into_bytes();
     let mut args = VariadicArgs::after_named(regs, named_stack_slots(2, 0, 0));
@@ -5098,7 +5187,7 @@ fn s_sprintf(env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_i64(out.len() as i64);
 }
 
-fn s_snprintf(env: &mut Environment, regs: &mut Regs) {
+fn s_snprintf(_env: &mut Environment, regs: &mut Regs) {
     let buf = regs.arg_int(0);
     let size = regs.arg_int(1) as usize;
     let fmt = read_cstr_arg(regs, 2).unwrap_or_default().into_bytes();
@@ -5193,7 +5282,7 @@ fn s_vfprintf(env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_i64(n);
 }
 
-fn s_vsprintf(env: &mut Environment, regs: &mut Regs) {
+fn s_vsprintf(_env: &mut Environment, regs: &mut Regs) {
     let buf = regs.arg_int(0);
     let fmt = read_cstr_arg(regs, 1).unwrap_or_default().into_bytes();
     let mut args = VariadicArgs::from_pointer(regs.arg_int(2));
@@ -5206,7 +5295,7 @@ fn s_vsprintf(env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_i64(out.len() as i64);
 }
 
-fn s_vsnprintf(env: &mut Environment, regs: &mut Regs) {
+fn s_vsnprintf(_env: &mut Environment, regs: &mut Regs) {
     let buf = regs.arg_int(0);
     let size = regs.arg_int(1) as usize;
     let fmt = read_cstr_arg(regs, 2).unwrap_or_default().into_bytes();
@@ -5435,9 +5524,7 @@ fn scan_float_token(
     width: Option<usize>,
 ) -> Option<f64> {
     scanner.skip_whitespace(env);
-    if scanner.peek_byte(env).is_none() {
-        return None;
-    }
+    scanner.peek_byte(env)?;
     let budget = width.unwrap_or(usize::MAX);
     let mut token: Vec<u8> = Vec::new();
     while token.len() < budget {
@@ -6134,7 +6221,7 @@ fn s_write(env: &mut Environment, regs: &mut Regs) {
         return;
     };
     let mut total: usize = 0;
-    let mut chunk = vec![0u8; 65536];
+    let chunk = vec![0u8; 65536];
     while remaining > 0 {
         let want = remaining.min(chunk.len());
         // SAFETY: guest buffer per write(2) contract.
@@ -7535,7 +7622,7 @@ fn s_getrlimit(env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_i64(0);
 }
 
-fn s_setrlimit(env: &mut Environment, regs: &mut Regs) {
+fn s_setrlimit(_env: &mut Environment, regs: &mut Regs) {
     // Limits are advisory in the sandbox (the host enforces its
     // own); accept silently like a permissive kernel would for
     // values we already effectively provide.
@@ -7754,7 +7841,7 @@ fn s_isatty(env: &mut Environment, regs: &mut Regs) {
 
 /// Guest fd_set: 128 bytes, fd bit in word fd/32 (Darwin layout).
 fn guest_fdset_get(ptr: GuestUSize, fd: i32) -> bool {
-    if ptr == 0 || fd < 0 || fd >= 1024 {
+    if ptr == 0 || !(0..1024).contains(&fd) {
         return false;
     }
     let word = unsafe { crate::guest_read_u32(ptr + ((fd / 32) as GuestUSize) * 4) };
@@ -7762,7 +7849,7 @@ fn guest_fdset_get(ptr: GuestUSize, fd: i32) -> bool {
 }
 
 fn guest_fdset_set(ptr: GuestUSize, fd: i32, on: bool) {
-    if ptr == 0 || fd < 0 || fd >= 1024 {
+    if ptr == 0 || !(0..1024).contains(&fd) {
         return;
     }
     let addr = ptr + ((fd / 32) as GuestUSize) * 4;
@@ -8112,7 +8199,7 @@ fn s_futimes(env: &mut Environment, regs: &mut Regs) {
         let tv = read_guest_timevals(times);
         for i in 0..2 {
             ts[i].tv_sec = tv[i].tv_sec;
-            ts[i].tv_nsec = (tv[i].tv_usec as i64 * 1000) as libc::c_long;
+            ts[i].tv_nsec = (tv[i].tv_usec * 1000) as libc::c_long;
         }
         ts.as_ptr()
     } else {
@@ -9547,7 +9634,7 @@ fn s_mach_vm_protect(env: &mut Environment, regs: &mut Regs) {
     }
 }
 
-fn s_mach_vm_read(env: &mut Environment, regs: &mut Regs) {
+fn s_mach_vm_read(_env: &mut Environment, regs: &mut Regs) {
     // (task, addr, size, data_ptr, data_len*)
     let addr = regs.arg_int(1);
     let size = regs.arg_int(2) as usize;
@@ -9568,7 +9655,7 @@ fn s_mach_vm_read(env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(0);
 }
 
-fn s_mach_vm_write(env: &mut Environment, regs: &mut Regs) {
+fn s_mach_vm_write(_env: &mut Environment, regs: &mut Regs) {
     // (task, addr, data_ptr, size)
     let addr = regs.arg_int(1);
     let data_ptr = regs.arg_int(2);
@@ -9599,6 +9686,7 @@ fn s_mach_port_deallocate(_env: &mut Environment, regs: &mut Regs) {
 
 /// Darwin mmap flags (sys/mman.h).
 const MAP_SHARED_D: i32 = 0x0001;
+#[allow(dead_code)]
 const MAP_PRIVATE_D: i32 = 0x0002;
 const MAP_FIXED_D: i32 = 0x0010;
 const MAP_ANONYMOUS_D: i32 = 0x0020;
@@ -10172,7 +10260,7 @@ fn s_mktemp(env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(tptr);
 }
 
-fn s_tmpnam(env: &mut Environment, regs: &mut Regs) {
+fn s_tmpnam(_env: &mut Environment, regs: &mut Regs) {
     static TMPNAM_BUF: std::sync::Mutex<GuestUSize> = std::sync::Mutex::new(0);
     let buf = regs.arg_int(0);
     let name = format!("/tmp/i2d64-{}", rand6());
@@ -10231,7 +10319,7 @@ fn s_getrusage(env: &mut Environment, regs: &mut Regs) {
         return;
     }
     match who {
-        0 | 1 | -1 => {}
+        -1..=1 => {}
         _ => {
             fail(env, regs, DARWIN_EINVAL);
             return;
@@ -11914,7 +12002,7 @@ fn s_inet_ntop(_env: &mut Environment, regs: &mut Regs) {
     } else {
         "::1".to_string()
     };
-    if text.len() + 1 <= size {
+    if text.len() < size {
         unsafe { guest_write_string(dst, &text) };
         regs.set_ret_int(dst);
     } else {
@@ -12563,9 +12651,9 @@ pub fn s_getsectdatafromheader_64(env: &mut Environment, regs: &mut Regs) {
 // Registration
 // =====================================================================
 
-/// Register every implemented libc symbol into the dyld registry.
-/// Names are plain C names; lookup tolerates the Mach-O leading
-/// underscore (see `dyld::lookup_symbol`).
+// Register every implemented libc symbol into the dyld registry
+// (`pub fn register`, below). Names are plain C names; lookup tolerates
+// the Mach-O leading underscore (see `dyld::lookup_symbol`).
 // ---------------------------------------------------------------------------
 // Multi-byte <-> wide character conversions.
 //
@@ -13437,7 +13525,7 @@ mod asl_tests {
 #[cfg(test)]
 mod mach_header_tests {
     use super::*;
-    use i2d64_core::memory::{PROT_NONE, PROT_READ, PROT_WRITE};
+    use i2d64_core::memory::{PROT_READ, PROT_WRITE};
 
     /// Lay out a one-segment, one-section `mach_header_64` in guest memory:
     /// `__TEXT,__text`, exactly what `getsectbynamefromheader_64` has to find.
@@ -13566,6 +13654,7 @@ mod heap_stats_tests {
     }
 }
 
+#[cfg(test)]
 mod multibyte_tests {
     use super::*;
     use i2d64_core::settings::Settings;
@@ -13670,7 +13759,7 @@ mod fortified_string_tests {
         env
     }
 
-    fn put(env: &Environment, ptr: GuestUSize, text: &[u8]) {
+    fn put(_env: &Environment, ptr: GuestUSize, text: &[u8]) {
         // SAFETY: the caller sizes the guest buffer.
         unsafe { crate::guest_write(ptr, text) };
     }
@@ -13837,6 +13926,31 @@ mod sysconf_tests {
         // _SC_NPROCESSORS_ONLN.
         assert!(sysconf_value(58) >= 1);
     }
+}
+
+/// Bare handlers for the lock-free dispatch path (i2d64_core::dyld::BareFn):
+/// verified to touch no environment state - pure guest-memory operations
+/// and the pure allocation wrappers. Registered BEFORE the ordinary
+/// table so these names get bare dispatcher indices.
+pub fn bare_table() -> Vec<(&'static str, i2d64_core::dyld::BareFn, i2d64_core::abi::HostFn)> {
+    vec![
+        ("memcpy", b_memcpy, s_memcpy),
+        ("memmove", b_memmove, s_memmove),
+        ("memset", b_memset, s_memset),
+        ("memcmp", b_memcmp, s_memcmp),
+        ("memchr", b_memchr, s_memchr),
+        ("bzero", b_bzero, s_bzero),
+        ("strlen", b_strlen, s_strlen),
+        ("strnlen", b_strnlen, s_strnlen),
+        ("strcpy", b_strcpy, s_strcpy),
+        ("strncpy", b_strncpy, s_strncpy),
+        ("strcat", b_strcat, s_strcat),
+        ("strncat", b_strncat, s_strncat),
+        ("strlcpy", b_strlcpy, s_strlcpy),
+        ("strlcat", b_strlcat, s_strlcat),
+        ("strdup", b_strdup, s_strdup),
+        ("strndup", b_strndup, s_strndup),
+    ]
 }
 
 #[cfg(test)]
@@ -14028,11 +14142,11 @@ mod pid_consistency_tests {
         let mach = call(&mut env, s_pthread_mach_thread_np, 0, 0);
         let mach_arg = call(&mut env, s_pthread_mach_thread_np, self_id, 0);
         let kern = call(&mut env, s_thread_selfid, 0, 0);
-        let tid_out;
+        
         let slot = guest_malloc(8).to_bits();
         let r = call(&mut env, s_pthread_threadid_np, 0, slot);
         assert_eq!(r as i64, 0);
-        tid_out = unsafe { crate::guest_read_u64(slot) };
+        let tid_out = unsafe { crate::guest_read_u64(slot) };
         let mach_thread_self_val = {
             let mut regs = Regs::new();
             s_mach_thread_self(&mut env, &mut regs);
@@ -14393,8 +14507,8 @@ mod stat_cache_tests {
             regs.x[1] = buf;
             stat_path(env, &mut regs, &path, true, buf);
             assert_eq!(regs.x[0], 0, "stat failed");
-            let raw = unsafe { crate::guest_read_u64(buf + 96) };
-            raw
+            
+            unsafe { crate::guest_read_u64(buf + 96) }
         };
         assert_eq!(stat_size(&mut env), 2);
         // Mutate + invalidate (as s_write/fopen-write handlers do), re-stat.
@@ -14405,6 +14519,7 @@ mod stat_cache_tests {
     }
 }
 
+#[cfg(test)]
 mod strtok_tests {
     use super::*;
     use i2d64_core::memory::guest_malloc;
@@ -14445,7 +14560,7 @@ mod strtok_tests {
         regs2.x[1] = d_addr;
         s_strtok(&mut env, &mut regs2);
         let tok2 = regs2.x[0] as GuestUSize;
-        assert_eq!(&read(tok2, 2), &[b'c', b'd']);
+        assert_eq!(&read(tok2, 2), b"cd");
 
         // Third: "ef", then NULL.
         let mut regs3 = Regs::new();
@@ -14453,7 +14568,7 @@ mod strtok_tests {
         regs3.x[1] = d_addr;
         s_strtok(&mut env, &mut regs3);
         let tok3 = regs3.x[0] as GuestUSize;
-        assert_eq!(&read(tok3, 2), &[b'e', b'f']);
+        assert_eq!(&read(tok3, 2), b"ef");
 
         let mut regs4 = Regs::new();
         regs4.x[0] = 0;

@@ -532,6 +532,7 @@ impl CipherState {
         out.extend_from_slice(&block[..bs]);
     }
 
+#[allow(dead_code)]
     fn pending_pad_bytes(&self) -> Option<usize> {
         let bs = self.block_size();
         if !self.pkcs7 {
@@ -566,7 +567,6 @@ impl CipherState {
                     return KCC_DECODE_ERROR;
                 }
                 let last = std::mem::take(&mut self.tail);
-                let start = out.len();
                 self.crypt_chunk(&last, out);
                 let end = out.len();
                 let pad = out[end - 1] as usize;
@@ -588,7 +588,7 @@ impl CipherState {
         } else {
             if self.pkcs7 {
                 let pad = bs - (self.tail.len() % bs);
-                self.tail.extend(std::iter::repeat(pad as u8).take(pad));
+                self.tail.extend(std::iter::repeat_n(pad as u8, pad));
                 let data = std::mem::take(&mut self.tail);
                 for chunk in data.chunks_exact(bs) {
                     self.crypt_chunk(chunk, out);
@@ -662,7 +662,7 @@ fn s_cc_crypt(env: &mut Environment, regs: &mut Regs) {
         } else if out.len() > data_out_avail {
             // Report the required size so size-probing callers can retry.
             (KCC_BUFFER_TOO_SMALL, out.len() as u64)
-        } else if out.len() > 0 && data_out < 0x1000 {
+        } else if !out.is_empty() && data_out < 0x1000 {
             (KCC_PARAM_ERROR, 0)
         } else {
             if !out.is_empty() {
@@ -740,7 +740,7 @@ fn cc_crypt_rc4(
 // Stateful CCCryptor*
 // ---------------------------------------------------------------------------
 
-pub(crate) struct CryptorState {
+pub struct CryptorState {
     inner: CipherState,
 }
 

@@ -37,6 +37,7 @@ enum ClassItem {
 pub struct Regex {
     /// Top-level alternation branches.
     branches: Vec<Vec<Node>>,
+#[allow(dead_code)]
     case_insensitive: bool,
     dot_all: bool,
     multi_line: bool,
@@ -53,7 +54,9 @@ struct Parser<'a> {
     chars: Vec<char>,
     pos: usize,
     ci: bool,
+#[allow(dead_code)]
     dot_all: bool,
+    #[allow(dead_code)]
     multi_line: bool,
     _src: &'a str,
 }

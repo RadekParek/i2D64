@@ -72,7 +72,6 @@ pub struct AppInfo {
     pub bundle_rel_path: String,
 }
 
-const MAX_IPA_BYTES: u64 = u64::MAX;
 const MAX_ENTRY_BYTES: usize = usize::MAX / 2;
 const MAX_ICON_BYTES: usize = 256 * 1024 * 1024;
 
@@ -1205,8 +1204,7 @@ pub fn scan_directory_with_cache(
     let threads = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(2)
-        .min(8)
-        .max(1);
+        .clamp(1, 8);
     let chunk = (targets.len() + threads - 1) / threads.max(1);
     let mut apps = Vec::new();
     let mut errors = Vec::new();

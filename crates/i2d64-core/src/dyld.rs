@@ -17,6 +17,56 @@
 use crate::abi::HostFn;
 use std::collections::HashMap;
 
+/// Tag bit for dispatch indices of "bare" host functions: pure-memory or
+/// no-op handlers that never touch the [crate::Environment]. They are
+/// dispatched WITHOUT the environment lock - the hottest symbol classes
+/// in C++ games (memcpy family, string copies, the pthread no-op lock
+/// family) stop contending for the lock across Minecraft's worker
+/// threads. Index bits: [PATCH_INDEX_TAG] for patched instruction sites,
+/// [BARE_INDEX_TAG] for bare handlers, plain otherwise.
+pub const BARE_INDEX_TAG: u32 = 0x4000_0000;
+
+/// A host function that only needs the guest register file: it touches
+/// no environment state (verified per handler), so it is safe to run
+/// without the environment lock, on any thread, concurrently.
+pub type BareFn = fn(&mut crate::abi::Regs);
+
+/// Process-global bare-function slots: fixed, append-only, tear-free.
+/// Registration (boot) stores the fn pointer into a fresh slot; dispatch
+/// loads it lock-free and degrades to the locked path on a null/stale
+/// slot. Slots are never reused, so per-environment registration runs in
+/// tests stay isolated by index.
+const MAX_BARE: usize = 256;
+static BARE_SLOTS: [std::sync::atomic::AtomicPtr<()>; MAX_BARE] =
+    [const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; MAX_BARE];
+static BARE_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Append one bare handler; returns its bare-table index (None = table
+/// full; caller falls back to a locked registration).
+pub fn publish_bare(f: BareFn) -> Option<u32> {
+    let i = BARE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if i >= MAX_BARE {
+        return None;
+    }
+    BARE_SLOTS[i].store(
+        f as *const () as *mut (),
+        std::sync::atomic::Ordering::Release,
+    );
+    Some(i as u32)
+}
+
+/// Lock-free bare-handler lookup by bare-table index.
+pub fn lookup_bare(bare_index: u32) -> Option<BareFn> {
+    let slot = BARE_SLOTS.get(bare_index as usize)?;
+    let p = slot.load(std::sync::atomic::Ordering::Acquire);
+    if p.is_null() {
+        return None;
+    }
+    // SAFETY: the slot was filled by publish_bare with a BareFn pointer
+    // and slots are never reused or cleared.
+    Some(unsafe { std::mem::transmute::<*mut (), BareFn>(p) })
+}
+
 #[derive(Debug, Clone)]
 pub struct HostFnEntry {
     pub name: String,
@@ -25,6 +75,9 @@ pub struct HostFnEntry {
     /// crash-ring entry. The check used to run name matching on EVERY
     /// HLE call in trace mode (Minecraft: 100k+/sec).
     pub ring_eligible: bool,
+    /// Some for bare handlers (see [BareFn]): the dispatcher index then
+    /// carries [BARE_INDEX_TAG] and dispatch bypasses the env lock.
+    pub bare: Option<BareFn>,
 }
 
 /// Whether a symbol is worth recording in the crash-call ring (see the
@@ -69,6 +122,9 @@ pub fn lookup_symbol<'a, V>(table: &'a HashMap<String, V>, name: &str) -> Option
 pub struct DyldRegistry {
     by_name: HashMap<String, u32>,
     by_index: Vec<HostFnEntry>,
+    /// Maps process-global bare-table slots to this registry's local
+    /// entry positions (bare slots are shared across environments).
+    bare_local: HashMap<u32, u32>,
 }
 
 impl DyldRegistry {
@@ -88,8 +144,41 @@ impl DyldRegistry {
             name: name.to_string(),
             func,
             ring_eligible: compute_ring_eligible(name),
+            bare: None,
         });
         index
+    }
+
+    /// Register a bare handler (see [BareFn]). The returned dispatcher
+    /// index carries [BARE_INDEX_TAG]; `locked` is the ordinary
+    /// `(&mut Environment, &mut Regs)` twin (same behavior, ignores the
+    /// environment) so the locked dispatch path still works - tests and
+    /// any stale-index fallback.
+    pub fn register_bare(&mut self, name: &str, f: BareFn, locked: HostFn) -> u32 {
+        if let Some(&existing) = self.by_name.get(name) {
+            return existing;
+        }
+        let Some(bare_index) = publish_bare(f) else {
+            return self.register(name, locked);
+        };
+        let index = BARE_INDEX_TAG | bare_index;
+        self.by_name.insert(name.to_string(), index);
+        self.by_index.push(HostFnEntry {
+            name: name.to_string(),
+            func: locked,
+            ring_eligible: compute_ring_eligible(name),
+            bare: Some(f),
+        });
+        self.bare_local
+            .insert(bare_index, self.by_index.len() as u32 - 1);
+        index
+    }
+
+    /// Register a table of `(name, bare function, locked twin)` triples.
+    pub fn register_all_bare(&mut self, table: &[(&str, BareFn, HostFn)]) {
+        for (name, f, locked) in table {
+            self.register_bare(name, *f, *locked);
+        }
     }
 
     /// Register a table of `(name, function)` pairs.
@@ -104,7 +193,13 @@ impl DyldRegistry {
     }
 
     pub fn entry(&self, index: u32) -> Option<&HostFnEntry> {
-        self.by_index.get(index as usize)
+        if index & BARE_INDEX_TAG != 0 {
+            let bare_index = index & !(BARE_INDEX_TAG | crate::patcher::PATCH_INDEX_TAG);
+            let local = *self.bare_local.get(&bare_index)?;
+            return self.by_index.get(local as usize);
+        }
+        self.by_index
+            .get((index & !crate::patcher::PATCH_INDEX_TAG) as usize)
     }
 
     pub fn name_of(&self, index: u32) -> Option<&str> {
@@ -344,6 +439,34 @@ pub fn is_swift_library(install_name: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn bare_table_publishes_and_looks_up() {
+        fn f1(_regs: &mut crate::abi::Regs) {}
+        fn f2(_regs: &mut crate::abi::Regs) {}
+        let a = crate::dyld::publish_bare(f1).expect("slot");
+        let b = crate::dyld::publish_bare(f2).expect("slot");
+        assert_ne!(a, b, "each registration gets its own slot");
+        assert!(crate::dyld::lookup_bare(a).is_some());
+        assert!(crate::dyld::lookup_bare(b).is_some());
+        assert!(crate::dyld::lookup_bare(a + 10_000).is_none());
+    }
+
+    #[test]
+    fn register_bare_tags_the_index_and_keeps_first() {
+        fn f(_regs: &mut crate::abi::Regs) {}
+        let locked: crate::abi::HostFn = |_e, _r| {};
+        let mut reg = super::DyldRegistry::new();
+        let idx = reg.register_bare("test_bare_fn", f, locked);
+        assert_eq!(idx & super::BARE_INDEX_TAG, super::BARE_INDEX_TAG);
+        // First registration wins: an ordinary re-register must NOT
+        // replace the bare entry (its index is what the stubs carry).
+        reg.register_all(&[("test_bare_fn", locked)]);
+        assert_eq!(reg.lookup("test_bare_fn"), Some(idx));
+        let entry = reg.entry(idx).expect("entry");
+        assert!(entry.bare.is_some());
+    }
+
+
     use super::*;
     use crate::abi::Regs;
     use crate::env::Environment;

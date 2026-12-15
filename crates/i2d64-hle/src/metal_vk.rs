@@ -17,9 +17,10 @@ use i2d64_core::abi::{HostFn, Regs};
 use i2d64_core::env::Environment;
 use i2d64_core::mem::GuestUSize;
 use i2d64_core::memory::guest_malloc;
-use i2d64_log::{log_info, log_once, log_warn};
+use i2d64_log::{log_info, log_once};
+#[cfg(target_os = "android")]
+use i2d64_log::log_warn;
 use std::collections::{HashMap, VecDeque};
-use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -73,6 +74,7 @@ pub struct DisplayBuffer {
 /// (`packed_argb = true`). GLES drivers expect RGBA for `GL_RGBA`, so the
 /// bytes are swapped before upload — anything else renders with red and
 /// blue exchanged (purple/blue-wrong colors).
+#[allow(dead_code)]
 pub(crate) fn swizzle_row_to_rgba(dst: &mut [u8], src: &[u8], packed_argb: bool) {
     assert_eq!(dst.len(), src.len());
     for (d, s) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
@@ -139,7 +141,7 @@ impl GuestAudioFormat {
             return None; // 'lpcm'
         }
         let rate = f64::from_bits(rate_bits);
-        if !(rate >= 8_000.0 && rate <= 192_000.0) {
+        if !(8_000.0..=192_000.0).contains(&rate) {
             return None;
         }
         let bits = if bits == 0 || bits > 64 {
@@ -240,6 +242,7 @@ pub(crate) fn resample_stereo_s16(input: &[i16], src_rate: f64) -> Vec<i16> {
 }
 
 /// Column-major perspective matrix for `gluPerspective`.
+#[allow(dead_code)]
 pub(crate) fn perspective_matrix(fovy_deg: f32, aspect: f32, near: f32, far: f32) -> [f32; 16] {
     let f = 1.0 / (fovy_deg.to_radians() / 2.0).tan();
     let mut m = [0.0f32; 16];
@@ -252,6 +255,7 @@ pub(crate) fn perspective_matrix(fovy_deg: f32, aspect: f32, near: f32, far: f32
 }
 
 /// Column-major orthographic matrix for `gluOrtho2D` / `glOrthof`.
+#[allow(dead_code)]
 pub(crate) fn ortho_matrix(l: f32, r: f32, b: f32, t: f32, n: f32, f: f32) -> [f32; 16] {
     let mut m = [0.0f32; 16];
     m[0] = 2.0 / (r - l);
@@ -265,6 +269,7 @@ pub(crate) fn ortho_matrix(l: f32, r: f32, b: f32, t: f32, n: f32, f: f32) -> [f
 }
 
 /// Column-major view matrix for `gluLookAt`.
+#[allow(dead_code)]
 pub(crate) fn look_at_matrix(eye: [f32; 3], center: [f32; 3], up: [f32; 3]) -> [f32; 16] {
     let sub = |a: [f32; 3], b: [f32; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
     let norm = |a: [f32; 3]| {
@@ -502,7 +507,7 @@ impl DisplayBuffer {
             for (row, &bits) in glyph.iter().enumerate() {
                 for col in 0..5 {
                     if (bits >> (4 - col)) & 1 != 0 {
-                        self.fill_rect(x + (col as i32) * s, y + (row as i32) * s, s, s, color);
+                        self.fill_rect(x + col * s, y + (row as i32) * s, s, s, color);
                     }
                 }
             }
@@ -865,6 +870,12 @@ pub struct GraphicsState {
     pub first_responder: GuestUSize,
     /// Text stored by emulated `UITextField`/`UITextView` instances.
     pub uitext_fields: HashMap<GuestUSize, String>,
+}
+
+impl Default for GraphicsState {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl GraphicsState {
@@ -1576,9 +1587,9 @@ fn hm_mtlatt_set_clear_color(
     let r = (f64::from_bits(regs.v[0][0]).clamp(0.0, 1.0) * 255.0) as u8;
     let g = (f64::from_bits(regs.v[1][0]).clamp(0.0, 1.0) * 255.0) as u8;
     let b = (f64::from_bits(regs.v[2][0]).clamp(0.0, 1.0) * 255.0) as u8;
-    let a = (f64::from_bits(regs.v[3][0]).clamp(0.0, 1.0) * 255.0) as u8;
+    let _a = (f64::from_bits(regs.v[3][0]).clamp(0.0, 1.0) * 255.0) as u8;
     let gfx = &mut crate::state(env).graphics;
-    gfx.clear_color = [r, g, b, a.max(255)];
+    gfx.clear_color = [r, g, b, 255];
     gfx.has_custom_clear = true;
     regs.set_ret_int(0);
 }
@@ -1618,25 +1629,45 @@ fn hm_mtlcmdbuf_other_encoder(
 #[cfg(target_os = "android")]
 use crate::android_gles::driver as gldrv;
 
+#[allow(dead_code)]
 const METAL_CTX_KEY: GuestUSize = 0x4d54_4c47_5f43_5458; // "MTL_CTX"
+#[allow(dead_code)]
 const GL_VERTEX_SHADER: u32 = 0x8b31;
+#[allow(dead_code)]
 const GL_FRAGMENT_SHADER: u32 = 0x8b30;
+#[allow(dead_code)]
 const GL_COMPILE_STATUS: u32 = 0x8b81;
+#[allow(dead_code)]
 const GL_LINK_STATUS: u32 = 0x8b82;
+#[allow(dead_code)]
 const GL_TEXTURE_2D: u32 = 0x0de1;
+#[allow(dead_code)]
 const GL_TEXTURE0: u32 = 0x84c0;
+#[allow(dead_code)]
 const GL_TEXTURE_MIN_FILTER: u32 = 0x2801;
+#[allow(dead_code)]
 const GL_TEXTURE_MAG_FILTER: u32 = 0x2800;
+#[allow(dead_code)]
 const GL_LINEAR: i32 = 0x2601;
+#[allow(dead_code)]
 const GL_FRAMEBUFFER: u32 = 0x8d40;
+#[allow(dead_code)]
 const GL_COLOR_ATTACHMENT0: u32 = 0x8ce0;
+#[allow(dead_code)]
 const GL_RENDERBUFFER: u32 = 0x8d41;
+#[allow(dead_code)]
 const GL_RGBA8: u32 = 0x8058;
+#[allow(dead_code)]
 const GL_TRIANGLES: u32 = 0x0004;
+#[allow(dead_code)]
 const GL_TRIANGLE_STRIP: u32 = 0x0005;
+#[allow(dead_code)]
 const GL_LINES: u32 = 0x0001;
+#[allow(dead_code)]
 const GL_LINE_STRIP: u32 = 0x0003;
+#[allow(dead_code)]
 const GL_POINTS: u32 = 0x0000;
+#[allow(dead_code)]
 const GL_FLOAT: u32 = 0x1406;
 
 #[cfg(not(target_os = "android"))]
@@ -1645,6 +1676,7 @@ fn metal_gpu_draw(_env: &mut Environment, _regs: &mut Regs, _sel: &str) -> bool 
     false
 }
 
+#[allow(dead_code)]
 fn glsl_attrib_size(ty: &str) -> i32 {
     match ty {
         "float" | "int" | "uint" | "bool" => 1,
@@ -1654,6 +1686,7 @@ fn glsl_attrib_size(ty: &str) -> i32 {
     }
 }
 
+#[allow(dead_code)]
 fn metal_primitive_mode(kind: u64) -> u32 {
     match kind {
         0 => GL_POINTS,
@@ -2016,6 +2049,7 @@ fn hm_mtlenc_set_vbuf(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize,
     regs.set_ret_int(0);
 }
 
+#[allow(dead_code)]
 fn hm_mtlenc_set_ftex(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
     let tex = regs.x[2];
     crate::state(env).graphics.bound_mtl_tex = tex;
@@ -2387,12 +2421,12 @@ fn hm_eaglcontext_present(env: &mut Environment, regs: &mut Regs, _recv: GuestUS
 }
 
 pub fn s_glClearColor(env: &mut Environment, regs: &mut Regs) {
-    let r = (f32::from_bits((regs.v[0][0] as u32)).clamp(0.0, 1.0) * 255.0) as u8;
-    let g = (f32::from_bits((regs.v[1][0] as u32)).clamp(0.0, 1.0) * 255.0) as u8;
-    let b = (f32::from_bits((regs.v[2][0] as u32)).clamp(0.0, 1.0) * 255.0) as u8;
-    let a = (f32::from_bits((regs.v[3][0] as u32)).clamp(0.0, 1.0) * 255.0) as u8;
+    let r = (f32::from_bits(regs.v[0][0] as u32).clamp(0.0, 1.0) * 255.0) as u8;
+    let g = (f32::from_bits(regs.v[1][0] as u32).clamp(0.0, 1.0) * 255.0) as u8;
+    let b = (f32::from_bits(regs.v[2][0] as u32).clamp(0.0, 1.0) * 255.0) as u8;
+    let _a = (f32::from_bits(regs.v[3][0] as u32).clamp(0.0, 1.0) * 255.0) as u8;
     let gfx = &mut crate::state(env).graphics;
-    gfx.clear_color = [r, g, b, a.max(255)];
+    gfx.clear_color = [r, g, b, 255];
     gfx.has_custom_clear = true;
 }
 
@@ -3122,9 +3156,9 @@ fn rasterize_gl_indices(env: &mut Environment, mode: u32, indices: &[usize]) {
                 }
             }
         }
-        0x0006 => {
+        0x0006
             // GL_TRIANGLE_FAN
-            if indices.len() >= 3 {
+            if indices.len() >= 3 => {
                 if let Some(v0) = fetch_gl_vertex(env, indices[0], fb_w, fb_h) {
                     for i in 1..(indices.len() - 1).min(max_tris) {
                         let v1 = fetch_gl_vertex(env, indices[i], fb_w, fb_h);
@@ -3135,7 +3169,6 @@ fn rasterize_gl_indices(env: &mut Environment, mode: u32, indices: &[usize]) {
                     }
                 }
             }
-        }
         _ => {}
     }
 
@@ -3511,11 +3544,11 @@ fn hm_uiscreen_bounds(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize,
         .unwrap_or(false);
     let (w, h) = if fb_landscape {
         (
-            model.screen_points.0.max(model.screen_points.1) as f64,
-            model.screen_points.0.min(model.screen_points.1) as f64,
+            model.screen_points.0.max(model.screen_points.1),
+            model.screen_points.0.min(model.screen_points.1),
         )
     } else {
-        (model.screen_points.0 as f64, model.screen_points.1 as f64)
+        (model.screen_points.0, model.screen_points.1)
     };
     // CGRect { CGFloat x, y, w, h } in d0..d3
     regs.v[0] = [0.0f64.to_bits(), 0];
@@ -4224,7 +4257,6 @@ fn load_image_into_obj(env: &mut Environment, img_obj: GuestUSize, name: &str) {
     let resolved = crate::state(env).libc.resolve_path(&sandbox_root, name);
     if let Ok(bytes) = std::fs::read(&resolved) {
         if decode_and_store_texture(env, img_obj, &bytes) {
-            return;
         }
     }
 }
@@ -5546,13 +5578,17 @@ pub fn s_CGImageSourceGetCount(_env: &mut Environment, regs: &mut Regs) {
 struct MslFunctionObj {
     lib: Option<std::sync::Arc<crate::msl::Library>>,
     name: String,
+#[allow(dead_code)]
     stage: Option<&'static str>,
 }
 
 struct MetalPso {
+#[allow(dead_code)]
     vs: Option<crate::msl::GlslShader>,
+    #[allow(dead_code)]
     fs: Option<crate::msl::GlslShader>,
     /// Compiled GL program (0 = compile lazily at first draw).
+    #[allow(dead_code)]
     program: u32,
 }
 
@@ -5678,7 +5714,7 @@ fn hm_mtldevice_new_library(
 
 /// Text passed as data is still MSL source; anything else keeps the raw
 /// bytes for name lookup (metallib/AIR execution is a reported gap).
-fn install_raw_or_text_lib(env: &mut Environment, lib_obj: GuestUSize, bytes: Vec<u8>) {
+fn install_raw_or_text_lib(_env: &mut Environment, lib_obj: GuestUSize, bytes: Vec<u8>) {
     if let Ok(text) = std::str::from_utf8(&bytes) {
         if text.contains("metal_stdlib") || text.contains("vertex ") || text.contains("fragment ") {
             let parsed = crate::msl::parse_library(text);
@@ -6121,8 +6157,8 @@ pub fn s_CVOpenGLESTextureGetName(_env: &mut Environment, regs: &mut Regs) {
 }
 
 pub fn s_CVPixelBufferCreate(env: &mut Environment, regs: &mut Regs) {
-    let w = (regs.arg_int(1) as u64).clamp(1, 2048);
-    let h = (regs.arg_int(2) as u64).clamp(1, 2048);
+    let w = regs.arg_int(1).clamp(1, 2048);
+    let h = regs.arg_int(2).clamp(1, 2048);
     let out_pb = regs.arg_int(5);
     let pb = crate::state(env).objc.alloc_object("CGContext");
     let buf = guest_malloc((w * h * 4) as GuestUSize).to_bits();
@@ -6312,7 +6348,7 @@ pub fn s_AudioQueueNewInputDispatch(env: &mut Environment, regs: &mut Regs) {
 }
 
 /// `AudioQueueAllocateBuffer(inAQ, inBufferByteSize, outBuffer)`
-pub fn s_AudioQueueAllocateBuffer(env: &mut Environment, regs: &mut Regs) {
+pub fn s_AudioQueueAllocateBuffer(_env: &mut Environment, regs: &mut Regs) {
     let size = regs.x[1].clamp(16, 1 << 20);
     let buffer = guest_malloc(56).to_bits();
     if buffer == 0 {

@@ -107,6 +107,7 @@ impl Huffman {
         counts[0] = 0;
         // Check over-subscription: the code space must not overflow.
         let mut left: i32 = 1;
+        #[allow(clippy::needless_range_loop)] // C-style table walk, pinned by tests
         for len in 1..16 {
             left <<= 1;
             left -= counts[len] as i32;

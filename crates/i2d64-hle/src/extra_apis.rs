@@ -3,7 +3,6 @@
 //! ctype. Everything here is a real implementation (not a stub) — these are
 //! the symbols games reach for that the core libc module does not cover.
 
-use super::*;
 use i2d64_core::abi::{HostFn, Regs};
 use i2d64_core::env::Environment;
 use i2d64_core::memory::guest_malloc;
@@ -290,7 +289,7 @@ fn s_mrand48(_env: &mut Environment, regs: &mut Regs) {
 
 fn s_srand48(_env: &mut Environment, regs: &mut Regs) {
     let mut s = DRAND_STATE.lock().unwrap_or_else(|e| e.into_inner());
-    *s = (regs.x[0] as u64)
+    *s = regs.x[0]
         .wrapping_mul(0x5deece66d)
         .wrapping_add(0xb)
         & 0xFFFF_FFFF_FFFF;
@@ -343,7 +342,7 @@ fn s_getentropy(env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_i32(0);
 }
 
-fn s_strsep(env: &mut Environment, regs: &mut Regs) {
+fn s_strsep(_env: &mut Environment, regs: &mut Regs) {
     let (stringp, delim) = (regs.x[0], regs.x[1]);
     let start = unsafe { *(stringp as *const u64) };
     if start == 0 {
@@ -549,14 +548,14 @@ fn erf_approx(x: f64) -> f64 {
 fn tgamma_lanczos(x: f64) -> f64 {
     const G: f64 = 7.0;
     const COEF: [f64; 9] = [
-        0.99999999999980993,
+        0.999_999_999_999_809_9,
         676.5203681218851,
         -1259.1392167224028,
-        771.32342877765313,
-        -176.61502916214059,
+        771.323_428_777_653_1,
+        -176.615_029_162_140_6,
         12.507343278686905,
         -0.13857109526572012,
-        9.9843695780195716e-6,
+        9.984_369_578_019_572e-6,
         1.5056327351493116e-7,
     ];
     if x < 0.5 {
@@ -689,7 +688,7 @@ fn s_signpost_id(_env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(NEXT.fetch_add(0x1_0000, Ordering::Relaxed));
 }
 
-fn s_confstr(env: &mut Environment, regs: &mut Regs) {
+fn s_confstr(_env: &mut Environment, regs: &mut Regs) {
     // size_t confstr(int name, char *buf, size_t len) — report a single
     // sensible value for _CS_PATH so sizing callers make progress.
     let (buf, len) = (regs.x[1], regs.x[2] as usize);
@@ -714,7 +713,7 @@ fn s_workgroup_create(env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(p.to_bits());
 }
 
-fn s_workgroup_join(env: &mut Environment, regs: &mut Regs) {
+fn s_workgroup_join(_env: &mut Environment, regs: &mut Regs) {
     // int os_workgroup_join(wg, os_workgroup_join_token_t token_out)
     let token = regs.x[1];
     if token != 0 {

@@ -728,11 +728,7 @@ impl MachO {
             None => return 0,
         };
         let ordinal = (n_desc >> 8) as u8 as i8;
-        if ordinal < 0 {
-            ordinal as i64
-        } else {
-            ordinal as i64
-        }
+        ordinal as i64
     }
 
     /// Undefined symbols from the symbol table (imports). Used for

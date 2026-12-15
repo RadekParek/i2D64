@@ -18,7 +18,7 @@ use i2d64_core::mem::GuestUSize;
 use i2d64_core::memory::{
     guest_aligned_alloc, guest_free, guest_malloc, DARWIN_EINTR, DARWIN_EINVAL,
 };
-use i2d64_log::{log_dbg, log_once};
+use i2d64_log::log_dbg;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicI64, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -183,6 +183,12 @@ pub struct DispatchPthreadState {
     /// correctly even before the worker thread has registered itself.
     worker_stacks: HashMap<u64, (u64, u64)>,
     cancellation_state: i32,
+}
+
+impl Default for DispatchPthreadState {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl DispatchPthreadState {
@@ -705,6 +711,7 @@ impl Latch {
         }
     }
 
+#[allow(dead_code)]
     fn set(&self, value: i64) {
         *self.count.lock().unwrap_or_else(|e| e.into_inner()) = value;
         self.cond.notify_all();
@@ -1478,7 +1485,7 @@ pub fn s_pthread_getspecific(env: &mut Environment, regs: &mut Regs) {
 pub(crate) fn thread_kernel_tid(handle: u64) -> u64 {
     static TIDS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<u64, u64>>> =
         std::sync::OnceLock::new();
-    let mut t = TIDS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let t = TIDS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
     let mut t = t.lock().unwrap_or_else(|e| e.into_inner());
     let next = t.len() as u64;
     // Main thread keeps Darwin's classic main-thread tid look-alike.
@@ -1510,7 +1517,44 @@ pub fn s_pthread_threadid_np(env: &mut Environment, regs: &mut Regs) {
 }
 
 pub fn s_pthread_ok(_env: &mut Environment, regs: &mut Regs) {
+    b_pthread_ok(regs);
+}
+
+/// Bare twin of [s_pthread_ok]: the guest lock/attr/cond no-op family
+/// touches nothing and is registered lock-free - these fire at hundreds
+/// of thousands per second in Minecraft's worker loops.
+pub fn b_pthread_ok(regs: &mut Regs) {
     regs.set_ret_int(0);
+}
+
+/// Bare handlers contributed by this module.
+pub fn bare_table() -> Vec<(&'static str, i2d64_core::dyld::BareFn, i2d64_core::abi::HostFn)> {
+    use i2d64_core::dyld::BareFn;
+    let ok_bare: BareFn = b_pthread_ok;
+    let ok_locked: i2d64_core::abi::HostFn = s_pthread_ok;
+    let mut t: Vec<(&'static str, BareFn, i2d64_core::abi::HostFn)> = Vec::new();
+    for name in [
+        "pthread_mutex_init",
+        "pthread_mutex_lock",
+        "pthread_mutex_trylock",
+        "pthread_mutex_unlock",
+        "pthread_mutex_destroy",
+        "pthread_mutexattr_init",
+        "pthread_mutexattr_settype",
+        "pthread_mutexattr_setpshared",
+        "pthread_mutexattr_setprotocol",
+        "pthread_mutexattr_destroy",
+        "pthread_rwlock_init",
+        "pthread_rwlock_rdlock",
+        "pthread_rwlock_tryrdlock",
+        "pthread_rwlock_wrlock",
+        "pthread_rwlock_trywrlock",
+        "pthread_rwlock_unlock",
+        "pthread_rwlock_destroy",
+    ] {
+        t.push((name, ok_bare, ok_locked));
+    }
+    t
 }
 
 pub fn s_pthread_get_stackaddr_np(env: &mut Environment, regs: &mut Regs) {
@@ -1598,9 +1642,7 @@ impl Default for PthreadAttr {
 
 fn pthread_attr(env: &mut Environment, addr: u64) -> &mut PthreadAttr {
     let s = &mut crate::state(env).dispatch;
-    if !s.pthread_attrs.contains_key(&addr) {
-        s.pthread_attrs.insert(addr, PthreadAttr::default());
-    }
+    s.pthread_attrs.entry(addr).or_default();
     s.pthread_attrs.get_mut(&addr).unwrap()
 }
 
@@ -2311,7 +2353,7 @@ pub fn s_cxa_throw(env: &mut Environment, regs: &mut Regs) {
 
 /// `__cxa_allocate_exception(size)` - real host allocation so the host
 /// throw/finish machinery owns the exception header.
-pub fn s_cxa_allocate_exception(env: &mut Environment, regs: &mut Regs) {
+pub fn s_cxa_allocate_exception(_env: &mut Environment, regs: &mut Regs) {
     let size = regs.arg_int(0);
     if let Some(eh) = crate::eh::host_eh() {
         let ptr = unsafe { (eh.allocate_exception)(size) };
@@ -4469,8 +4511,7 @@ fn num_put_finish(env: &mut Environment, regs: &mut Regs, body: &str) {
         if width <= len {
             body.to_string()
         } else {
-            let pad: String = std::iter::repeat(fill as char)
-                .take((width - len) as usize)
+            let pad: String = std::iter::repeat_n(fill as char, (width - len) as usize)
                 .collect();
             let adjust = flags & (FMT_INTERNAL | FMT_LEFT | FMT_RIGHT);
             if adjust == FMT_LEFT {
@@ -4626,7 +4667,7 @@ fn collect_int(
             break;
         }
         let c = ch as u8 as char;
-        if c.to_digit(radix).is_some() {
+        if c.is_digit(radix) {
             text.push(c);
             seen_digit = true;
         } else if radix == 16
@@ -4759,11 +4800,10 @@ fn parse_float(text: &str) -> Option<f64> {
         return Some(v);
     }
     // Rust rejects "1.e5"; std accepts it. Insert the missing fraction digit.
-    if let Some(fixed) = text
+    if let Ok(fixed) = text
         .replace(".e", ".0e")
         .replace(".E", ".0E")
         .parse::<f64>()
-        .ok()
     {
         return Some(fixed);
     }
@@ -4863,7 +4903,7 @@ num_get_int_stubs!(
 macro_rules! num_get_float_stubs {
     ($name:ident, $store:expr) => {
         fn $name(env: &mut Environment, regs: &mut Regs) {
-            let (buffer, ios, err_cell, dst) = (regs.x[1], regs.x[5], regs.x[6], regs.x[7]);
+            let (buffer, _ios, err_cell, dst) = (regs.x[1], regs.x[5], regs.x[6], regs.x[7]);
             let (text, eof) = collect_float(env, regs, buffer);
             let value = parse_float(&text);
             if let Some(v) = value {
@@ -4882,7 +4922,7 @@ num_get_float_stubs!(s_num_get_f32, |dst, v: f64| unsafe {
 });
 
 fn s_num_get_f128(env: &mut Environment, regs: &mut Regs) {
-    let (buffer, ios, err_cell, dst) = (regs.x[1], regs.x[5], regs.x[6], regs.x[7]);
+    let (buffer, _ios, err_cell, dst) = (regs.x[1], regs.x[5], regs.x[6], regs.x[7]);
     let (text, eof) = collect_float(env, regs, buffer);
     let value = parse_float(&text);
     if let Some(v) = value {
@@ -5660,7 +5700,7 @@ fn ostream_write(env: &mut Environment, regs: &Regs, ostream: u64, text: &[u8]) 
     };
     let pad = width.saturating_sub(text.len() as u64);
     let left = flags & IOS_LEFT != 0;
-    let mut emit = |env: &mut Environment, bytes: &[u8]| {
+    let emit = |env: &mut Environment, bytes: &[u8]| {
         for &b in bytes {
             if buffer == 0 {
                 break;
@@ -5808,6 +5848,9 @@ fn ostream_fmt_float(env: &mut Environment, regs: &Regs, ostream: u64, value: f6
 macro_rules! ostream_int_ops {
     ($($name:ident => $as:ty, signed=$signed:expr;)*) => {
         $(
+            // One generated op (ls_x) is not yet wired into a symbol
+            // table; keep the set complete.
+            #[allow(dead_code)]
             fn $name(env: &mut Environment, regs: &mut Regs) {
                 let ostream = regs.x[0];
                 ostream_fmt_int(env, regs, ostream, regs.x[1] as $as as i128, $signed);
@@ -7347,6 +7390,10 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
 /// Names compare like `std::type_info` equality across images: pointer
 /// equality first, then the mangled name (the `__name` field at +8).
 /// Public for the Swift runtime's dynamic-cast type identity checks.
+///
+/// # Safety
+/// `a` and `b` must be guest pointers to `std::type_info`-shaped objects
+/// (or zero); the underlying reader probes guest memory only.
 pub unsafe fn rtti_names_equal_pub(a: u64, b: u64) -> bool {
     rtti_names_equal(a, b)
 }
@@ -7478,10 +7525,10 @@ fn build_rtti_vtable(do_catch: usize, do_upcast: usize) -> GuestUSize {
             crate::guest_write_u64(rtti + 8, 0);
         }
         crate::guest_write_u64(vt + 8, rtti);
-        crate::guest_write_u64(vt + 16, rtti_noop as usize as u64);
-        crate::guest_write_u64(vt + 24, rtti_deleting_dtor as usize as u64);
-        crate::guest_write_u64(vt + 32, rtti_is_pointer as usize as u64);
-        crate::guest_write_u64(vt + 40, rtti_is_pointer as usize as u64);
+        crate::guest_write_u64(vt + 16, rtti_noop as *const () as usize as u64);
+        crate::guest_write_u64(vt + 24, rtti_deleting_dtor as *const () as usize as u64);
+        crate::guest_write_u64(vt + 32, rtti_is_pointer as *const () as usize as u64);
+        crate::guest_write_u64(vt + 40, rtti_is_pointer as *const () as usize as u64);
         crate::guest_write_u64(vt + 48, do_catch as u64);
         crate::guest_write_u64(vt + 56, do_upcast as u64);
     }
@@ -7513,20 +7560,20 @@ fn register_rtti_vtables(env: &mut Environment) {
         (
             "N10__cxxabiv117__class_type_infoE",
             "_ZTVN10__cxxabiv117__class_type_infoE",
-            rtti_class_do_catch as usize as u64,
-            rtti_class_do_upcast as usize as u64,
+            rtti_class_do_catch as *const () as usize as u64,
+            rtti_class_do_upcast as *const () as usize as u64,
         ),
         (
             "N10__cxxabiv120__si_class_type_infoE",
             "_ZTVN10__cxxabiv120__si_class_type_infoE",
-            rtti_si_do_catch as usize as u64,
-            rtti_si_do_upcast as usize as u64,
+            rtti_si_do_catch as *const () as usize as u64,
+            rtti_si_do_upcast as *const () as usize as u64,
         ),
         (
             "N10__cxxabiv121__vmi_class_type_infoE",
             "_ZTVN10__cxxabiv121__vmi_class_type_infoE",
-            rtti_vmi_do_catch as usize as u64,
-            rtti_vmi_do_upcast as usize as u64,
+            rtti_vmi_do_catch as *const () as usize as u64,
+            rtti_vmi_do_upcast as *const () as usize as u64,
         ),
     ];
     for (name, mangled, do_catch, do_upcast) in kinds {
@@ -7664,7 +7711,6 @@ mod gcd_queue_tests {
         s_dispatch_queue_create(&mut env, &mut regs);
         let queue = regs.x[0];
 
-        regs.x[0] = queue;
         s_dispatch_queue_get_label(&mut env, &mut regs);
         let first = regs.x[0];
         assert_eq!(
@@ -7878,6 +7924,7 @@ mod facet_tests {
         assert_eq!(regs.x[1], 0);
     }
 
+#[allow(clippy::approx_constant)] // pinning decimal output, not pi
     #[test]
     fn num_put_formats_hex_showbase_and_floats() {
         let mut env = facet_env();
@@ -8742,7 +8789,7 @@ mod thread_struct_tests {
 
         // Slots are keyed per thread handle: a second handle gets its own
         // cell, so thread_local state can never alias across threads.
-        let handle_a = pthread_handle(&mut env);
+        let handle_a = pthread_handle(&env);
         let slot_a = thread_local_slots().lock().unwrap()[&handle_a];
         thread_local_slots()
             .lock()
@@ -8966,7 +9013,7 @@ mod string_pushback_fastpath_tests {
             s_libcpp_string_push_back(&mut env, &mut regs);
         }
         let bytes = unsafe { libcpp_string_read_bytes(this) };
-        let expect: Vec<u8> = (0..30u64).map(|i| b'a' as u8 + (i % 26) as u8).collect();
+        let expect: Vec<u8> = (0..30u64).map(|i| b'a' + (i % 26) as u8).collect();
         assert_eq!(bytes, expect);
         // append fast path onto the now-heap string with spare capacity.
         let extra = guest_malloc(8).to_bits();
