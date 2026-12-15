@@ -30,6 +30,36 @@ use std::sync::OnceLock;
 
 /// How many FDEs the registration walks actually handed to the unwinder.
 static FDES_REGISTERED: AtomicU64 = AtomicU64::new(0);
+/// How many registered FDEs had a decodable pc range (coverage table).
+static RANGES_PARSED: AtomicU64 = AtomicU64::new(0);
+/// How many registered FDEs had an ENCODING we cannot decode. When this
+/// is nonzero the coverage check stays permissive (assume covered).
+static RANGES_UNPARSED: AtomicU64 = AtomicU64::new(0);
+/// (pc_start, pc_end) of every registered FDE with a decoded range.
+/// Written at image-load time only; read at throw time (rare).
+static PC_RANGES: std::sync::Mutex<Vec<(u64, u64)>> = std::sync::Mutex::new(Vec::new());
+
+/// Whether any registered unwind entry covers `pc`. Permissive when
+/// some FDEs had undecodable ranges - containment must never fire on a
+/// throw that COULD have unwound correctly.
+pub fn covers_pc(pc: u64) -> bool {
+    if RANGES_UNPARSED.load(Ordering::Relaxed) > 0 {
+        return true;
+    }
+    let ranges = PC_RANGES.lock().unwrap_or_else(|e| e.into_inner());
+    ranges.iter().any(|&(lo, hi)| lo <= pc && pc < hi)
+}
+
+/// One-line registration state for containment messages.
+pub fn registration_summary() -> String {
+    format!(
+        "{} FDEs registered ({} with decoded pc ranges), register_frame={}, throw pc coverage table {}",
+        fdes_registered(),
+        RANGES_PARSED.load(Ordering::Relaxed),
+        if host_eh().and_then(|e| e.register_frame).is_some() { "found" } else { "MISSING" },
+        if RANGES_PARSED.load(Ordering::Relaxed) > 0 { "active" } else { "empty" },
+    )
+}
 
 /// Total FDEs registered across all images (0 = guest unwinding is NOT
 /// wired up and throws must be contained instead of forwarded).
@@ -191,6 +221,201 @@ unsafe fn resolve() -> Option<HostEh> {
 
 // ---- eh_frame registration --------------------------------------------------
 
+// ---- encoded-pointer decoding (throw-time coverage) -------------------------
+
+/// DW_EH_PE_* format nibbles (dwarf2.h).
+const PE_ABSPTR: u8 = 0x00;
+const PE_ULEB128: u8 = 0x01;
+const PE_UDATA2: u8 = 0x02;
+const PE_UDATA4: u8 = 0x03;
+const PE_UDATA8: u8 = 0x04;
+const PE_SLEB128: u8 = 0x05;
+const PE_SDATA2: u8 = 0x06;
+const PE_SDATA4: u8 = 0x07;
+const PE_SDATA8: u8 = 0x08;
+const PE_PCREL: u8 = 0x10;
+const PE_INDIRECT: u8 = 0x80;
+
+/// Decode a DWARF ULEB128. Returns (value, next_addr).
+fn read_uleb(addr: u64, lo: u64, hi: u64) -> Option<(u64, u64)> {
+    let mut result: u64 = 0;
+    let mut shift = 0u32;
+    let mut p = addr;
+    loop {
+        if !sec_ok(p, 1, lo, hi) || shift >= 64 {
+            return None;
+        }
+        // SAFETY: one byte inside the section.
+        let byte = unsafe { std::ptr::read_unaligned(p as *const u8) };
+        result |= ((byte & 0x7f) as u64) << shift;
+        p += 1;
+        if byte & 0x80 == 0 {
+            return Some((result, p));
+        }
+        shift += 7;
+    }
+}
+
+/// Bounds-check `addr..addr+len` against the section before any read.
+fn sec_ok(addr: u64, len: u64, lo: u64, hi: u64) -> bool {
+    addr >= lo && len <= hi.saturating_sub(addr)
+}
+
+/// Read one encoded pointer at `addr` exactly like libunwind's
+/// AddressSpace::getEncodedP: pcrel values are relative to the FIELD's
+/// own address (entries register in place, so that address is live).
+/// Returns (value, next_field_addr).
+fn read_encoded_p(addr: u64, enc: u8, lo: u64, hi: u64) -> Option<(u64, u64)> {
+    let fmt = enc & 0x0f;
+    let (val, next) = match fmt {
+        PE_ABSPTR | PE_UDATA8 | PE_SDATA8 => {
+            if !sec_ok(addr, 8, lo, hi) {
+                return None;
+            }
+            // SAFETY: addr..addr+8 checked against the section above.
+            let raw = unsafe { std::ptr::read_unaligned(addr as *const u64) };
+            (raw, addr + 8)
+        }
+        PE_ULEB128 | PE_SLEB128 => read_uleb(addr, lo, hi)?,
+        PE_UDATA2 | PE_SDATA2 => {
+            if !sec_ok(addr, 2, lo, hi) {
+                return None;
+            }
+            // SAFETY: addr..addr+2 checked above.
+            let raw = unsafe { std::ptr::read_unaligned(addr as *const u16) } as u64;
+            let v = if fmt == PE_SDATA2 {
+                raw as u16 as i16 as i64 as u64
+            } else {
+                raw
+            };
+            (v, addr + 2)
+        }
+        PE_UDATA4 | PE_SDATA4 => {
+            if !sec_ok(addr, 4, lo, hi) {
+                return None;
+            }
+            // SAFETY: addr..addr+4 checked above.
+            let raw = unsafe { std::ptr::read_unaligned(addr as *const u32) } as u64;
+            let v = if fmt == PE_SDATA4 {
+                raw as u32 as i32 as i64 as u64
+            } else {
+                raw
+            };
+            (v, addr + 4)
+        }
+        _ => return None,
+    };
+    if enc & PE_PCREL != 0 {
+        return Some((addr.wrapping_add(val), next));
+    }
+    if enc & PE_INDIRECT != 0 {
+        // The indirection target is irrelevant for range coverage.
+        return Some((val, next));
+    }
+    if enc & 0x70 != 0 {
+        // textrel/datarel/funcrel/aligned: unknown base, cannot verify.
+        return None;
+    }
+    Some((val, next))
+}
+
+/// Decode the CIE at `cie_addr` and return its FDE pointer encoding
+/// (the augmentation 'R' byte; default DW_EH_PE_absptr).
+fn parse_cie_fde_encoding(cie_addr: u64, lo: u64, hi: u64) -> Option<u8> {
+    if !sec_ok(cie_addr, 16, lo, hi) {
+        return None;
+    }
+    // SAFETY: the CIE header was validated as in-section by the walk.
+    let len32 = unsafe { std::ptr::read_unaligned(cie_addr as *const u32) } as u64;
+    let (entry_len, mut p) = if len32 == 0xffff_ffff {
+        if !sec_ok(cie_addr, 20, lo, hi) {
+            return None;
+        }
+        // SAFETY: cie_addr+4..+12 checked above.
+        let len64 = unsafe { std::ptr::read_unaligned((cie_addr + 4) as *const u64) };
+        ((12u64).checked_add(len64)?, cie_addr + 12)
+    } else {
+        (len32 + 4, cie_addr + 4)
+    };
+    let end = cie_addr.checked_add(entry_len)?;
+    if end > hi {
+        return None;
+    }
+    // SAFETY: the id word sits at p inside the entry.
+    let id = unsafe { std::ptr::read_unaligned(p as *const u32) };
+    if id != 0 {
+        return None; // not a CIE
+    }
+    p += 4;
+    if !sec_ok(p, 1, lo, hi) {
+        return None;
+    }
+    // SAFETY: p..p+1 inside the entry.
+    let version = unsafe { std::ptr::read_unaligned(p as *const u8) };
+    if version != 1 && version != 3 {
+        return None;
+    }
+    p += 1;
+    let mut aug_len = 0usize;
+    while sec_ok(p + aug_len as u64, 1, lo, hi) {
+        // SAFETY: byte inside the section.
+        let b = unsafe { std::ptr::read_unaligned((p + aug_len as u64) as *const u8) };
+        if b == 0 {
+            break;
+        }
+        aug_len += 1;
+        if aug_len > 256 {
+            return None;
+        }
+    }
+    let aug: &[u8] = unsafe { std::slice::from_raw_parts(p as *const u8, aug_len) };
+    p += aug_len as u64 + 1;
+    // codeAlign (ULEB), dataAlign (SLEB)
+    let (_, p1) = read_uleb(p, lo, hi)?;
+    let (_, p2) = read_uleb(p1, lo, hi)?;
+    p = p2;
+    if version >= 3 {
+        p += 2; // addressSize + segmentDescriptorSize
+    }
+    p += 1; // returnAddressRegister (fixed-size byte, see parseCIE)
+    if aug.first() == Some(&b'z') {
+        let (aug_data_len, p1) = read_uleb(p, lo, hi)?;
+        p = p1;
+        let aug_end = p.checked_add(aug_data_len)?;
+        if aug_end > end {
+            return None;
+        }
+        for &ch in &aug[1..] {
+            match ch {
+                b'P' => {
+                    if !sec_ok(p, 1, lo, hi) {
+                        return None;
+                    }
+                    // SAFETY: one byte inside the section.
+                    let enc = unsafe { std::ptr::read_unaligned(p as *const u8) };
+                    p += 1;
+                    let (_, p1) = read_encoded_p(p, enc, lo, hi)?;
+                    p = p1;
+                }
+                b'L' => p += 1,
+                b'R' => {
+                    if !sec_ok(p, 1, lo, hi) {
+                        return None;
+                    }
+                    // SAFETY: one byte inside the section.
+                    return Some(unsafe { std::ptr::read_unaligned(p as *const u8) });
+                }
+                b'S' | b'B' => {}
+                _ => return None,
+            }
+            if p > aug_end {
+                return None;
+            }
+        }
+    }
+    Some(PE_ABSPTR)
+}
+
 /// `DW_EH_PE_pcrel`-encoded pointers in `__eh_frame` are decoded against
 /// the live field address, so the section is registered in place at its
 /// linked base (no relocation, no copying).
@@ -218,6 +443,9 @@ pub fn register_eh_frame(eh_frame_runtime_addr: u64, eh_frame_size: u64) {
     };
     let mut registered = 0u64;
     let mut skipped = 0u64;
+    let mut ranges_parsed = 0u64;
+    let mut ranges_unparsed = 0u64;
+    let mut cie_enc: std::collections::HashMap<u64, u8> = std::collections::HashMap::new();
     let walk = eh_frame_visit(addr, size, |entry| {
         if entry.cie_id == 0 {
             // CIE: referenced by its FDEs below; nothing to register.
@@ -233,6 +461,27 @@ pub fn register_eh_frame(eh_frame_runtime_addr: u64, eh_frame_size: u64) {
             // the CIE behind it resolves inside the section.
             unsafe { add_fde(entry.start as *const u8) };
             registered += 1;
+            // Decode the FDE's pc range for the throw-time coverage
+            // check (mirrors libunwind's decodeFDE).
+            let enc = *cie_enc
+                .entry(cie)
+                .or_insert_with(|| parse_cie_fde_encoding(cie, addr, addr + size).unwrap_or(0xff));
+            let range = if enc == 0xff {
+                None
+            } else {
+                read_encoded_p(entry.id_field_addr + 4, enc, addr, addr + size)
+                    .and_then(|(start, next)| {
+                        read_encoded_p(next, enc & 0x0f, addr, addr + size)
+                            .filter(|&(len, _)| len > 0)
+                            .map(|(len, _)| (start, start.wrapping_add(len)))
+                    })
+            };
+            if let Some((lo, hi)) = range {
+                PC_RANGES.lock().unwrap_or_else(|e| e.into_inner()).push((lo, hi));
+                ranges_parsed += 1;
+            } else {
+                ranges_unparsed += 1;
+            }
         } else {
             skipped += 1;
         }
@@ -242,8 +491,10 @@ pub fn register_eh_frame(eh_frame_runtime_addr: u64, eh_frame_size: u64) {
         EhWalk::Malformed => "PARTIAL (malformed tail)",
     };
     FDES_REGISTERED.fetch_add(registered, Ordering::Relaxed);
+    RANGES_PARSED.fetch_add(ranges_parsed, Ordering::Relaxed);
+    RANGES_UNPARSED.fetch_add(ranges_unparsed, Ordering::Relaxed);
     let line = format!(
-        "eh_frame {addr:#x} ({size} B): {registered} FDEs registered, {skipped} skipped, {coverage}"
+        "eh_frame {addr:#x} ({size} B): {registered} FDEs registered, {skipped} skipped, {ranges_parsed} pc-ranges decoded, {coverage}"
     );
     i2d64_log::note_eh_registration(line.clone());
     i2d64_log::log_info!("{line}");
@@ -354,6 +605,84 @@ fn eh_frame_walk(addr: u64, size: u64) -> EhWalk {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Build a minimal `zPLR` CIE (FDE pointer encoding `pcrel|sdata4`)
+    /// followed by one FDE with pc_start=base+0x1000, pc_range=0x100 and
+    /// a zero terminator. Returns the blob.
+    fn cie_fde_blob() -> [u8; 64] {
+        let mut blob = [0u8; 64];
+        // CIE: len32=21, id=0, version=1, aug="zPLR\0", code=1,
+        // data=-8 (sleb 0x78), ret=0x1e, augLen=7,
+        // P: enc 0x17 + 4 bytes, L: 0x1b, R: 0x17.
+        blob[0..4].copy_from_slice(&21u32.to_le_bytes());
+        blob[4..8].copy_from_slice(&0u32.to_le_bytes());
+        blob[8] = 1; // version
+        blob[9..14].copy_from_slice(b"zPLR\0");
+        blob[14] = 1; // codeAlign
+        blob[15] = 0x78; // dataAlign = -8
+        blob[16] = 0x1e; // retAddr
+        blob[17] = 7; // augLen
+        blob[18] = 0x17; // P encoding
+        blob[19..23].copy_from_slice(&0i32.to_le_bytes()); // P value
+        blob[23] = 0x1b; // L
+        blob[24] = 0x17; // R = fde pointer encoding
+        // FDE at 25: len32=12, id at 29 (= 29 - 0 = cie back-offset),
+        // pc_start field at 33 (pcrel|sdata4), pc_range at 37 (sdata4).
+        blob[25..29].copy_from_slice(&12u32.to_le_bytes());
+        blob[29..33].copy_from_slice(&29u32.to_le_bytes());
+        blob[37..41].copy_from_slice(&0x100i32.to_le_bytes()); // pc range
+        // terminator at 41
+        blob[41..45].copy_from_slice(&0u32.to_le_bytes());
+        blob
+    }
+
+    #[test]
+    fn parses_cie_fde_pointer_encoding() {
+        let blob = cie_fde_blob();
+        let base = blob.as_ptr() as u64;
+        assert_eq!(
+            parse_cie_fde_encoding(base, base, base + blob.len() as u64),
+            Some(0x17)
+        );
+    }
+
+    #[test]
+    fn decodes_pcrel_pc_start_and_absolute_range() {
+        let mut blob = cie_fde_blob();
+        let base = blob.as_ptr() as u64;
+        // pc_start target = base + 0x1000 => field value = 0x1000 - 33.
+        let field = base + 33;
+        let target = base + 0x1000;
+        let rel = (target as i64 - field as i64) as i32;
+        blob[33..37].copy_from_slice(&rel.to_le_bytes());
+        // SAFETY: blob is a live allocation.
+        let (pc_start, next) = read_encoded_p(field, 0x17, base, base + blob.len() as u64)
+            .expect("pcrel sdata4 decodes");
+        assert_eq!(pc_start, target);
+        assert_eq!(next, base + 37);
+        let (pc_len, end) = read_encoded_p(next, 0x07, base, base + blob.len() as u64)
+            .expect("sdata4 range decodes");
+        assert_eq!(pc_len, 0x100);
+        assert_eq!(end, base + 41);
+    }
+
+    #[test]
+    fn plain_cie_yields_absptr_encoding() {
+        // Minimal version-1 CIE with an empty augmentation string.
+        let mut blob = [0u8; 32];
+        blob[0..4].copy_from_slice(&12u32.to_le_bytes());
+        blob[4..8].copy_from_slice(&0u32.to_le_bytes());
+        blob[8] = 1; // version
+        blob[9] = 0; // empty augmentation
+        blob[10] = 1; // codeAlign
+        blob[11] = 0x78; // dataAlign
+        blob[12] = 0x1e; // retAddr
+        let base = blob.as_ptr() as u64;
+        assert_eq!(
+            parse_cie_fde_encoding(base, base, base + blob.len() as u64),
+            Some(PE_ABSPTR)
+        );
+    }
 
     #[test]
     fn walk_accepts_terminated_section() {

@@ -1657,8 +1657,13 @@ fn heap_insert(ptr: GuestUSize, requested: GuestUSize) {
         let key = HEAP_KEYS[i].load(Ordering::Acquire);
         if key == ptr {
             // Re-insert of a live pointer (realloc landing in place).
+            // SIGNED delta so shrink re-inserts do not drift upward.
             let old = HEAP_SIZES[i].swap(requested, Ordering::AcqRel);
-            HEAP_BYTES.fetch_add(requested.saturating_sub(old), Ordering::Relaxed);
+            if requested >= old {
+                HEAP_BYTES.fetch_add(requested - old, Ordering::Relaxed);
+            } else {
+                HEAP_BYTES.fetch_sub(old - requested, Ordering::Relaxed);
+            }
             return;
         }
         if key == HEAP_KEY_EMPTY || key == HEAP_KEY_TOMBSTONE {

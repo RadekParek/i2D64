@@ -2271,19 +2271,73 @@ fn s_cpp_release_weak(env: &mut Environment, regs: &mut Regs) {
     }
 }
 
+const ONCE_UNSET: u64 = 0;
+const ONCE_PENDING: u64 = 1;
+const ONCE_COMPLETE: u64 = u64::MAX;
+
+/// How long a `call_once` waiter trusts a live initializer before
+/// assuming its thread died. Signal deaths longjmp past the reset guard
+/// and leave the flag PENDING forever (Minecraft's mid-game "stuck"),
+/// so a stuck flag must not stall the game for the session's lifetime.
+const ONCE_INIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Claim the once flag: wait out a live initializer, STEAL the flag when
+/// the initializer is gone. Returns `Ok(true)` when the caller must run
+/// the initializer (it holds PENDING), `Ok(false)` on COMPLETE, or the
+/// bad state word on corruption. `park` sleeps BETWEEN lock releases.
+fn claim_once_flag(
+    flag: &std::sync::atomic::AtomicU64,
+    timeout: std::time::Duration,
+    mut park: impl FnMut(),
+) -> Result<bool, u64> {
+    use std::sync::atomic::Ordering;
+    let start = std::time::Instant::now();
+    loop {
+        match flag.compare_exchange(ONCE_UNSET, ONCE_PENDING, Ordering::Acquire, Ordering::Acquire)
+        {
+            Ok(_) => return Ok(true),
+            Err(ONCE_COMPLETE) => return Ok(false),
+            // Another thread is initializing the object. libc++'s original
+            // loop waits on the same futex; polling preserves once
+            // semantics without duplicating pthread primitives.
+            Err(ONCE_PENDING) => {
+                if start.elapsed() >= timeout {
+                    // The initializer thread is gone (its reset guard was
+                    // skipped by a signal longjmp - destructors do not run
+                    // on that path - or it hangs in a dead loop). Steal
+                    // the flag and initialize here: a second initializer
+                    // run is the lesser evil against a permanent freeze.
+                    if flag
+                        .compare_exchange(ONCE_PENDING, ONCE_UNSET, Ordering::Release, Ordering::Relaxed)
+                        .is_ok()
+                    {
+                        i2d64_log::log_warn!(
+                            "libc++ call_once: initializer stalled >{:?}; assuming its thread died - stealing the once flag",
+                            timeout
+                        );
+                        continue; // retry the claim as initializer
+                    }
+                    // Someone else stole it first; keep parking.
+                }
+                park();
+            }
+            Err(bad) => return Err(bad),
+        }
+    }
+}
+
 fn s_cpp_call_once(env: &mut Environment, regs: &mut Regs) {
     use std::sync::atomic::{AtomicU64, Ordering};
-
-    const UNSET: u64 = 0;
-    const PENDING: u64 = 1;
-    const COMPLETE: u64 = u64::MAX;
 
     struct ResetOnUnwind<'a>(&'a AtomicU64);
     impl Drop for ResetOnUnwind<'_> {
         fn drop(&mut self) {
-            let _ = self
-                .0
-                .compare_exchange(PENDING, UNSET, Ordering::Release, Ordering::Relaxed);
+            let _ = self.0.compare_exchange(
+                ONCE_PENDING,
+                ONCE_UNSET,
+                Ordering::Release,
+                Ordering::Relaxed,
+            );
         }
     }
 
@@ -2293,17 +2347,16 @@ fn s_cpp_call_once(env: &mut Environment, regs: &mut Regs) {
     }
     // libc++ uses an aligned unsigned long once_flag on Darwin ARM64.
     let flag = unsafe { AtomicU64::from_ptr(flag as *mut u64) };
-    loop {
-        match flag.compare_exchange(UNSET, PENDING, Ordering::Acquire, Ordering::Acquire) {
-            Ok(_) => break,
-            Err(COMPLETE) => return,
-            Err(PENDING) => {
-                let depth = env.lock.release_all();
-                std::thread::sleep(std::time::Duration::from_millis(1));
-                env.lock.reacquire(depth);
-            }
-            Err(_) => env.stop_with_report("libc++ call_once received an invalid flag state", regs),
-        }
+    match claim_once_flag(flag, ONCE_INIT_TIMEOUT, || {
+        // Sleep outside the env lock so the initializer can make
+        // progress (it needs the env lock for every HLE call).
+        let depth = env.lock.release_all();
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        env.lock.reacquire(depth);
+    }) {
+        Ok(true) => {}
+        Ok(false) => return,
+        Err(_) => env.stop_with_report("libc++ call_once received an invalid flag state", regs),
     }
 
     let _reset = ResetOnUnwind(flag);
@@ -2314,7 +2367,7 @@ fn s_cpp_call_once(env: &mut Environment, regs: &mut Regs) {
     {
         env.stop_with_report(&format!("libc++ call_once callback failed: {err}"), regs);
     }
-    flag.store(COMPLETE, Ordering::Release);
+    flag.store(ONCE_COMPLETE, Ordering::Release);
 }
 
 /// `__cxa_throw(exception, tinfo, dtor)` - forward to the host libc++abi so
@@ -2343,7 +2396,20 @@ pub fn s_cxa_throw(env: &mut Environment, regs: &mut Regs) {
         // worker ends cleanly and the session reports it.
         env.stop_with_report(
             &format!(
-                "guest threw a C++ exception {what} but no guest unwind info is registered (see 'eh frame registration'); contained - this guest thread stops here"
+                "guest threw a C++ exception {what} but no guest unwind info is registered ({}) - contained; see 'eh frame registration'",
+                crate::eh::registration_summary()
+            ),
+            regs,
+        );
+    } else if !crate::eh::covers_pc(regs.guest_lr) {
+        // Registered FDEs exist but none covers the throwing pc. The
+        // unwinder would take an invented landing pad here (the garbage
+        // jump class); contain the throw on this thread instead (r57).
+        env.stop_with_report(
+            &format!(
+                "guest threw a C++ exception {what} from pc {:#x} which no registered unwind entry covers ({}) - contained",
+                regs.guest_lr,
+                crate::eh::registration_summary()
             ),
             regs,
         );
@@ -2407,6 +2473,15 @@ pub fn s_cxa_rethrow(env: &mut Environment, regs: &mut Regs) {
     if !crate::eh::can_forward_throws() {
         env.stop_with_report(
             "guest rethrew a C++ exception but no guest unwind info is registered; contained - this guest thread stops here",
+            regs,
+        );
+    } else if !crate::eh::covers_pc(regs.guest_lr) {
+        env.stop_with_report(
+            &format!(
+                "guest rethrew a C++ exception from pc {:#x} which no registered unwind entry covers ({}) - contained",
+                regs.guest_lr,
+                crate::eh::registration_summary()
+            ),
             regs,
         );
     }
@@ -9094,5 +9169,67 @@ mod string_pushback_fastpath_tests {
         let dp = unsafe { crate::guest_read_u64(this) };
         let sz = unsafe { crate::guest_read_u64(this + 8) };
         assert_eq!(unsafe { *((dp + sz) as *const u8) }, 0, "heap NUL missing");
+    }
+}
+
+#[cfg(test)]
+mod call_once_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[test]
+    fn first_caller_claims_unset_flag() {
+        let flag = AtomicU64::new(ONCE_UNSET);
+        assert_eq!(
+            claim_once_flag(&flag, std::time::Duration::from_secs(60), || {}),
+            Ok(true)
+        );
+        assert_eq!(flag.load(Ordering::Acquire), ONCE_PENDING);
+    }
+
+    #[test]
+    fn waiter_returns_on_complete() {
+        let flag = AtomicU64::new(ONCE_COMPLETE);
+        assert_eq!(
+            claim_once_flag(&flag, std::time::Duration::from_secs(60), || {}),
+            Ok(false)
+        );
+    }
+
+    #[test]
+    fn waiter_steals_flag_abandoned_by_dead_initializer() {
+        // A signal-death exit longjmps past the reset guard and leaves
+        // PENDING behind forever - the waiter must steal it (r57).
+        let flag = AtomicU64::new(ONCE_PENDING);
+        assert_eq!(
+            claim_once_flag(&flag, std::time::Duration::ZERO, || {}),
+            Ok(true)
+        );
+        assert_eq!(flag.load(Ordering::Acquire), ONCE_PENDING);
+    }
+
+    #[test]
+    fn waiter_parks_until_initializer_completes() {
+        let flag = std::sync::Arc::new(AtomicU64::new(ONCE_PENDING));
+        let init = std::sync::Arc::clone(&flag);
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            init.store(ONCE_COMPLETE, Ordering::Release);
+        });
+        assert_eq!(
+            claim_once_flag(&flag, std::time::Duration::from_secs(60), || {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }),
+            Ok(false)
+        );
+    }
+
+    #[test]
+    fn corrupt_flag_reports_error() {
+        let flag = AtomicU64::new(7);
+        assert_eq!(
+            claim_once_flag(&flag, std::time::Duration::ZERO, || {}),
+            Err(7)
+        );
     }
 }
