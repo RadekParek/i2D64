@@ -928,6 +928,16 @@ pub fn on_image_loaded(env: &mut Environment, image_index: usize) {
             if sect.name == "__eh_frame" && sect.segment == "__TEXT" && sect.size > 0 {
                 crate::eh::register_eh_frame(sect.addr.wrapping_add(slide), sect.size);
             }
+            if sect.name == "__unwind_info" && sect.segment == "__TEXT" && sect.size > 0 {
+                // Compact-unwind entries: synthesize FDEs so throws from
+                // functions the linker covered only here can unwind (see
+                // `eh.rs`).
+                crate::eh::register_compact_unwind(
+                    sect.addr.wrapping_add(slide),
+                    sect.size,
+                    img.macho.preferred_base().wrapping_add(slide),
+                );
+            }
         }
     }
     let (slide, macho_clone) = {

@@ -1,3 +1,48 @@
+## Round 60 — revert risky Round 59 machinery; real fix: compact-unwind FDE synthesis
+
+Round 59 shipped four big changes at once and two of them regressed real
+devices (Minecraft 1.17.0 and 0.10.4: dead touch input and much lower
+frame rates). Per review, everything risky is reverted here and replaced
+with minimal, proven-safe implementations.
+
+Reverted to the pre-59 proven behavior:
+
+- GCD queue routing and its per-queue worker threads: every queued block
+  drains on the main frame tick again. Worker threads plus the shared
+  guest env lock cost more frame time than they saved and disturbed
+  input timing.
+- The TouchHLE-style scale/custom-resolution rework: `render_scale` is
+  again a framebuffer multiplier (0.5x / 1x / 2x / 3x, default 1x) with
+  the old drawable sizing and the old pref key/semantics. The per-game
+  override now writes the same int index the global reader expects -
+  the old Float/Int mismatch under one key threw ClassCastException.
+- Parallel shader prewarm on shared worker EGL contexts: prewarm is
+  serial on the main context again.
+
+Kept from Round 59 (narrow, verified-safe fixes):
+
+- `__eh_frame` walk: interior zero words are padding, only short tails
+  are malformed (walks now complete instead of aborting early).
+- OSAtomic compare-and-swap as a real atomic compare-exchange.
+- dlsym diagnostics (auto-stubged symbol names in the log).
+- The log keep-file behavior, the VRAM cache-cap setting, the hidden
+  0.9 s precompile window, and shader `.src` persistence.
+
+Real fix (the actual root cause behind the contained throws):
+
+- ld64 covers most arm64 functions only through compact-unwind entries
+  in `__TEXT,__unwind_info`, emitting real DWARF FDEs in `__eh_frame`
+  just for functions with exception tables. The host unwinder never
+  sees the compact entries, so a throw from such a function (the JSON
+  ParseError class in Angry Birds Star Wars II) had no unwind info and
+  the guard contained it. The loader now parses the section (Apple's
+  two-level big-endian layout) and synthesizes a standard DWARF FDE for
+  every decodable FRAME/FRAMELESS entry, registering each one through
+  the proven per-FDE route. The CFI rules mirror Apple's own compact
+  unwinder (LLVM libunwind CompactUnwinder_arm64); DWARF-mode entries
+  are skipped because their real FDEs are already registered. Bonus:
+  crash backtraces gain real frame info for compact-only functions.
+
 ## Round 59 — FDE seam fix, GCD worker queues, TouchHLE-style scale, VRAM mode, shader precompile
 
 R59 takes the user's crash/stall logs (Angry Birds Star Wars II, Angry Birds Rio) and checklist and fixes the causes rather than the symptoms:

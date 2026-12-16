@@ -2267,11 +2267,10 @@ pub extern "system" fn Java_org_i2d64_NativeBridge_nativeApplySettings(
         guard.auto_stub = auto_stub != 0;
         guard.network_enabled = network_access != 0;
         guard.ignore_guest_abort = ignore_abort != 0;
-        // Absolute screen scale (TouchHLE-style): 0 = Auto (device
-        // scale), else the picked 0.5 / 1 / 2 / 3 is what the game sees.
+        // Resolution scale = framebuffer multiplier (proven semantics).
         guard.render_scale = match render_scale {
-            0.0 | 0.5 | 1.0 | 2.0 | 3.0 => render_scale,
-            _ => 0.0,
+            0.5 | 2.0 | 3.0 => render_scale,
+            _ => 1.0,
         };
         guard.vram_mode = i2d64_core::settings::VramMode::from_name(&vram_mode);
         // Logging: off / on (HLE call trace) / verbose (everything).
