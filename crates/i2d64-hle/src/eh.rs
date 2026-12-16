@@ -886,8 +886,10 @@ fn build_fde_blob(entries: &[(u64, u64, u32)]) -> (Vec<u8>, Vec<usize>) {
         // initial_location(8) + address_range(8) + instructions.
         let total = 20 + instr.len();
         blob.extend_from_slice(&(total as u32).to_le_bytes());
-        // CIE pointer: backward offset from the id field to the CIE.
-        let cie_ptr = (fde_off + 8) as u64;
+        // CIE pointer: backward offset from the id WORD (fde+4) to the
+        // CIE - the convention the eh_frame walker and LLVM's decodeFDE
+        // both use (`cie = id_field_addr - cie_id`).
+        let cie_ptr = (fde_off + 4) as u64;
         blob.extend_from_slice(&(cie_ptr as u32).to_le_bytes());
         blob.extend_from_slice(&start.to_le_bytes());
         blob.extend_from_slice(&(end.wrapping_sub(start)).to_le_bytes());
@@ -1089,9 +1091,10 @@ mod tests {
         push32(&mut s, 0x1000); // functionOffset (base of page 0)
         push32(&mut s, 56);
         push32(&mut s, 0);
-        // index[1] -> compressed page at 88
+        // index[1] -> compressed page at 80 (right behind the regular
+        // page's two 8-byte entries)
         push32(&mut s, 0x2000);
-        push32(&mut s, 88);
+        push32(&mut s, 80);
         push32(&mut s, 0);
         // regular page at 56: kind=2, entryPageOffset=8, entryCount=2
         push32(&mut s, 2);
@@ -1101,7 +1104,7 @@ mod tests {
         push32(&mut s, 0x0400_0000 | 1); // frame, x19/x20
         push32(&mut s, 0x1800);
         push32(&mut s, 0x0200_2000); // frameless, 2*16
-        // compressed page at 88: kind=3, entryPageOffset=12,
+        // compressed page at 80: kind=3, entryPageOffset=12,
         // entryCount=2, encodingsPageOffset=20, encodingsCount=1
         push32(&mut s, 3);
         push16(&mut s, 12);
