@@ -228,6 +228,8 @@ pub struct LibcState {
     pub next_asl_client: GuestUSize,
     /// Message handles handed out by `asl_new`.
     pub next_asl_message: GuestUSize,
+    /// `abort()` calls that were ignored instead of ending the run.
+    pub ignored_aborts: u32,
     passwd: Option<(Box<DarwinPasswd>, CString)>,
     locales: HashMap<GuestUSize, usize>,
     /// Live `CCCryptor` states (handle -> streaming cipher).
@@ -298,6 +300,7 @@ impl LibcState {
             asl_clients: HashMap::new(),
             next_asl_client: ASL_HANDLE_BASE,
             next_asl_message: ASL_MESSAGE_BASE,
+            ignored_aborts: 0,
             passwd: None,
             locales: HashMap::new(),
             cc_cryptors: HashMap::new(),
@@ -2778,7 +2781,43 @@ fn s_abort(env: &mut Environment, regs: &mut Regs) {
             }
         }
     }
-    env.stop_with_report(&abort_reason("guest called abort()", &where_), regs);
+    let reason = abort_reason("guest called abort()", &where_);
+    ignore_or_report_abort(env, regs, &reason);
+}
+
+/// Keep the guest running across an `abort()` when the player asked for it.
+///
+/// `abort()` is `noreturn`, so returning hands control back to code that
+/// assumed it would never resume. That is enough to get past a failing
+/// assertion in a third-party SDK but must not become an infinite loop, so
+/// only [i2d64_core::settings::ABORT_RETURN_LIMIT] aborts per run are
+/// ignored; the rest stop the run with the usual crash report.
+fn ignored_abort_budget_left(env: &mut Environment) -> bool {
+    state(env).libc.ignored_aborts < i2d64_core::settings::ABORT_RETURN_LIMIT
+}
+
+fn ignore_or_report_abort(env: &mut Environment, regs: &mut Regs, reason: &str) {
+    if env.settings.ignore_guest_abort {
+        let seen = {
+            let libc = &mut state(env).libc;
+            libc.ignored_aborts = libc.ignored_aborts.saturating_add(1);
+            libc.ignored_aborts
+        };
+        if seen <= i2d64_core::settings::ABORT_RETURN_LIMIT {
+            log_warn!(
+                "ignoring abort #{} (ignore_guest_abort): {reason}",
+                seen
+            );
+            regs.set_ret_int(0);
+            return;
+        }
+        let message = format!(
+            "{reason} (aborted {} times; the ignore budget is spent)",
+            seen
+        );
+        env.stop_with_report(&message, regs);
+    }
+    env.stop_with_report(reason, regs);
 }
 
 /// Best-effort guest C-string read for diagnostics (max 240 bytes).
@@ -8958,7 +8997,17 @@ fn deliver_signal_default(env: &mut Environment, sig: i32) {
     match sig {
         SIGABRT => {
             log_error!("guest terminated by SIGABRT (default disposition)");
-            env.stop_with_report("guest called abort() / raised SIGABRT", &Regs::new());
+            let reason = "guest called abort() / raised SIGABRT";
+            if env.settings.ignore_guest_abort && ignored_abort_budget_left(env) {
+                let seen = {
+                    let libc = &mut state(env).libc;
+                    libc.ignored_aborts = libc.ignored_aborts.saturating_add(1);
+                    libc.ignored_aborts
+                };
+                log_warn!("ignoring SIGABRT #{seen} (ignore_guest_abort)");
+                return;
+            }
+            env.stop_with_report(reason, &Regs::new());
         }
         SIGKILL | SIGTERM | SIGINT => {
             flush_all_stdio(env);
@@ -14790,5 +14839,51 @@ mod strtok_tests {
         regs4.x[1] = d_addr;
         s_strtok(&mut env, &mut regs4);
         assert_eq!(regs4.x[0], 0);
+    }
+}
+
+#[cfg(test)]
+mod abort_policy_tests {
+    use super::*;
+    use i2d64_core::settings::ABORT_RETURN_LIMIT;
+
+    fn env_with_ignore(ignore: bool) -> Environment {
+        let settings = i2d64_core::settings::Settings {
+            ignore_guest_abort: ignore,
+            ..Default::default()
+        };
+        let mut env = Environment::new(settings);
+        env.set_hle_state(crate::State::new());
+        env.panic_on_stop = true;
+        env
+    }
+
+    #[test]
+    fn abort_returns_to_the_caller_when_ignoring_is_on() {
+        let mut env = env_with_ignore(true);
+        let mut regs = Regs::new();
+        s_abort(&mut env, &mut regs);
+        assert_eq!(state(&mut env).libc.ignored_aborts, 1);
+    }
+
+    #[test]
+    fn abort_stops_the_run_when_ignoring_is_off() {
+        let mut env = env_with_ignore(false);
+        let mut regs = Regs::new();
+        let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            s_abort(&mut env, &mut regs);
+        }));
+        assert!(stopped.is_err(), "abort() must end the run by default");
+    }
+
+    #[test]
+    fn the_ignore_budget_is_finite() {
+        let mut env = env_with_ignore(true);
+        state(&mut env).libc.ignored_aborts = ABORT_RETURN_LIMIT;
+        let mut regs = Regs::new();
+        let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            s_abort(&mut env, &mut regs);
+        }));
+        assert!(stopped.is_err(), "the budget must eventually stop the run");
     }
 }

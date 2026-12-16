@@ -127,20 +127,22 @@ public final class NativeBridge {
     /**
      * Applies the full settings surface: device profile, auto-stub,
      * logging (off / on / verbose), render scale, network access,
-     * forced app language, RAM limit in MiB, graphics backend and the
-     * software-rendering preference.
+     * forced app language, RAM limit in MiB, graphics backend,
+     * software-rendering, Force Composition, custom render size and the
+     * ignore-guest-abort policy.
      */
     public static String applySettings(String deviceId, boolean autoStub, String logging,
                                       double renderScale, boolean networkAccess,
                                       String language, int ramLimitMb, String graphicsBackend,
                                       boolean softwareRendering,
                                       boolean forceComposition,
-                                      int renderWidth, int renderHeight) {
+                                      int renderWidth, int renderHeight,
+                                      boolean ignoreAbort) {
         if (!LOADED) return "";
         try {
             return nativeApplySettings(deviceId, autoStub, logging, renderScale, networkAccess,
                     language, ramLimitMb, graphicsBackend, softwareRendering,
-                    forceComposition, renderWidth, renderHeight);
+                    forceComposition, renderWidth, renderHeight, ignoreAbort);
         } catch (Throwable t) {
             return "";
         }
@@ -335,7 +337,8 @@ public final class NativeBridge {
             String deviceId, boolean autoStub, String logging, double renderScale, boolean networkAccess,
             String language, int ramLimitMb, String graphicsBackend, boolean softwareRendering,
             boolean forceComposition,
-            int renderWidth, int renderHeight);
+            int renderWidth, int renderHeight,
+            boolean ignoreAbort);
 
     public static native void nativeSetDisplayRefreshRate(boolean vsync, int refreshRateHz);
     private static native void nativeSetUncappedFps(boolean uncapped);

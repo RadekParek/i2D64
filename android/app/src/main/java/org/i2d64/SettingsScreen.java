@@ -174,7 +174,8 @@ public final class SettingsScreen {
                 prefs.getBoolean("sw_render", false),
                 prefs.getBoolean("force_composition", false),
                 prefs.getInt("render_width", 0),
-                prefs.getInt("render_height", 0));
+                prefs.getInt("render_height", 0),
+                prefs.getBoolean("ignore_abort", false));
         NativeBridge.setDisplayRefreshRate(vsync, refreshHz);
         NativeBridge.setUncappedFps(prefs.getBoolean("uncapped_fps", false));
     }
@@ -546,6 +547,20 @@ public final class SettingsScreen {
             @Override
             public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
                 prefs.edit().putBoolean("auto_stub", isChecked).apply();
+                applyNow(a);
+            }
+        });
+
+        // Keep running across guest abort() (bounded by ABORT_RETURN_LIMIT
+        // per run) - some third-party SDKs abort during startup on checks
+        // this emulator cannot satisfy yet. See LIMITATIONS.md.
+        final Switch ignoreAbortSwitch = Ui.iosSwitch(a);
+        ignoreAbortSwitch.setChecked(prefs.getBoolean("ignore_abort", false));
+        execCard.addView(switchRow(a, "Ignore guest abort()", ignoreAbortSwitch));
+        ignoreAbortSwitch.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
+            @Override
+            public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
+                prefs.edit().putBoolean("ignore_abort", isChecked).apply();
                 applyNow(a);
             }
         });
