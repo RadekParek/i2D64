@@ -127,8 +127,9 @@ public final class NativeBridge {
     /**
      * Applies the full settings surface: device profile, auto-stub,
      * logging (off / on / verbose), render scale, network access,
-     * forced app language, RAM limit in MiB, graphics backend and the
-     * software-rendering preference.
+     * forced app language, RAM limit in MiB, graphics backend,
+     * software-rendering, Force Composition, custom render size and the
+     * ignore-guest-abort policy.
      */
     public static String applySettings(String deviceId, boolean autoStub, String logging,
                                       double renderScale, boolean networkAccess,

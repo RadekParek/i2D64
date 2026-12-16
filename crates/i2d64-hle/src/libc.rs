@@ -2816,7 +2816,6 @@ fn ignore_or_report_abort(env: &mut Environment, regs: &mut Regs, reason: &str) 
             seen
         );
         env.stop_with_report(&message, regs);
-        return;
     }
     env.stop_with_report(reason, regs);
 }
@@ -14849,8 +14848,10 @@ mod abort_policy_tests {
     use i2d64_core::settings::ABORT_RETURN_LIMIT;
 
     fn env_with_ignore(ignore: bool) -> Environment {
-        let mut settings = i2d64_core::settings::Settings::default();
-        settings.ignore_guest_abort = ignore;
+        let settings = i2d64_core::settings::Settings {
+            ignore_guest_abort: ignore,
+            ..Default::default()
+        };
         let mut env = Environment::new(settings);
         env.set_hle_state(crate::State::new());
         env.panic_on_stop = true;
