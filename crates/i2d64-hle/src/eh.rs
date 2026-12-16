@@ -487,7 +487,7 @@ pub fn register_eh_frame(eh_frame_runtime_addr: u64, eh_frame_size: u64) {
         }
     });
     let coverage = match walk {
-        EhWalk::Terminated | EhWalk::Unterminated => "complete",
+        EhWalk::Complete => "complete",
         EhWalk::Malformed => "PARTIAL (malformed tail)",
     };
     FDES_REGISTERED.fetch_add(registered, Ordering::Relaxed);
@@ -505,13 +505,16 @@ pub fn register_eh_frame(eh_frame_runtime_addr: u64, eh_frame_size: u64) {
 /// by the caller and skipped).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EhWalk {
-    /// Walked the entries and found a zero terminator inside the section.
-    Terminated,
-    /// Walked entries that exactly cover the section; no terminator word
-    /// (clang omits it when the size is known from the Mach-O section).
-    Unterminated,
-    /// Truncated entry, undersized tail, or an entry length that runs
-    /// past the section end. Registration must stop before this point.
+    /// Walked every entry through the section end. Interior zero words
+    /// are alignment padding between the per-object subsections ld64
+    /// concatenates into `__TEXT,__eh_frame` - NOT terminators (Apple's
+    /// unwinder indexes via `__unwind_info` and never walks this section
+    /// linearly), so they are skipped and the walk continues. This is
+    /// what makes a big game's FDEs actually register (r59: only 3 FDEs
+    /// registered before, dying at the first padded subsection edge).
+    Complete,
+    /// Truncated entry, or an entry length that runs past the section
+    /// end. Registration must stop before this point.
     Malformed,
 }
 
@@ -537,16 +540,21 @@ fn eh_frame_visit(addr: u64, size: u64, mut f: impl FnMut(EhEntry)) -> EhWalk {
     loop {
         let remain = end - p;
         if remain == 0 {
-            return EhWalk::Unterminated;
+            return EhWalk::Complete;
         }
         if remain < 4 {
+            // A tail too small for any entry header: __eh_frame is
+            // word-aligned, so this is truncation, not padding.
             return EhWalk::Malformed;
         }
         // SAFETY: p..p+4 is inside [addr, end); the caller guarantees
         // the range is readable Mach-O section data.
         let len32 = unsafe { std::ptr::read_unaligned(p as *const u32) } as u64;
         if len32 == 0 {
-            return EhWalk::Terminated;
+            // Alignment padding between subsections, not a terminator
+            // (see EhWalk::Complete). Skip the word and keep walking.
+            p += 4;
+            continue;
         }
         if len32 == 0xffff_ffff {
             if end - p < 12 {
@@ -685,14 +693,40 @@ mod tests {
     }
 
     #[test]
-    fn walk_accepts_terminated_section() {
-        // CIE-like entry (len 16) then a zero terminator.
+    fn walk_skips_interior_zero_padding() {
+        // ld64 concatenates per-object __eh_frame subsections and pads
+        // the seam with zero words. The walk must skip them and keep
+        // registering later entries (r59: ABSW2 died after 3 FDEs).
+        let mut blob = [0u8; 64];
+        // CIE-like entry at 0 (len 16 => 20 bytes).
+        blob[0..4].copy_from_slice(&16u32.to_le_bytes());
+        // zero padding at 20..24 (subsection seam)
+        // FDE-like entry at 24 (len 12 => 16 bytes, CIE id 24 = 48-24).
+        blob[24..28].copy_from_slice(&12u32.to_le_bytes());
+        blob[28..32].copy_from_slice(&24u32.to_le_bytes());
+        // more zero padding at 40..48
+        // FDE-like entry at 48 (len 12 => 16 bytes, CIE id 48 = 96-48...
+        //   use the 24-word id: id_field at 52, cie = 52-28 = 24? no -
+        //   cie must resolve to the CIE at 0: id = 52-0 = 52).
+        blob[48..52].copy_from_slice(&12u32.to_le_bytes());
+        blob[52..56].copy_from_slice(&52u32.to_le_bytes());
+        let mut seen = Vec::new();
+        let walk = eh_frame_visit(blob.as_ptr() as u64, 64, |e| {
+            seen.push((e.start - blob.as_ptr() as u64, e.cie_id));
+        });
+        assert_eq!(walk, EhWalk::Complete);
+        assert_eq!(seen, vec![(0, 0), (24, 24), (48, 52)]);
+    }
+
+    #[test]
+    fn walk_accepts_trailing_zero_tail() {
+        // CIE-like entry (len 16) then trailing zeros.
         let mut blob = [0u8; 32];
         blob[0..4].copy_from_slice(&16u32.to_le_bytes());
         blob[20..24].copy_from_slice(&0u32.to_le_bytes());
         assert!(matches!(
             eh_frame_walk(blob.as_ptr() as u64, 24),
-            EhWalk::Terminated
+            EhWalk::Complete
         ));
     }
 
@@ -704,7 +738,7 @@ mod tests {
         blob[16..20].copy_from_slice(&12u32.to_le_bytes());
         assert!(matches!(
             eh_frame_walk(blob.as_ptr() as u64, 32),
-            EhWalk::Unterminated
+            EhWalk::Complete
         ));
     }
 
@@ -735,7 +769,7 @@ mod tests {
         blob[36..40].copy_from_slice(&0u32.to_le_bytes());
         assert!(matches!(
             eh_frame_walk(blob.as_ptr() as u64, 40),
-            EhWalk::Terminated
+            EhWalk::Complete
         ));
     }
 
@@ -753,7 +787,7 @@ mod tests {
         let walk = eh_frame_visit(blob.as_ptr() as u64, 40, |e| {
             seen.push((e.start - blob.as_ptr() as u64, e.cie_id));
         });
-        assert_eq!(walk, EhWalk::Terminated);
+        assert_eq!(walk, EhWalk::Complete);
         assert_eq!(seen, vec![(0, 0), (20, 24)]);
     }
 
@@ -774,7 +808,7 @@ mod tests {
                 e.id_field_addr - blob.as_ptr() as u64,
             ));
         });
-        assert_eq!(walk, EhWalk::Terminated);
+        assert_eq!(walk, EhWalk::Complete);
         assert_eq!(seen, vec![(0, 0, 12)]);
     }
 }

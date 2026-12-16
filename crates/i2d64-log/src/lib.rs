@@ -374,6 +374,14 @@ pub fn init(config: Config) {
         || !config.debug_modules.is_empty();
     let mut guard = LOGGER.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(existing) = guard.as_mut() {
+        // `log_file: None` means "no opinion", not "close the file": the
+        // Android settings bridge re-inits the logger on every settings
+        // apply without a path, and it must not tear down the save-log
+        // file a session already opened (that broke verbose logging).
+        let mut config = config;
+        if config.log_file.is_none() {
+            config.log_file = existing.config.log_file.clone();
+        }
         if config.log_file != existing.config.log_file {
             existing.file = config
                 .log_file

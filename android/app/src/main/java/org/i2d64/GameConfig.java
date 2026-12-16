@@ -156,27 +156,28 @@ public final class GameConfig {
         });
         form.addView(devGroup);
 
-        // Render scale
-        form.addView(Ui.sectionHeader(a, "RENDER SCALE"));
+        // Screen scale (TouchHLE-style absolute scale, same values as the
+        // global "Resolution scale" picker; stored as its int index under
+        // the shared key).
+        form.addView(Ui.sectionHeader(a, "SCREEN SCALE"));
         RadioGroup scaleGroup = new RadioGroup(a);
-        float curScale = p.getFloat("render_scale", 0f);
-        String[] scaleLabels = {"Global (" + SettingsScreen.globalScaleLabel(a) + ")", "0.75x", "1.0x", "1.5x", "2.0x"};
-        float[] scaleVals = {0f, 0.75f, 1.0f, 1.5f, 2.0f};
+        int curScaleIdx = p.getInt("render_scale_v2", -1);
+        String[] scaleLabels = {"Global (" + SettingsScreen.globalScaleLabel(a) + ")",
+                "Auto", "0.5x", "1x", "2x", "3x"};
         for (int i = 0; i < scaleLabels.length; i++) {
             RadioButton rb = new RadioButton(a);
             rb.setText(scaleLabels[i]);
             rb.setTextColor(Ui.TEXT_PRIMARY);
             rb.setId(2000 + i);
-            if (Math.abs(scaleVals[i] - curScale) < 0.01f) rb.setChecked(true);
+            if (curScaleIdx == i - 1) rb.setChecked(true);
             scaleGroup.addView(rb);
         }
         scaleGroup.setOnCheckedChangeListener(new RadioGroup.OnCheckedChangeListener() {
             @Override
             public void onCheckedChanged(RadioGroup group, int checkedId) {
                 int idx = checkedId - 2000;
-                float[] vals = {0f, 0.75f, 1.0f, 1.5f, 2.0f};
-                if (idx == 0) p.edit().remove("render_scale").apply();
-                else p.edit().putFloat("render_scale", vals[idx]).apply();
+                if (idx == 0) p.edit().remove("render_scale_v2").apply();
+                else p.edit().putInt("render_scale_v2", idx - 1).apply();
             }
         });
         form.addView(scaleGroup);

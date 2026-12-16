@@ -1607,6 +1607,9 @@ fn run_game_session(
 ) {
     remember_session_root(&sandbox_root);
     i2d64_hle::shader_cache::set_root(&sandbox_root);
+    i2d64_hle::shader_cache::set_memory_mode(
+        settings.vram_mode == i2d64_core::settings::VramMode::Conservative,
+    );
     // Prefer a real Swift runtime (Swift Android SDK's libswiftCore.so) over
     // built-in shims when one is bundled or pointed at by env.
     i2d64_hle::swift::init_runtime();
@@ -2197,6 +2200,7 @@ pub extern "system" fn Java_org_i2d64_NativeBridge_nativeCurrentSettings(
     out.push_str(&format!("refresh_rate={}\n", s.target_refresh_rate));
     out.push_str(&format!("log_level={}\n", sanitize(&s.log_level)));
     out.push_str(&format!("render_scale={}\n", s.render_scale));
+    out.push_str(&format!("vram_mode={}\n", s.vram_mode.as_name()));
     out.push_str(&format!("network_enabled={}\n", s.network_enabled as u8));
     to_jstring(&mut env, &out)
 }
@@ -2244,11 +2248,13 @@ pub extern "system" fn Java_org_i2d64_NativeBridge_nativeApplySettings(
     render_width: jint,
     render_height: jint,
     ignore_abort: jboolean,
+    vram_mode: JString,
 ) -> jstring {
     let device_id = from_jstring(&mut env, &device_id);
     let logging = from_jstring(&mut env, &logging);
     let language = from_jstring(&mut env, &language);
     let graphics_backend = from_jstring(&mut env, &graphics_backend);
+    let vram_mode = from_jstring(&mut env, &vram_mode);
     let effective = {
         let mut guard = settings_lock().lock().unwrap_or_else(|e| e.into_inner());
         if DEVICE_MODELS.iter().any(|m| m.id == device_id) {
@@ -2261,10 +2267,13 @@ pub extern "system" fn Java_org_i2d64_NativeBridge_nativeApplySettings(
         guard.auto_stub = auto_stub != 0;
         guard.network_enabled = network_access != 0;
         guard.ignore_guest_abort = ignore_abort != 0;
+        // Absolute screen scale (TouchHLE-style): 0 = Auto (device
+        // scale), else the picked 0.5 / 1 / 2 / 3 is what the game sees.
         guard.render_scale = match render_scale {
-            0.5 | 2.0 | 3.0 => render_scale,
-            _ => 1.0,
+            0.0 | 0.5 | 1.0 | 2.0 | 3.0 => render_scale,
+            _ => 0.0,
         };
+        guard.vram_mode = i2d64_core::settings::VramMode::from_name(&vram_mode);
         // Logging: off / on (HLE call trace) / verbose (everything).
         match logging.as_str() {
             "off" => {

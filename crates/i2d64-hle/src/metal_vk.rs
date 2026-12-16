@@ -2331,24 +2331,31 @@ fn hm_eaglcontext_current(env: &mut Environment, regs: &mut Regs, _recv: GuestUS
 fn hm_eaglcontext_storage(_env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
     #[cfg(target_os = "android")]
     {
-        let device_scale = screen_scale(_env);
-        let render_scale = _env.settings.render_scale.clamp(0.25, 4.0);
+        let picked_scale = _env.settings.render_scale;
+        let custom =
+            _env.settings.render_width >= 160 && _env.settings.render_height >= 160;
+        // TouchHLE-style scale hack: when the user picked a scale, that
+        // absolute value drives the drawable (and matches the reported
+        // UIScreen.scale); on Auto keep the game's contentScaleFactor
+        // (falling back to the device scale) exactly as before.
+        let scale = if custom || picked_scale > 0.0 {
+            screen_scale(_env)
+        } else {
+            crate::state(_env)
+                .objc
+                .objects
+                .get(&regs.x[3])
+                .and_then(|layer| layer.props.get("contentScaleFactor"))
+                .map(|&bits| f64::from_bits(bits))
+                .filter(|scale| scale.is_finite() && *scale > 0.0)
+                .unwrap_or_else(|| screen_scale(_env))
+        };
+        let (pw, ph) = guest_screen_points(_env);
         let state = crate::state(_env);
-        // The render scale scales the UIKit framebuffer (the EAGL
-        // drawable), not the reported screen scale.
-        let scale = state
-            .objc
-            .objects
-            .get(&regs.x[3])
-            .and_then(|layer| layer.props.get("contentScaleFactor"))
-            .map(|&bits| f64::from_bits(bits))
-            .filter(|scale| scale.is_finite() && *scale > 0.0)
-            .unwrap_or(device_scale)
-            * render_scale;
         let graphics = &mut state.graphics;
         if let Some(context) = graphics.android_gles.get_mut(&_recv) {
             let stored = graphics.current_eagl_ctx == _recv
-                && context.allocate_drawable(regs.x[2] as u32, scale);
+                && context.allocate_drawable_points(regs.x[2] as u32, pw, ph, scale);
             log_info!(
                 "renderbufferStorage:fromDrawable: layer={:#x} scale={scale} -> {stored}",
                 regs.x[2]
@@ -3536,20 +3543,25 @@ fn hm_uiscreen_main(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _
     regs.set_ret_int(s);
 }
 
-fn hm_uiscreen_bounds(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
-    let model = env.settings.device_model();
+/// Guest-facing points, orientation-resolved (landscape swaps the pair
+/// when the current framebuffer is wider than tall). Custom resolutions
+/// divide their typed pixel size by the screen scale so `points * scale`
+/// lands exactly on the typed size (TouchHLE-style consistency).
+fn guest_screen_points(env: &Environment) -> (f64, f64) {
+    let (w, h) = env.settings.screen_points();
     let fb_landscape = display_buffer()
         .lock()
         .map(|fb| fb.width > fb.height)
         .unwrap_or(false);
-    let (w, h) = if fb_landscape {
-        (
-            model.screen_points.0.max(model.screen_points.1),
-            model.screen_points.0.min(model.screen_points.1),
-        )
+    if fb_landscape {
+        (w.max(h), w.min(h))
     } else {
-        (model.screen_points.0, model.screen_points.1)
-    };
+        (w, h)
+    }
+}
+
+fn hm_uiscreen_bounds(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
+    let (w, h) = guest_screen_points(env);
     // CGRect { CGFloat x, y, w, h } in d0..d3
     regs.v[0] = [0.0f64.to_bits(), 0];
     regs.v[1] = [0.0f64.to_bits(), 0];
@@ -3557,11 +3569,12 @@ fn hm_uiscreen_bounds(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize,
     regs.v[3] = [h.to_bits(), 0];
 }
 
+/// The screen scale the GAME sees (TouchHLE-style scale hack): the user's
+/// picked absolute scale, or the device's real scale on Auto. Games that
+/// size their framebuffers as `bounds * scale` therefore follow the
+/// setting, and the EAGL/Metal drawables match it.
 fn screen_scale(env: &Environment) -> f64 {
-    // `render_scale` scales the framebuffers (the EAGL drawable is
-    // `base_resolution * render_scale` and is scaled to the display at
-    // present time), not the reported screen scale.
-    env.settings.device_model().scale
+    env.settings.screen_scale_value()
 }
 
 fn hm_uiscreen_scale(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
@@ -9189,13 +9202,18 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn render_scale_scales_framebuffers_not_screen_scale() {
+    fn render_scale_is_the_reported_screen_scale() {
+        // TouchHLE-style scale hack: the picked absolute scale IS what
+        // UIScreen.scale reports and what the drawables are sized by;
+        // Auto (0.0) follows the device model's native scale.
         let mut env = i2d64_core::env::Environment::new(i2d64_core::settings::Settings::default());
-        let base = screen_scale(&env);
+        let base = env.settings.device_model().scale;
+        env.settings.render_scale = 0.0;
+        assert_eq!(screen_scale(&env), base);
         env.settings.render_scale = 0.5;
-        assert_eq!(screen_scale(&env), base);
+        assert_eq!(screen_scale(&env), 0.5);
         env.settings.render_scale = 3.0;
-        assert_eq!(screen_scale(&env), base);
+        assert_eq!(screen_scale(&env), 3.0);
     }
 
     use super::*;
