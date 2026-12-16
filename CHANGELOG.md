@@ -1,3 +1,41 @@
+## Round 61 — fastest run and load
+
+## Performance — bare (lock-free) dispatch for the whole hot HLE set
+
+- Game-rate profiler data (`hletime`) shows Bedrock spending its frame
+  budget inside HLE dispatch: `std::string` ops 43-56 k/s, shared_ptr
+  refcounts 41 k/s, operator new/delete and libm math tens of k/s more.
+  Each call took the environment lock (dispatch, not the work).
+- **darwin_math**: every math handler (scalar f64/f32, `ldexp`/`modf`,
+  `__sincos_stret`, `__exp10`) is now registered as a bare pair - the
+  bare function runs without the env lock, the locked twin remains the
+  fallback. `__udivti3` stays locked (it reports division by zero).
+- **dispatch_pthread**: 54 C++ runtime handlers (the full `std::string`
+  family, `__shared_weak_count` add/lock, operator new/delete including
+  aligned/nothrow, 85 mangled symbols) moved to bare registration with
+  body-preserving twins (`fn b_x(regs)` core + `s_x(_env, regs)` wrapper).
+  Tests calling the old signatures are unchanged.
+- `strcmp`/`strncmp` deliberately NOT converted: their mapped-region
+  bounds check needs `Environment`; a flat range check would allow a
+  segfault on unterminated input.
+
+## Load time — parallel shader prewarm restored (startup-only)
+
+- The serial prewarm walk re-validates every cached program on one
+  thread at every launch (seconds of wall time on big caches). It now
+  uses one worker thread per CPU core, each with its own shared EGL
+  context (the R59 worker-GL code, unchanged). Workers join before
+  prewarm returns and never run during gameplay; conservative memory
+  mode keeps single-threaded prewarm; any worker that fails to create
+  a context exits and the rest drain the queue.
+
+## Compact unwind hardening
+
+- `__unwind_info` sections with version 0 (old ld64) are now parsed,
+  not just version 1. Every scanned section logs a synthesis summary -
+  including zero-entry results - so crash logs always show whether the
+  section was engaged (synthesized/skipped counts per image).
+
 ## Round 60 — revert risky Round 59 machinery; real fix: compact-unwind FDE synthesis
 
 Round 59 shipped four big changes at once and two of them regressed real

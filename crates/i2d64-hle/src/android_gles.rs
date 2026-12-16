@@ -672,6 +672,7 @@ impl Context {
                 return None;
             }
             LIVE_CONTEXTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let _ = MAIN_EGL.set((display, config, context));
             Some(Self {
                 display,
                 surface,
@@ -749,6 +750,7 @@ impl Context {
                 return None;
             }
             LIVE_CONTEXTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let _ = MAIN_EGL.set((display, config, context));
             Some(Self {
                 display,
                 surface,
@@ -1097,6 +1099,75 @@ unsafe fn renderbuffer_size() -> (i32, i32) {
 pub(crate) fn current(env: &mut Environment) -> Option<&mut Context> {
     let graphics = &mut crate::state(env).graphics;
     graphics.android_gles.get_mut(&graphics.current_eagl_ctx)
+}
+
+/// The process's main GL context triplet (display, config, context),
+/// captured once at creation so prewarm workers can attach shared
+/// contexts without threading `Environment` through.
+static MAIN_EGL: OnceLock<(EglHandle, EglHandle, EglHandle)> = OnceLock::new();
+
+pub(crate) fn main_egl() -> Option<(EglHandle, EglHandle, EglHandle)> {
+    MAIN_EGL.get().copied()
+}
+
+/// A per-worker EGL context sharing the main context's object namespace.
+/// Owned by one prewarm thread at a time; `make_current` binds it to the
+/// calling thread and `Drop` tears the context down.
+pub(crate) struct WorkerGl {
+    display: EglHandle,
+    surface: EglHandle,
+    context: EglHandle,
+}
+
+impl WorkerGl {
+    pub(crate) fn make_current(&self) -> bool {
+        // SAFETY: handles are live until Drop.
+        unsafe { eglMakeCurrent(self.display, self.surface, self.surface, self.context) != 0 }
+    }
+}
+
+impl Drop for WorkerGl {
+    fn drop(&mut self) {
+        // SAFETY: release the current binding before destroying.
+        unsafe {
+            eglMakeCurrent(self.display, 0, 0, 0);
+            eglDestroyContext(self.display, self.context);
+            eglDestroySurface(self.display, self.surface);
+        }
+    }
+}
+
+/// Create a pbuffer + shared ES3 context for a shader-prewarm worker
+/// thread. Any failure returns `None` and the caller falls back to
+/// single-threaded prewarm (older drivers, trimmed EGL, etc.).
+pub(crate) fn new_worker_gl(
+    display: EglHandle,
+    config: EglHandle,
+    share: EglHandle,
+) -> Option<WorkerGl> {
+    // SAFETY: display/config come from a live Context; the attribute
+    // arrays are EGL_NONE-terminated; handles are destroyed in Drop.
+    unsafe {
+        let surface = eglCreatePbufferSurface(
+            display,
+            config,
+            [EGL_WIDTH, 1, EGL_HEIGHT, 1, EGL_NONE].as_ptr(),
+        );
+        if surface == 0 {
+            return None;
+        }
+        let attrs = [EGL_CONTEXT_MAJOR_VERSION, 3, EGL_NONE];
+        let context = eglCreateContext(display, config, share, attrs.as_ptr());
+        if context == 0 {
+            eglDestroySurface(display, surface);
+            return None;
+        }
+        Some(WorkerGl {
+            display,
+            surface,
+            context,
+        })
+    }
 }
 
 static SOFTWARE_GL: OnceLock<HashMap<&'static str, HostFn>> = OnceLock::new();

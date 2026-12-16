@@ -387,6 +387,7 @@ pub fn register_all(env: &mut Environment) {
     // first registration for a name.
     let mut bare: Vec<(&'static str, i2d64_core::dyld::BareFn, i2d64_core::abi::HostFn)> =
         Vec::new();
+    bare.extend(darwin_math::bare_table());
     bare.extend(libc::bare_table());
     bare.extend(dispatch_pthread::bare_table());
     bare.extend(objc::bare_table());

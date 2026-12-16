@@ -10,7 +10,11 @@ use i2d64_core::abi::{HostFn, Regs};
 use i2d64_core::env::Environment;
 
 /// Forward scalar functions through their C signatures to the host libm.
-/// Darwin and the host both use IEEE single and double precision.
+/// Darwin and the host both use IEEE single and double precision. Each
+/// entry is registered as a bare (lock-free) handler with a locked twin:
+/// libm calls are pure register math, and games run them at hundreds of
+/// thousands of calls per second where the environment lock would
+/// serialize every guest thread.
 macro_rules! scalar_math {
     ($table:ident, $ty:ty, $arg:ident, $ret:ident, $($name:ident($($index:expr),+)),+ $(,)?) => {{
         $(
@@ -19,10 +23,17 @@ macro_rules! scalar_math {
                 extern "C" {
                     fn $name($(_: scalar_math!(@ty $ty, $index)),+) -> $ty;
                 }
-                $table.push((stringify!($name), |_, regs| {
-                    let result = unsafe { $name($(regs.$arg($index)),+) };
-                    regs.$ret(result);
-                }));
+                $table.push((
+                    stringify!($name),
+                    (|regs: &mut Regs| {
+                        let result = unsafe { $name($(regs.$arg($index)),+) };
+                        regs.$ret(result);
+                    }) as i2d64_core::dyld::BareFn,
+                    (|_env: &mut Environment, regs: &mut Regs| {
+                        let result = unsafe { $name($(regs.$arg($index)),+) };
+                        regs.$ret(result);
+                    }) as HostFn,
+                ));
             }
         )+
     }};
@@ -37,35 +48,59 @@ extern "C" {
     fn modff(x: f32, integer: *mut f32) -> f32;
 }
 
-fn s_ldexp(_env: &mut Environment, regs: &mut Regs) {
+fn b_ldexp(regs: &mut Regs) {
     regs.set_ret_f64(unsafe { ldexp(regs.arg_f64(0), regs.arg_i32(0)) });
 }
 
-fn s_ldexpf(_env: &mut Environment, regs: &mut Regs) {
+fn s_ldexp(_env: &mut Environment, regs: &mut Regs) {
+    b_ldexp(regs);
+}
+
+fn b_ldexpf(regs: &mut Regs) {
     regs.set_ret_f32(unsafe { ldexpf(regs.arg_f32(0), regs.arg_i32(0)) });
 }
 
-fn s_modf(_env: &mut Environment, regs: &mut Regs) {
+fn s_ldexpf(_env: &mut Environment, regs: &mut Regs) {
+    b_ldexpf(regs);
+}
+
+fn b_modf(regs: &mut Regs) {
     let integer = regs.arg_int(0) as *mut f64;
     regs.set_ret_f64(unsafe { modf(regs.arg_f64(0), integer) });
 }
 
-fn s_modff(_env: &mut Environment, regs: &mut Regs) {
+fn s_modf(_env: &mut Environment, regs: &mut Regs) {
+    b_modf(regs);
+}
+
+fn b_modff(regs: &mut Regs) {
     let integer = regs.arg_int(0) as *mut f32;
     regs.set_ret_f32(unsafe { modff(regs.arg_f32(0), integer) });
 }
 
-fn s_sincos_stret(_env: &mut Environment, regs: &mut Regs) {
+fn s_modff(_env: &mut Environment, regs: &mut Regs) {
+    b_modff(regs);
+}
+
+fn b_sincos_stret(regs: &mut Regs) {
     // The two same-typed fields are a homogeneous FP aggregate on ARM64.
     let (sin, cos) = regs.arg_f64(0).sin_cos();
     regs.set_ret_f64(sin);
     regs.v[1] = [cos.to_bits(), 0];
 }
 
-fn s_sincosf_stret(_env: &mut Environment, regs: &mut Regs) {
+fn s_sincos_stret(_env: &mut Environment, regs: &mut Regs) {
+    b_sincos_stret(regs);
+}
+
+fn b_sincosf_stret(regs: &mut Regs) {
     let (sin, cos) = regs.arg_f32(0).sin_cos();
     regs.set_ret_f32(sin);
     regs.v[1] = [cos.to_bits() as u64, 0];
+}
+
+fn s_sincosf_stret(_env: &mut Environment, regs: &mut Regs) {
+    b_sincosf_stret(regs);
 }
 
 fn s_udivti3(env: &mut Environment, regs: &mut Regs) {
@@ -78,7 +113,11 @@ fn s_udivti3(env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int2((value >> 64) as u64);
 }
 
-pub fn register(table: &mut Vec<(&'static str, HostFn)>) {
+/// Bare (lock-free) math handlers with their locked twins. Registered
+/// ahead of the ordinary table so these names get bare dispatcher
+/// indices (first registration wins).
+pub fn bare_table() -> Vec<(&'static str, i2d64_core::dyld::BareFn, HostFn)> {
+    let mut table: Vec<(&'static str, i2d64_core::dyld::BareFn, HostFn)> = Vec::new();
     scalar_math!(
         table,
         f64,
@@ -138,20 +177,44 @@ pub fn register(table: &mut Vec<(&'static str, HostFn)>) {
         tanhf(0),
     );
     table.extend_from_slice(&[
-        ("ldexp", s_ldexp),
-        ("ldexpf", s_ldexpf),
-        ("modf", s_modf),
-        ("modff", s_modff),
-        ("__sincos_stret", s_sincos_stret),
-        ("__sincosf_stret", s_sincosf_stret),
-        ("__udivti3", s_udivti3),
-        ("__exp10", |_, regs| {
-            regs.set_ret_f64(10.0f64.powf(regs.arg_f64(0)))
-        }),
-        ("__exp10f", |_, regs| {
-            regs.set_ret_f32(10.0f32.powf(regs.arg_f32(0)))
-        }),
+        ("ldexp", b_ldexp as i2d64_core::dyld::BareFn, s_ldexp as HostFn),
+        ("ldexpf", b_ldexpf as i2d64_core::dyld::BareFn, s_ldexpf as HostFn),
+        ("modf", b_modf as i2d64_core::dyld::BareFn, s_modf as HostFn),
+        ("modff", b_modff as i2d64_core::dyld::BareFn, s_modff as HostFn),
+        (
+            "__sincos_stret",
+            b_sincos_stret as i2d64_core::dyld::BareFn,
+            s_sincos_stret as HostFn,
+        ),
+        (
+            "__sincosf_stret",
+            b_sincosf_stret as i2d64_core::dyld::BareFn,
+            s_sincosf_stret as HostFn,
+        ),
+        (
+            "__exp10",
+            (|regs: &mut Regs| regs.set_ret_f64(10.0f64.powf(regs.arg_f64(0))))
+                as i2d64_core::dyld::BareFn,
+            (|_env: &mut Environment, regs: &mut Regs| {
+                regs.set_ret_f64(10.0f64.powf(regs.arg_f64(0)))
+            }) as HostFn,
+        ),
+        (
+            "__exp10f",
+            (|regs: &mut Regs| regs.set_ret_f32(10.0f32.powf(regs.arg_f32(0))))
+                as i2d64_core::dyld::BareFn,
+            (|_env: &mut Environment, regs: &mut Regs| {
+                regs.set_ret_f32(10.0f32.powf(regs.arg_f32(0)))
+            }) as HostFn,
+        ),
     ]);
+    table
+}
+
+/// Locked-only leftovers: functions that stop the guest on bad input and
+/// therefore need the environment.
+pub fn register(table: &mut Vec<(&'static str, HostFn)>) {
+    table.extend_from_slice(&[("__udivti3", s_udivti3)]);
 }
 
 #[cfg(test)]
@@ -163,6 +226,9 @@ mod tests {
         let mut env = Environment::new(Default::default());
         let mut table = Vec::new();
         register(&mut table);
+        for (name, f, locked) in bare_table() {
+            env.dyld.register_bare(name, f, locked);
+        }
         env.dyld.register_all(&table);
         let mut regs = Regs::new();
 

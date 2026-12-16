@@ -758,9 +758,11 @@ fn encoding_to_cfi(enc: u32) -> Option<Vec<u8>> {
 /// testable; the runtime wrapper copies the guest section first.
 fn parse_unwind_entries(data: &[u8], text_base: u64) -> Vec<(u64, u64, u32)> {
     let mut starts: Vec<(u64, u32)> = Vec::new();
-    if be_u32(data, 0) != Some(1) {
-        // Only version 1 is documented (UNWIND_SECTION_VERSION).
-        return Vec::new();
+    match be_u32(data, 0) {
+        // UNWIND_SECTION_VERSION is 1; some linkers emit 0 for the same
+        // layout. Anything else is not parsed.
+        Some(0) | Some(1) => {}
+        _ => return Vec::new(),
     }
     let (Some(common_off), Some(common_cnt)) = (be_u32(data, 4), be_u32(data, 8)) else {
         return Vec::new();
@@ -918,6 +920,7 @@ pub fn register_compact_unwind(addr: u64, size: u64, text_base: u64) {
     let data: Vec<u8> =
         unsafe { std::slice::from_raw_parts(addr as *const u8, size as usize) }.to_vec();
     let entries = parse_unwind_entries(&data, text_base);
+    let entries_len = entries.len();
     let mut decodable = 0usize;
     let mut dwarf = 0usize;
     let mut empty = 0usize;
@@ -939,6 +942,14 @@ pub fn register_compact_unwind(addr: u64, size: u64, text_base: u64) {
         }
     }
     if targets.is_empty() {
+        // Always leave a trace: the next crash log must show whether the
+        // section was seen at all (and why nothing was synthesized).
+        let line = format!(
+            "unwind_info {addr:#x} ({size} B): 0 synthesizable compact entries ({dwarf} dwarf-mode, {empty} empty, {} raw)",
+            entries_len
+        );
+        i2d64_log::note_eh_registration(line.clone());
+        i2d64_log::log_info!("{line}");
         return;
     }
     let (blob, fdes) = build_fde_blob(&targets);
@@ -961,7 +972,7 @@ pub fn register_compact_unwind(addr: u64, size: u64, text_base: u64) {
     FDES_REGISTERED.fetch_add(decodable as u64, Ordering::Relaxed);
     RANGES_PARSED.fetch_add(decodable as u64, Ordering::Relaxed);
     let line = format!(
-        "unwind_info {addr:#x} ({size} B): {decodable} compact entries synthesized into FDEs ({dwarf} dwarf-mode skipped, {empty} empty)"
+        "unwind_info {addr:#x} ({size} B): {decodable}/{entries_len} compact entries synthesized into FDEs ({dwarf} dwarf-mode skipped, {empty} empty)"
     );
     i2d64_log::note_eh_registration(line.clone());
     i2d64_log::log_info!("{line}");
