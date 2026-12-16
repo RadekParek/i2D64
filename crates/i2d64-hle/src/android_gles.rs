@@ -672,7 +672,6 @@ impl Context {
                 return None;
             }
             LIVE_CONTEXTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let _ = MAIN_EGL.set((display, config, context));
             Some(Self {
                 display,
                 surface,
@@ -750,7 +749,6 @@ impl Context {
                 return None;
             }
             LIVE_CONTEXTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let _ = MAIN_EGL.set((display, config, context));
             Some(Self {
                 display,
                 surface,
