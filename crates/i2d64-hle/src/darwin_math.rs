@@ -226,7 +226,9 @@ mod tests {
         let mut env = Environment::new(Default::default());
         let mut table = Vec::new();
         register(&mut table);
-        env.dyld.register_all(&bare_table());
+        for (name, f, locked) in bare_table() {
+            env.dyld.register_bare(name, f, locked);
+        }
         env.dyld.register_all(&table);
         let mut regs = Regs::new();
 
