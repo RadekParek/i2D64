@@ -11583,13 +11583,32 @@ fn s_OSAtomicCompareAndSwap32(_env: &mut Environment, regs: &mut Regs) {
     let old_val = regs.arg_u32(0);
     let new_val = regs.arg_u32(1);
     let ptr = regs.arg_int(2);
+    // Real compare-and-swap: workers race this for init-once flags, and a
+    // read-then-write window lets two threads both "win" and double-run init
+    // (observed as nondeterministic startup crashes). Apple requires 4-byte
+    // alignment; honor it with a true atomic CAS.
     if ptr >= 0x1000 {
-        let cur = unsafe { crate::guest_read_u32(ptr) };
-        if cur == old_val {
-            unsafe { crate::guest_write_u32(ptr, new_val) };
-            regs.set_ret_int(1);
+        if ptr & 3 == 0 {
+            let slot = unsafe { &*(ptr as *const std::sync::atomic::AtomicU32) };
+            let ok = slot
+                .compare_exchange(
+                    old_val,
+                    new_val,
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::SeqCst,
+                )
+                .is_ok();
+            regs.set_ret_int(u64::from(ok));
         } else {
-            regs.set_ret_int(0);
+            // Misaligned: fall back to the non-atomic pair (matches the old
+            // behavior) - the caller violates the OSAtomic contract anyway.
+            let cur = unsafe { crate::guest_read_u32(ptr) };
+            if cur == old_val {
+                unsafe { crate::guest_write_u32(ptr, new_val) };
+                regs.set_ret_int(1);
+            } else {
+                regs.set_ret_int(0);
+            }
         }
     } else {
         regs.set_ret_int(0);
@@ -11600,13 +11619,27 @@ fn s_OSAtomicCompareAndSwap64(_env: &mut Environment, regs: &mut Regs) {
     let old_val = regs.arg_int(0);
     let new_val = regs.arg_int(1);
     let ptr = regs.arg_int(2);
+    // True atomic CAS like the 32-bit variant above.
     if ptr >= 0x1000 {
-        let cur = unsafe { crate::guest_read_u64(ptr) };
-        if cur == old_val {
-            unsafe { crate::guest_write_u64(ptr, new_val) };
-            regs.set_ret_int(1);
+        if ptr & 7 == 0 {
+            let slot = unsafe { &*(ptr as *const std::sync::atomic::AtomicU64) };
+            let ok = slot
+                .compare_exchange(
+                    old_val,
+                    new_val,
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::SeqCst,
+                )
+                .is_ok();
+            regs.set_ret_int(u64::from(ok));
         } else {
-            regs.set_ret_int(0);
+            let cur = unsafe { crate::guest_read_u64(ptr) };
+            if cur == old_val {
+                unsafe { crate::guest_write_u64(ptr, new_val) };
+                regs.set_ret_int(1);
+            } else {
+                regs.set_ret_int(0);
+            }
         }
     } else {
         regs.set_ret_int(0);

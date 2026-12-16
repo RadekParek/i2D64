@@ -80,8 +80,15 @@ public final class SettingsScreen {
         if (drvStatusView != null) refreshDriverStatus(a, drvStatusView);
     }
 
-    private static final String[] SCALE_LABELS = {"0.5x", "1x", "2x", "3x"};
-    private static final double[] SCALES = {0.5, 1.0, 2.0, 3.0};
+    // TouchHLE-style scale hack: the picked value is the screen scale the
+    // game sees (absolute), and "Auto" follows the device's native scale.
+    // The pref key changed (render_scale_v2) so old multiplier-era values
+    // cannot be misread as absolute scales.
+    private static final String[] SCALE_LABELS = {"Auto", "0.5x", "1x", "2x", "3x"};
+    private static final double[] SCALES = {0.0, 0.5, 1.0, 2.0, 3.0};
+    private static final String[] VRAM_LABELS = {
+            "Aggressive (default)", "Conservative (safer, slower)"};
+    private static final String[] VRAM_KEYS = {"aggressive", "conservative"};
 
     private static final String[] BACKEND_LABELS = {"Metal \u2192 Vulkan", "OpenGL ES 3.2", "ANGLE"};
     private static final String[] BACKEND_KEYS = {"vulkan", "gles", "angle"};
@@ -108,8 +115,12 @@ public final class SettingsScreen {
     private SettingsScreen() {}
 
     private static int scaleChoice(SharedPreferences prefs) {
-        int i = prefs.getInt("render_scale", 1);
-        return i >= 0 && i < SCALES.length ? i : 1;
+        int i = prefs.getInt("render_scale_v2", 0);
+        return i >= 0 && i < SCALES.length ? i : 0;
+    }
+
+    private static int vramChoice(SharedPreferences prefs) {
+        return "conservative".equals(prefs.getString("vram_mode", "aggressive")) ? 1 : 0;
     }
 
     /** "Device default (X)" for the language spinner. */
@@ -175,7 +186,8 @@ public final class SettingsScreen {
                 prefs.getBoolean("force_composition", false),
                 prefs.getInt("render_width", 0),
                 prefs.getInt("render_height", 0),
-                prefs.getBoolean("ignore_abort", false));
+                prefs.getBoolean("ignore_abort", false),
+                VRAM_KEYS[vramChoice(prefs)]);
         NativeBridge.setDisplayRefreshRate(vsync, refreshHz);
         NativeBridge.setUncappedFps(prefs.getBoolean("uncapped_fps", false));
     }
@@ -206,7 +218,9 @@ public final class SettingsScreen {
 
     public static String globalScaleLabel(Context c) {
         SharedPreferences prefs = c.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
-        double v = SCALES[scaleChoice(prefs)];
+        int choice = scaleChoice(prefs);
+        if (choice == 0) return "Auto";
+        double v = SCALES[choice];
         if (v == Math.floor(v)) return (int) v + "x";
         return v + "x";
     }
@@ -259,7 +273,7 @@ public final class SettingsScreen {
         scaleGroup.setOnCheckedChangeListener(new RadioGroup.OnCheckedChangeListener() {
             @Override
             public void onCheckedChanged(RadioGroup group, int checkedId) {
-                prefs.edit().putInt("render_scale", checkedId - 1).apply();
+                prefs.edit().putInt("render_scale_v2", checkedId - 1).apply();
                 applyNow(a);
             }
         });
@@ -306,6 +320,19 @@ public final class SettingsScreen {
         };
         widthInput.addTextChangedListener(resWatch);
         heightInput.addTextChangedListener(resWatch);
+
+        // VRAM usage mode: aggressive keeps caches big and precompile
+        // parallel; conservative trims harder and precompiles serially.
+        final RadioGroup vramGroup = choiceGroup(a, VRAM_LABELS, vramChoice(prefs), false);
+        gfxCard.addView(Ui.title(a, "VRAM usage mode", 15f));
+        gfxCard.addView(vramGroup);
+        vramGroup.setOnCheckedChangeListener(new RadioGroup.OnCheckedChangeListener() {
+            @Override
+            public void onCheckedChanged(RadioGroup group, int checkedId) {
+                prefs.edit().putString("vram_mode", VRAM_KEYS[checkedId - 1]).apply();
+                applyNow(a);
+            }
+        });
         root.addView(gfxCard);
 
         // --- SYSTEM ---

@@ -72,6 +72,7 @@ public final class EmulatorActivity extends Activity {
     private boolean autoRotatedToLandscape = false;
     private int guestWidth = 390;
     private int guestHeight = 844;
+    private long shaderOverlayShownAt = 0;
     private MediaPlayer bgmPlayer;
     private final java.util.List<MediaPlayer> sfxPlayers = new java.util.ArrayList<>();
     private final Object sfxLock = new Object();
@@ -822,8 +823,15 @@ public final class EmulatorActivity extends Activity {
             if (shaderOverlay != null) {
                 if (!shader.isEmpty()) {
                     shaderOverlay.setText(shader);
+                    if (shaderOverlay.getVisibility() != View.VISIBLE) {
+                        shaderOverlayShownAt = System.currentTimeMillis();
+                    }
                     shaderOverlay.setVisibility(View.VISIBLE);
-                } else {
+                } else if (shaderOverlay.getVisibility() == View.VISIBLE
+                        && System.currentTimeMillis() - shaderOverlayShownAt >= 900) {
+                    // Precompile window: visible at least 0.9 s per game,
+                    // then hides (it never shows when there is nothing to
+                    // precompile).
                     shaderOverlay.setVisibility(View.GONE);
                 }
             }

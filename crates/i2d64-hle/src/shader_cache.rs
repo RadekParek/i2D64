@@ -38,9 +38,33 @@ use crate::android_gles::{current, driver, gl_lib_handle, software};
 // kept (not stripped) on host builds so the format stays in one place.
 const BLOB_MAGIC: &[u8; 4] = b"i2S1";
 const BLOB_VERSION: u32 = 1;
+/// Companion `.src` records: the link inputs (shader sources + attribs)
+/// so prewarm can fully compile programs whose binary is stale or missing
+/// (driver update, trimmed cache) instead of only validating them.
+const SRC_MAGIC: &[u8; 4] = b"i2R1";
 #[cfg(target_os = "android")]
 const MAX_SHADER_BYTES: usize = 1 << 20;
-const MAX_BINARY_BYTES: usize = 64 << 20;
+
+/// Memory budget mode (settings "VRAM usage"): aggressive keeps large
+/// binaries and the whole cache warm; conservative caps entries and trims
+/// the on-disk cache hard (safer on low-memory devices, slower rebuilds).
+static CONSERVATIVE: AtomicBool = AtomicBool::new(false);
+
+fn max_binary_bytes() -> usize {
+    if CONSERVATIVE.load(Ordering::Relaxed) {
+        8 << 20
+    } else {
+        64 << 20
+    }
+}
+
+fn cache_budget_bytes() -> u64 {
+    if CONSERVATIVE.load(Ordering::Relaxed) {
+        64 << 20
+    } else {
+        512 << 20
+    }
+}
 
 const GL_LINK_STATUS: u32 = 0x8b82;
 const GL_PROGRAM_BINARY_LENGTH: u32 = 0x8741;
@@ -53,6 +77,74 @@ const PHASE_WARMED: u8 = 2;
 // -----------------------------------------------------------------------
 // Pure helpers (unit-tested): hashing and the on-disk blob format.
 // -----------------------------------------------------------------------
+
+/// `magic | key | shaders | attribs` where shaders = `u32 count` then
+/// `u32 ty | u32 len | bytes` per shader, attribs = `u32 count` then
+/// `u32 idx | u16 len | name` per attrib.
+pub(crate) fn encode_src(
+    key: u64,
+    shaders: &[(u32, Vec<u8>)],
+    attribs: &[(u32, String)],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(64);
+    out.extend_from_slice(SRC_MAGIC);
+    out.extend_from_slice(&key.to_le_bytes());
+    out.extend_from_slice(&(shaders.len() as u32).to_le_bytes());
+    for (ty, src) in shaders {
+        out.extend_from_slice(&ty.to_le_bytes());
+        out.extend_from_slice(&(src.len() as u32).to_le_bytes());
+        out.extend_from_slice(src);
+    }
+    out.extend_from_slice(&(attribs.len() as u32).to_le_bytes());
+    for (idx, name) in attribs {
+        out.extend_from_slice(&idx.to_le_bytes());
+        out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        out.extend_from_slice(name.as_bytes());
+    }
+    out
+}
+
+pub(crate) fn decode_src(bytes: &[u8]) -> Option<(u64, Vec<(u32, Vec<u8>)>, Vec<(u32, String)>)> {
+    if bytes.len() < 16 || &bytes[..4] != SRC_MAGIC {
+        return None;
+    }
+    let mut at = 4usize;
+    let mut take = |n: usize| -> Option<&[u8]> {
+        let end = at.checked_add(n)?;
+        if end > bytes.len() {
+            return None;
+        }
+        let s = &bytes[at..end];
+        at = end;
+        Some(s)
+    };
+    let key = u64::from_le_bytes(take(8)?.try_into().ok()?);
+    let count = u32::from_le_bytes(take(4)?.try_into().ok()?) as usize;
+    if count > 16 {
+        return None;
+    }
+    let mut shaders = Vec::with_capacity(count);
+    for _ in 0..count {
+        let ty = u32::from_le_bytes(take(4)?.try_into().ok()?);
+        let len = u32::from_le_bytes(take(4)?.try_into().ok()?) as usize;
+        if len > 1 << 21 {
+            return None;
+        }
+        shaders.push((ty, take(len)?.to_vec()));
+    }
+    let acount = u32::from_le_bytes(take(4)?.try_into().ok()?) as usize;
+    if acount > 64 {
+        return None;
+    }
+    let mut attribs = Vec::with_capacity(acount);
+    for _ in 0..acount {
+        let idx = u32::from_le_bytes(take(4)?.try_into().ok()?);
+        let len = u16::from_le_bytes(take(2)?.try_into().ok()?) as usize;
+        let name = String::from_utf8(take(len)?.to_vec()).ok()?;
+        attribs.push((idx, name));
+    }
+    Some((key, shaders, attribs))
+}
 
 fn fnv1a(bytes: &[u8], mut hash: u64) -> u64 {
     for &b in bytes {
@@ -131,7 +223,7 @@ pub(crate) fn decode_blob(bytes: &[u8]) -> Option<(u64, String, u32, Vec<u8>)> {
     let tag = String::from_utf8(take(&mut at, tag_len)?.to_vec()).ok()?;
     let binary_format = u32::from_le_bytes(take(&mut at, 4)?.try_into().ok()?);
     let payload_len = u32::from_le_bytes(take(&mut at, 4)?.try_into().ok()?) as usize;
-    if payload_len > MAX_BINARY_BYTES {
+    if payload_len > max_binary_bytes() {
         return None;
     }
     let payload = take(&mut at, payload_len)?.to_vec();
@@ -194,6 +286,12 @@ pub fn set_root(sandbox: &Path) {
     WARM_CUR.store(0, Ordering::Relaxed);
     WARM_TOTAL.store(0, Ordering::Relaxed);
     BUILT.store(0, Ordering::Relaxed);
+}
+
+/// VRAM/driver-cache budget mode ([`super::settings` VramMode]): true =
+/// conservative (small caps, trims, serial prewarm).
+pub fn set_memory_mode(conservative: bool) {
+    CONSERVATIVE.store(conservative, Ordering::Relaxed);
 }
 
 #[cfg(target_os = "android")]
@@ -436,7 +534,7 @@ fn s_glDeleteProgram(env: &mut Environment, regs: &mut Regs) {
 }
 
 #[cfg(target_os = "android")]
-fn link_inputs(program: u32, driver_tag: &str) -> Option<u64> {
+fn link_inputs(program: u32, driver_tag: &str) -> Option<(u64, Vec<(u32, Vec<u8>)>, Vec<(u32, String)>)> {
     let mut s = session().lock().ok()?;
     let rec = s.programs.get(&program)?;
     let mut shaders = Vec::new();
@@ -446,7 +544,8 @@ fn link_inputs(program: u32, driver_tag: &str) -> Option<u64> {
     }
     let mut attribs = rec.attribs.clone();
     drop(s);
-    Some(cache_key(&mut shaders, &mut attribs, driver_tag))
+    let key = cache_key(&mut shaders, &mut attribs, driver_tag);
+    Some((key, shaders, attribs))
 }
 
 #[cfg(target_os = "android")]
@@ -457,13 +556,21 @@ fn s_glLinkProgram(env: &mut Environment, regs: &mut Regs) {
     };
     let program = regs.arg_int(0) as u32;
     let tag = driver_tag();
-    let key = if tag.is_empty() {
+    let inputs = if tag.is_empty() {
         None
     } else {
         link_inputs(program, &tag)
     };
+    let key = inputs.as_ref().map(|(k, _, _)| *k);
     let root = session().lock().ok().and_then(|s| s.root.clone());
     let api = prog_bin_api();
+    // Persist the link inputs so prewarm can rebuild this program even
+    // when its binary is stale (driver update) instead of recompiling it
+    // lazily mid-gameplay on the first launch after the update.
+    if let (Some((key, shaders, attribs)), Some(root)) = (&inputs, root.as_deref()) {
+        let src = encode_src(*key, shaders, attribs);
+        let _ = std::fs::write(root.join(format!("{key:016x}.src")), &src);
+    }
 
     // 1. Replay a cached binary into the guest's program.
     let mut linked = false;
@@ -512,7 +619,7 @@ fn s_glLinkProgram(env: &mut Environment, regs: &mut Regs) {
                 unsafe {
                     driver::glGetProgramiv(program, GL_PROGRAM_BINARY_LENGTH, &mut len);
                 }
-                if len > 0 && (len as usize) <= MAX_BINARY_BYTES {
+                if len > 0 && (len as usize) <= max_binary_bytes() {
                     let mut payload = vec![0u8; len as usize];
                     let mut format: u32 = 0;
                     let mut size = 0;
@@ -545,9 +652,17 @@ fn s_glLinkProgram(env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(0);
 }
 
-/// Validate every stored binary and warm the driver's pipelines. Runs
-/// once per session, with the GL context current, before the guest draws
-/// anything; the launch overlay shows `WARM_CUR/WARM_TOTAL` progress.
+/// Precompile EVERYTHING the game ever linked before gameplay starts:
+/// cached binaries are validated + loaded, and programs whose binary is
+/// stale or missing (driver update, trimmed cache) are fully compiled
+/// from their persisted `.src` records and re-stored. Runs once per
+/// session, with the GL context current, before the guest draws; the
+/// launch overlay shows `WARM_CUR/WARM_TOTAL` progress.
+///
+/// The per-program work is distributed over a worker thread per CPU core
+/// (each with its own shared EGL context); conservative memory mode keeps
+/// it single-threaded with a smaller peak. Any worker that cannot create
+/// a context simply exits and the remaining threads drain the queue.
 #[cfg(target_os = "android")]
 pub(crate) fn prewarm() {
     if WARM_STARTED.swap(true, Ordering::Relaxed) {
@@ -557,64 +672,304 @@ pub(crate) fn prewarm() {
     let Some(root) = root else {
         return;
     };
-    let Some(api) = prog_bin_api() else {
-        return;
-    };
     let Ok(rd) = std::fs::read_dir(&root) else {
         return;
     };
-    let mut files: Vec<PathBuf> = rd
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|x| x == "bin"))
-        .collect();
-    files.sort();
-    let total = files.len() as u32;
-    if total == 0 {
+    // Every cached program is one key: `.bin` = driver binary, `.src` =
+    // link inputs (kept for rebuilds). The union is the work list.
+    let mut keys: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
+    for entry in rd.flatten() {
+        let path = entry.path();
+        let ext = path.extension().and_then(|x| x.to_str()).unwrap_or("");
+        if ext != "bin" && ext != "src" {
+            continue;
+        }
+        if let Some(stem) = path.file_stem().and_then(|x| x.to_str()) {
+            if let Ok(key) = u64::from_str_radix(stem, 16) {
+                keys.insert(key);
+            }
+        }
+    }
+    if keys.is_empty() {
         return;
     }
-    PHASE.store(PHASE_WARMING, Ordering::Relaxed);
-    WARM_TOTAL.store(total, Ordering::Relaxed);
+    trim_cache(&root, cache_budget_bytes());
+    let api = prog_bin_api();
     let tag = driver_tag();
-    let mut ok = 0u32;
-    for path in &files {
-        let good = std::fs::read(path)
+    let keys: Vec<u64> = keys.into_iter().collect();
+    let total = keys.len() as u32;
+    // The precompile window shows only when real compile work exists
+    // (a stale/missing binary that must be rebuilt from sources). A fully
+    // precompiled cache validates quietly with no window, per spec.
+    let needs_build = keys.iter().any(|&k| {
+        !std::fs::read(root.join(format!("{k:016x}.bin")))
             .ok()
             .and_then(|b| decode_blob(&b))
-            .map(|(_key, stored_tag, format, payload)| {
-                if stored_tag != tag {
-                    return false;
-                }
-                // SAFETY: the context is current on this thread.
-                unsafe {
-                    let scratch = driver::glCreateProgram();
-                    if scratch == 0 {
-                        return false;
-                    }
-                    (api.program_binary)(
-                        scratch,
-                        format,
-                        payload.as_ptr().cast(),
-                        payload.len() as i32,
-                    );
-                    let mut status = 0;
-                    driver::glGetProgramiv(scratch, GL_LINK_STATUS, &mut status);
-                    driver::glDeleteProgram(scratch);
-                    status == 1
-                }
-            });
-        if good == Some(true) {
-            ok += 1;
-        } else {
-            // Stale or corrupt: drop it so the next link rebuilds it.
-            let _ = std::fs::remove_file(path);
+            .is_some_and(|(_key, stored_tag, _fmt, payload)| {
+                stored_tag == tag && payload.len() <= max_binary_bytes()
+            })
+    });
+    if needs_build {
+        PHASE.store(PHASE_WARMING, Ordering::Relaxed);
+    }
+    WARM_TOTAL.store(total, Ordering::Relaxed);
+    static PREWARM_OK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    PREWARM_OK.store(0, Ordering::Relaxed);
+    let ok = &PREWARM_OK;
+
+    // Shared work queue: every thread (main + workers) pops keys.
+    let queue: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<u64>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(keys.into_iter().collect()));
+    let root = std::sync::Arc::new(root);
+
+    let worker_count = if CONSERVATIVE.load(Ordering::Relaxed) {
+        0
+    } else {
+        std::thread::available_parallelism()
+            .map(|n| n.get().saturating_sub(1))
+            .unwrap_or(0)
+    };
+    let handles: Vec<std::thread::JoinHandle<()>> = if worker_count == 0 {
+        Vec::new()
+    } else {
+        let mut handles = Vec::new();
+        if let Some((display, config, share)) = crate::android_gles::main_egl() {
+            for _ in 0..worker_count {
+                let queue = std::sync::Arc::clone(&queue);
+                let root = std::sync::Arc::clone(&root);
+                let tag = tag.clone();
+                handles.push(
+                    std::thread::Builder::new()
+                        .name("i2d64-prewarm".into())
+                        .spawn(move || {
+                            let Some(gl) = crate::android_gles::new_worker_gl(display, config, share)
+                            else {
+                                return;
+                            };
+                            if !gl.make_current() {
+                                return;
+                            }
+                            drain_prewarm_queue(&queue, &root, api, &tag, ok);
+                            // gl drops here: unbind + destroy the worker context.
+                        })
+                        .unwrap_or_else(|_| std::thread::spawn(|| {})),
+                );
+            }
+        }
+        handles
+    };
+
+    // The calling thread already has the main context current.
+    drain_prewarm_queue(&queue, &root, api, &tag, ok);
+    for h in handles {
+        let _ = h.join();
+    }
+
+    PHASE.store(PHASE_WARMED, Ordering::Relaxed);
+    log_info!(
+        "shader cache: precompiled {}/{total} programs from {} on {} thread(s) (rebuild needed: {needs_build})",
+        ok.load(Ordering::Relaxed),
+        root.display(),
+        worker_count + 1,
+    );
+}
+
+/// Pop keys from the queue and precompile each one on this thread.
+#[cfg(target_os = "android")]
+fn drain_prewarm_queue(
+    queue: &std::sync::Mutex<std::collections::VecDeque<u64>>,
+    root: &std::path::Path,
+    api: Option<&'static ProgBinApi>,
+    tag: &str,
+    ok: &std::sync::atomic::AtomicU32,
+) {
+    loop {
+        let key = queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop_front();
+        let Some(key) = key else {
+            return;
+        };
+        if prewarm_key(root, key, api, tag) {
+            ok.fetch_add(1, Ordering::Relaxed);
         }
         WARM_CUR.fetch_add(1, Ordering::Relaxed);
     }
-    PHASE.store(PHASE_WARMED, Ordering::Relaxed);
+}
+
+/// Precompile one cached program: replay the stored binary when it is
+/// current, otherwise fully compile + link + re-store from the persisted
+/// `.src` record.
+#[cfg(target_os = "android")]
+fn prewarm_key(root: &std::path::Path, key: u64, api: Option<&'static ProgBinApi>, tag: &str) -> bool {
+    let bin_path = root.join(format!("{key:016x}.bin"));
+    // 1. Current binary: load + validate it (warms the driver's pipelines).
+    if let (Some(api), Ok(bytes)) = (api, std::fs::read(&bin_path)) {
+        if let Some((_key, stored_tag, format, payload)) = decode_blob(&bytes) {
+            if stored_tag == tag && payload.len() <= max_binary_bytes() {
+                // SAFETY: the context is current on this thread.
+                let good = unsafe {
+                    let scratch = driver::glCreateProgram();
+                    if scratch == 0 {
+                        false
+                    } else {
+                        (api.program_binary)(
+                            scratch,
+                            format,
+                            payload.as_ptr().cast(),
+                            payload.len() as i32,
+                        );
+                        let mut status = 0;
+                        driver::glGetProgramiv(scratch, GL_LINK_STATUS, &mut status);
+                        driver::glDeleteProgram(scratch);
+                        status == 1
+                    }
+                };
+                if good {
+                    return true;
+                }
+            }
+        }
+    }
+    // 2. Stale or missing: full precompile from the persisted sources.
+    let src_path = root.join(format!("{key:016x}.src"));
+    let Some((_key, shaders, attribs)) = std::fs::read(&src_path).ok().and_then(|b| decode_src(&b))
+    else {
+        // Nothing to rebuild from: drop the stale binary.
+        let _ = std::fs::remove_file(&bin_path);
+        return false;
+    };
+    // SAFETY: the context is current on this thread.
+    let linked = unsafe {
+        let prog = driver::glCreateProgram();
+        if prog == 0 {
+            false
+        } else {
+            let mut shader_ids = Vec::new();
+            for (ty, source) in &shaders {
+                let sh = driver::glCreateShader(*ty);
+                if sh == 0 {
+                    continue;
+                }
+                let ptr = source.as_ptr();
+                let len = source.len() as i32;
+                driver::glShaderSource(sh, 1, &ptr, &len);
+                driver::glCompileShader(sh);
+                driver::glAttachShader(prog, sh);
+                shader_ids.push(sh);
+            }
+            for (idx, name) in &attribs {
+                let mut c_name = name.as_bytes().to_vec();
+                c_name.push(0);
+                driver::glBindAttribLocation(prog, *idx, c_name.as_ptr());
+            }
+            driver::glLinkProgram(prog);
+            let mut status = 0;
+            driver::glGetProgramiv(prog, GL_LINK_STATUS, &mut status);
+            if status == 1 {
+                if let Some(api) = api {
+                    store_binary(api, prog, key, tag, root);
+                }
+            }
+            for sh in &shader_ids {
+                driver::glDeleteShader(*sh);
+            }
+            driver::glDeleteProgram(prog);
+            status == 1
+        }
+    };
+    if !linked {
+        let _ = std::fs::remove_file(&bin_path);
+    }
+    linked
+}
+
+/// Store the program's driver binary under its cache key.
+#[cfg(target_os = "android")]
+fn store_binary(api: &'static ProgBinApi, program: u32, key: u64, tag: &str, root: &std::path::Path) {
+    let mut len = 0;
+    // SAFETY: the context is current on this thread.
+    unsafe {
+        driver::glGetProgramiv(program, GL_PROGRAM_BINARY_LENGTH, &mut len);
+    }
+    if len <= 0 || (len as usize) > max_binary_bytes() {
+        return;
+    }
+    let mut payload = vec![0u8; len as usize];
+    let mut format: u32 = 0;
+    let mut size = 0;
+    // SAFETY: the context is current; the buffer is exactly the reported length.
+    unsafe {
+        (api.get_program_binary)(
+            program,
+            len,
+            &mut size,
+            &mut format,
+            payload.as_mut_ptr().cast(),
+        );
+    }
+    payload.truncate(size.max(0) as usize);
+    if payload.is_empty() {
+        return;
+    }
+    let blob = encode_blob(key, tag, format, &payload);
+    let _ = std::fs::write(root.join(format!("{key:016x}.bin")), &blob);
+}
+
+/// Trim the cache directory to the byte budget, deleting the oldest
+/// entries first (both halves of each program record).
+#[cfg(target_os = "android")]
+fn trim_cache(root: &std::path::Path, budget: u64) {
+    let Ok(rd) = std::fs::read_dir(root) else {
+        return;
+    };
+    let mut entries: Vec<(std::time::SystemTime, u64, std::path::PathBuf)> = Vec::new();
+    let mut total = 0u64;
+    for entry in rd.flatten() {
+        let path = entry.path();
+        let ext = path.extension().and_then(|x| x.to_str()).unwrap_or("");
+        if ext != "bin" && ext != "src" {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+        let size = meta.len();
+        total += size;
+        if let Some(stem) = path.file_stem().and_then(|x| x.to_str()) {
+            if let Ok(key) = u64::from_str_radix(stem, 16) {
+                entries.push((mtime, key, path.clone()));
+            }
+        }
+    }
+    if total <= budget {
+        return;
+    }
+    entries.sort();
+    let mut trimmed = 0u64;
+    let mut removed = std::collections::BTreeSet::new();
+    for (mtime, key, path) in entries {
+        if total - trimmed <= budget {
+            break;
+        }
+        if removed.insert(key) {
+            if let Ok(meta) = std::fs::metadata(&path) {
+                trimmed += meta.len();
+            }
+            let _ = std::fs::remove_file(&path);
+        }
+        let _ = mtime;
+    }
+    // Remove the other half of each removed record.
+    for key in &removed {
+        let _ = std::fs::remove_file(root.join(format!("{key:016x}.bin")));
+        let _ = std::fs::remove_file(root.join(format!("{key:016x}.src")));
+    }
     log_info!(
-        "shader cache: prewarmed {ok}/{total} programs from {}",
-        root.display()
+        "shader cache: trimmed {trimmed} bytes to the {budget}-byte budget ({} programs dropped)",
+        removed.len()
     );
 }
 
@@ -643,6 +998,29 @@ pub(super) fn register(tables: &mut [(&'static str, HostFn)]) {
 #[cfg(test)]
 mod shader_cache_tests {
     use super::*;
+
+    #[test]
+    fn src_record_round_trips() {
+        let shaders = vec![
+            (0x8b31, b"void main(){}".to_vec()),
+            (0x8b30, b"precision mediump float;".to_vec()),
+        ];
+        let attribs = vec![(0, "position".to_string()), (1, "uv".to_string())];
+        let blob = encode_src(0xdead_beef, &shaders, &attribs);
+        let (key, out_shaders, out_attribs) = decode_src(&blob).expect("src decodes");
+        assert_eq!(key, 0xdead_beef);
+        assert_eq!(out_shaders, shaders);
+        assert_eq!(out_attribs, attribs);
+    }
+
+    #[test]
+    fn src_record_rejects_garbage() {
+        assert!(decode_src(&[]).is_none());
+        assert!(decode_src(b"nope").is_none());
+        let mut blob = encode_src(7, &[(1, b"x".to_vec())], &[]);
+        blob.truncate(blob.len() - 1);
+        assert!(decode_src(&blob).is_none());
+    }
 
     #[test]
     fn key_is_order_insensitive_and_content_sensitive() {
