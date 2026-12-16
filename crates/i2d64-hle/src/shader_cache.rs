@@ -659,9 +659,11 @@ fn s_glLinkProgram(env: &mut Environment, regs: &mut Regs) {
 /// session, with the GL context current, before the guest draws; the
 /// launch overlay shows `WARM_CUR/WARM_TOTAL` progress.
 ///
-/// Serial on the calling (main) thread: worker GL contexts in parallel
-/// were tried and reverted - off-thread driver work cost frame time and
-/// destabilized gameplay. Conservative memory mode skips prewarm.
+/// The per-program work is distributed over one worker thread per CPU
+/// core (each with its own shared EGL context); conservative memory
+/// mode keeps it single-threaded. The workers join before prewarm
+/// returns - they never run during gameplay. Any worker that cannot
+/// create a context simply exits and the rest drain the queue.
 #[cfg(target_os = "android")]
 pub(crate) fn prewarm() {
     if WARM_STARTED.swap(true, Ordering::Relaxed) {
@@ -712,19 +714,89 @@ pub(crate) fn prewarm() {
         PHASE.store(PHASE_WARMING, Ordering::Relaxed);
     }
     WARM_TOTAL.store(total, Ordering::Relaxed);
-    let mut ok = 0u32;
-    for key in &keys {
-        if prewarm_key(&root, *key, api, &tag) {
-            ok += 1;
+    static PREWARM_OK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    PREWARM_OK.store(0, Ordering::Relaxed);
+    let ok = &PREWARM_OK;
+
+    // Shared work queue: every thread (main + workers) pops keys.
+    let queue: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<u64>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(keys.into_iter().collect()));
+    let root = std::sync::Arc::new(root);
+
+    let worker_count = if CONSERVATIVE.load(Ordering::Relaxed) {
+        0
+    } else {
+        std::thread::available_parallelism()
+            .map(|n| n.get().saturating_sub(1))
+            .unwrap_or(0)
+    };
+    let handles: Vec<std::thread::JoinHandle<()>> = if worker_count == 0 {
+        Vec::new()
+    } else {
+        let mut handles = Vec::new();
+        if let Some((display, config, share)) = crate::android_gles::main_egl() {
+            for _ in 0..worker_count {
+                let queue = std::sync::Arc::clone(&queue);
+                let root = std::sync::Arc::clone(&root);
+                let tag = tag.clone();
+                handles.push(
+                    std::thread::Builder::new()
+                        .name("i2d64-prewarm".into())
+                        .spawn(move || {
+                            let Some(gl) = crate::android_gles::new_worker_gl(display, config, share)
+                            else {
+                                return;
+                            };
+                            if !gl.make_current() {
+                                return;
+                            }
+                            drain_prewarm_queue(&queue, &root, api, &tag, ok);
+                            // gl drops here: unbind + destroy the worker context.
+                        })
+                        .unwrap_or_else(|_| std::thread::spawn(|| {})),
+                );
+            }
         }
-        WARM_CUR.fetch_add(1, Ordering::Relaxed);
+        handles
+    };
+
+    // The calling thread already has the main context current.
+    drain_prewarm_queue(&queue, &root, api, &tag, ok);
+    for h in handles {
+        let _ = h.join();
     }
 
     PHASE.store(PHASE_WARMED, Ordering::Relaxed);
     log_info!(
-        "shader cache: precompiled {ok}/{total} programs from {} (rebuild needed: {needs_build})",
+        "shader cache: precompiled {}/{total} programs from {} on {} thread(s) (rebuild needed: {needs_build})",
+        ok.load(Ordering::Relaxed),
         root.display(),
+        worker_count + 1,
     );
+}
+
+/// Pop keys from the queue and precompile each one on this thread.
+#[cfg(target_os = "android")]
+fn drain_prewarm_queue(
+    queue: &std::sync::Mutex<std::collections::VecDeque<u64>>,
+    root: &std::path::Path,
+    api: Option<&'static ProgBinApi>,
+    tag: &str,
+    ok: &std::sync::atomic::AtomicU32,
+) {
+    loop {
+        let key = queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop_front();
+        let Some(key) = key else {
+            return;
+        };
+        if prewarm_key(root, key, api, tag) {
+            ok.fetch_add(1, Ordering::Relaxed);
+        }
+        WARM_CUR.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 /// Precompile one cached program: replay the stored binary when it is

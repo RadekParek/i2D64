@@ -1542,6 +1542,93 @@ pub fn bare_table() -> Vec<(&'static str, i2d64_core::dyld::BareFn, i2d64_core::
     ] {
         t.push((name, ok_bare, ok_locked));
     }
+    // C++ runtime hot paths: std::string family, shared_ptr refcounts,
+    // operator new/delete - pure guest-memory work at game rates.
+    t.push(("_ZNSt3__119__shared_weak_count12__add_sharedEv", b_cpp_add_shared as BareFn, s_cpp_add_shared as i2d64_core::abi::HostFn));
+    t.push(("_ZNSt3__119__shared_weak_count10__add_weakEv", b_cpp_add_weak as BareFn, s_cpp_add_weak as i2d64_core::abi::HostFn));
+    t.push(("_ZdlPvSt11align_val_t", b_cpp_delete as BareFn, s_cpp_delete as i2d64_core::abi::HostFn));
+    t.push(("_ZdaPvSt11align_val_t", b_cpp_delete as BareFn, s_cpp_delete as i2d64_core::abi::HostFn));
+    t.push(("_ZdlPvmSt11align_val_t", b_cpp_delete as BareFn, s_cpp_delete as i2d64_core::abi::HostFn));
+    t.push(("_ZdaPvmSt11align_val_t", b_cpp_delete as BareFn, s_cpp_delete as i2d64_core::abi::HostFn));
+    t.push(("_ZdlPvSt11align_val_tRKSt9nothrow_t", b_cpp_delete as BareFn, s_cpp_delete as i2d64_core::abi::HostFn));
+    t.push(("_ZdaPvSt11align_val_tRKSt9nothrow_t", b_cpp_delete as BareFn, s_cpp_delete as i2d64_core::abi::HostFn));
+    t.push(("_ZdlPv", b_cpp_delete as BareFn, s_cpp_delete as i2d64_core::abi::HostFn));
+    t.push(("_ZdaPv", b_cpp_delete as BareFn, s_cpp_delete as i2d64_core::abi::HostFn));
+    t.push(("_ZdlPvRKSt9nothrow_t", b_cpp_delete as BareFn, s_cpp_delete as i2d64_core::abi::HostFn));
+    t.push(("_ZdaPvRKSt9nothrow_t", b_cpp_delete as BareFn, s_cpp_delete as i2d64_core::abi::HostFn));
+    t.push(("_ZdlPvm", b_cpp_delete as BareFn, s_cpp_delete as i2d64_core::abi::HostFn));
+    t.push(("_ZdaPvm", b_cpp_delete as BareFn, s_cpp_delete as i2d64_core::abi::HostFn));
+    t.push(("_ZNSt3__119__shared_weak_count4lockEv", b_cpp_lock_weak as BareFn, s_cpp_lock_weak as i2d64_core::abi::HostFn));
+    t.push(("_Znwm", b_cpp_new as BareFn, s_cpp_new as i2d64_core::abi::HostFn));
+    t.push(("_Znam", b_cpp_new as BareFn, s_cpp_new as i2d64_core::abi::HostFn));
+    t.push(("_ZnwmRKSt9nothrow_t", b_cpp_new as BareFn, s_cpp_new as i2d64_core::abi::HostFn));
+    t.push(("_ZnamRKSt9nothrow_t", b_cpp_new as BareFn, s_cpp_new as i2d64_core::abi::HostFn));
+    t.push(("_ZnwmSt11align_val_tRKSt9nothrow_t", b_cpp_new_aligned_nothrow as BareFn, s_cpp_new_aligned_nothrow as i2d64_core::abi::HostFn));
+    t.push(("_ZnamSt11align_val_tRKSt9nothrow_t", b_cpp_new_aligned_nothrow as BareFn, s_cpp_new_aligned_nothrow as i2d64_core::abi::HostFn));
+    t.push(("_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6appendEmc", b_libcpp_string_append_mc as BareFn, s_libcpp_string_append_mc as i2d64_core::abi::HostFn));
+    t.push(("_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6appendEPKc", b_libcpp_string_append_pkc as BareFn, s_libcpp_string_append_pkc as i2d64_core::abi::HostFn));
+    t.push(("_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6appendEPKcm", b_libcpp_string_append_pkcm as BareFn, s_libcpp_string_append_pkcm as i2d64_core::abi::HostFn));
+    t.push(("_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6appendERKS5_", b_libcpp_string_append_str as BareFn, s_libcpp_string_append_str as i2d64_core::abi::HostFn));
+    t.push(("_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6appendERKS5_mm", b_libcpp_string_append_substr as BareFn, s_libcpp_string_append_substr as i2d64_core::abi::HostFn));
+    t.push(("_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEaSEc", b_libcpp_string_assign_c as BareFn, s_libcpp_string_assign_c as i2d64_core::abi::HostFn));
+    t.push(("_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6assignEmc", b_libcpp_string_assign_mc as BareFn, s_libcpp_string_assign_mc as i2d64_core::abi::HostFn));
+    t.push(("_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEaSEPKc", b_libcpp_string_assign_pkc as BareFn, s_libcpp_string_assign_pkc as i2d64_core::abi::HostFn));
+    t.push(("_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6assignEPKc", b_libcpp_string_assign_pkc as BareFn, s_libcpp_string_assign_pkc as i2d64_core::abi::HostFn));
+    t.push(("_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6assignEPKcm", b_libcpp_string_assign_pkcm as BareFn, s_libcpp_string_assign_pkcm as i2d64_core::abi::HostFn));
+    t.push(("_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6assignERKS5_mm", b_libcpp_string_assign_substr as BareFn, s_libcpp_string_assign_substr as i2d64_core::abi::HostFn));
+    t.push(("_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE2atEm", b_libcpp_string_at as BareFn, s_libcpp_string_at as i2d64_core::abi::HostFn));
+    t.push(("_ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE2atEm", b_libcpp_string_at as BareFn, s_libcpp_string_at as i2d64_core::abi::HostFn));
+    t.push(("_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE5clearEv", b_libcpp_string_clear as BareFn, s_libcpp_string_clear as i2d64_core::abi::HostFn));
+    t.push(("_ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE7compareEmmPKc", b_libcpp_string_compare_mm_pkc as BareFn, s_libcpp_string_compare_mm_pkc as i2d64_core::abi::HostFn));
+    t.push(("_ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE7compareEmmPKcm", b_libcpp_string_compare_mm_pkcm as BareFn, s_libcpp_string_compare_mm_pkcm as i2d64_core::abi::HostFn));
+    t.push(("_ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE7compareEPKc", b_libcpp_string_compare_pkc as BareFn, s_libcpp_string_compare_pkc as i2d64_core::abi::HostFn));
+    t.push(("_ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE7compareERKS5_", b_libcpp_string_compare_str as BareFn, s_libcpp_string_compare_str as i2d64_core::abi::HostFn));
+    t.push(("_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEaSERKS5_", b_libcpp_string_copy as BareFn, s_libcpp_string_copy as i2d64_core::abi::HostFn));
+    t.push(("_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEaSEOS5_", b_libcpp_string_copy as BareFn, s_libcpp_string_copy as i2d64_core::abi::HostFn));
+    t.push(("_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6assignERKS5_", b_libcpp_string_copy as BareFn, s_libcpp_string_copy as i2d64_core::abi::HostFn));
+    t.push(("_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEC1ERKS5_", b_libcpp_string_copy_ctor as BareFn, s_libcpp_string_copy_ctor as i2d64_core::abi::HostFn));
+    t.push(("_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEC2ERKS5_", b_libcpp_string_copy_ctor as BareFn, s_libcpp_string_copy_ctor as i2d64_core::abi::HostFn));
+    t.push(("_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEC1EOS5_", b_libcpp_string_copy_ctor as BareFn, s_libcpp_string_copy_ctor as i2d64_core::abi::HostFn));
+    t.push(("_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEC2EOS5_", b_libcpp_string_copy_ctor as BareFn, s_libcpp_string_copy_ctor as i2d64_core::abi::HostFn));
+    t.push(("_ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE4copyEPcmm", b_libcpp_string_copy_out as BareFn, s_libcpp_string_copy_out as i2d64_core::abi::HostFn));
+    t.push(("_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEC1EPKc", b_libcpp_string_ctor_pkc as BareFn, s_libcpp_string_ctor_pkc as i2d64_core::abi::HostFn));
+    t.push(("_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEC2EPKc", b_libcpp_string_ctor_pkc as BareFn, s_libcpp_string_ctor_pkc as i2d64_core::abi::HostFn));
+    t.push(("_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEC1Ev", b_libcpp_string_dtor as BareFn, s_libcpp_string_dtor as i2d64_core::abi::HostFn));
+    t.push(("_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEC2Ev", b_libcpp_string_dtor as BareFn, s_libcpp_string_dtor as i2d64_core::abi::HostFn));
+    t.push(("_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEED1Ev", b_libcpp_string_dtor as BareFn, s_libcpp_string_dtor as i2d64_core::abi::HostFn));
+    t.push(("_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEED2Ev", b_libcpp_string_dtor as BareFn, s_libcpp_string_dtor as i2d64_core::abi::HostFn));
+    t.push(("_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE5eraseEmm", b_libcpp_string_erase_mm as BareFn, s_libcpp_string_erase_mm as i2d64_core::abi::HostFn));
+    t.push(("_ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE4findEcm", b_libcpp_string_find_c_m as BareFn, s_libcpp_string_find_c_m as i2d64_core::abi::HostFn));
+    t.push(("_ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE17find_first_not_ofEPKcmm", b_libcpp_string_find_first_not_of_pkc_mm as BareFn, s_libcpp_string_find_first_not_of_pkc_mm as i2d64_core::abi::HostFn));
+    t.push(("_ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE13find_first_ofEPKcmm", b_libcpp_string_find_first_of_pkc_mm as BareFn, s_libcpp_string_find_first_of_pkc_mm as i2d64_core::abi::HostFn));
+    t.push(("_ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE16find_last_not_ofEPKcmm", b_libcpp_string_find_last_not_of_pkc_mm as BareFn, s_libcpp_string_find_last_not_of_pkc_mm as i2d64_core::abi::HostFn));
+    t.push(("_ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE12find_last_ofEPKcmm", b_libcpp_string_find_last_of_pkc_mm as BareFn, s_libcpp_string_find_last_of_pkc_mm as i2d64_core::abi::HostFn));
+    t.push(("_ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE4findEPKcmm", b_libcpp_string_find_pkc_mm as BareFn, s_libcpp_string_find_pkc_mm as i2d64_core::abi::HostFn));
+    t.push(("_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6__initEmc", b_libcpp_string_init_mc as BareFn, s_libcpp_string_init_mc as i2d64_core::abi::HostFn));
+    t.push(("_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEC1Emc", b_libcpp_string_init_mc as BareFn, s_libcpp_string_init_mc as i2d64_core::abi::HostFn));
+    t.push(("_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEC2Emc", b_libcpp_string_init_mc as BareFn, s_libcpp_string_init_mc as i2d64_core::abi::HostFn));
+    t.push(("_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6__initEPKcm", b_libcpp_string_init_pkcm as BareFn, s_libcpp_string_init_pkcm as i2d64_core::abi::HostFn));
+    t.push(("_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEC1EPKcm", b_libcpp_string_init_pkcm as BareFn, s_libcpp_string_init_pkcm as i2d64_core::abi::HostFn));
+    t.push(("_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEC2EPKcm", b_libcpp_string_init_pkcm as BareFn, s_libcpp_string_init_pkcm as i2d64_core::abi::HostFn));
+    t.push(("_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6__initEPKcmm", b_libcpp_string_init_pkcmm as BareFn, s_libcpp_string_init_pkcmm as i2d64_core::abi::HostFn));
+    t.push(("_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6insertEmmc", b_libcpp_string_insert_mmc as BareFn, s_libcpp_string_insert_mmc as i2d64_core::abi::HostFn));
+    t.push(("_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6insertEmPKc", b_libcpp_string_insert_mpkc as BareFn, s_libcpp_string_insert_mpkc as i2d64_core::abi::HostFn));
+    t.push(("_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6insertEmPKcm", b_libcpp_string_insert_mpkcm as BareFn, s_libcpp_string_insert_mpkcm as i2d64_core::abi::HostFn));
+    t.push(("_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6insertEmRKS5_", b_libcpp_string_insert_mstr as BareFn, s_libcpp_string_insert_mstr as i2d64_core::abi::HostFn));
+    t.push(("_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE8pop_backEv", b_libcpp_string_pop_back as BareFn, s_libcpp_string_pop_back as i2d64_core::abi::HostFn));
+    t.push(("_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE9push_backEc", b_libcpp_string_push_back as BareFn, s_libcpp_string_push_back as i2d64_core::abi::HostFn));
+    t.push(("_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE7replaceEmmmc", b_libcpp_string_replace_mm_mc as BareFn, s_libcpp_string_replace_mm_mc as i2d64_core::abi::HostFn));
+    t.push(("_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE7replaceEmmPKc", b_libcpp_string_replace_mm_pkc as BareFn, s_libcpp_string_replace_mm_pkc as i2d64_core::abi::HostFn));
+    t.push(("_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE7replaceEmmPKcm", b_libcpp_string_replace_mm_pkcm as BareFn, s_libcpp_string_replace_mm_pkcm as i2d64_core::abi::HostFn));
+    t.push(("_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE7replaceEmmRKS5_", b_libcpp_string_replace_mm_str as BareFn, s_libcpp_string_replace_mm_str as i2d64_core::abi::HostFn));
+    t.push(("_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE7reserveEm", b_libcpp_string_reserve as BareFn, s_libcpp_string_reserve as i2d64_core::abi::HostFn));
+    t.push(("_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6resizeEmc", b_libcpp_string_resize as BareFn, s_libcpp_string_resize as i2d64_core::abi::HostFn));
+    t.push(("_ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE5rfindEcm", b_libcpp_string_rfind_c_m as BareFn, s_libcpp_string_rfind_c_m as i2d64_core::abi::HostFn));
+    t.push(("_ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE5rfindEPKcmm", b_libcpp_string_rfind_pkc_mm as BareFn, s_libcpp_string_rfind_pkc_mm as i2d64_core::abi::HostFn));
+    t.push(("_ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6substrEmm", b_libcpp_string_substr as BareFn, s_libcpp_string_substr as i2d64_core::abi::HostFn));
+    t.push(("_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEC1ERKS5_mmRKS4_", b_libcpp_string_substr_ctor as BareFn, s_libcpp_string_substr_ctor as i2d64_core::abi::HostFn));
+    t.push(("_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEC2ERKS5_mmRKS4_", b_libcpp_string_substr_ctor as BareFn, s_libcpp_string_substr_ctor as i2d64_core::abi::HostFn));
+    t.push(("_ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6substrEm", b_libcpp_string_substr_m as BareFn, s_libcpp_string_substr_m as i2d64_core::abi::HostFn));
     t
 }
 
@@ -2174,16 +2261,24 @@ fn libcpp_sort<T: Ord>(env: &mut Environment, regs: &mut Regs) {
     values.sort_unstable();
 }
 
-pub fn s_cpp_new(_env: &mut Environment, regs: &mut Regs) {
+fn b_cpp_new(regs: &mut Regs) {
     let size = regs.arg_int(0).max(16);
     let ptr = guest_malloc(size).to_bits();
     regs.set_ret_int(ptr);
 }
 
-fn s_cpp_new_aligned_nothrow(_env: &mut Environment, regs: &mut Regs) {
+pub fn s_cpp_new(_env: &mut Environment, regs: &mut Regs) {
+    b_cpp_new(regs);
+}
+
+fn b_cpp_new_aligned_nothrow(regs: &mut Regs) {
     let alignment = regs.x[1];
     let size = regs.x[0].max(1);
     regs.set_ret_int(guest_aligned_alloc(alignment, size).to_bits());
+}
+
+fn s_cpp_new_aligned_nothrow(_env: &mut Environment, regs: &mut Regs) {
+    b_cpp_new_aligned_nothrow(regs);
 }
 
 fn s_cpp_new_aligned(env: &mut Environment, regs: &mut Regs) {
@@ -2196,12 +2291,16 @@ fn s_cpp_new_aligned(env: &mut Environment, regs: &mut Regs) {
     }
 }
 
-pub fn s_cpp_delete(_env: &mut Environment, regs: &mut Regs) {
+fn b_cpp_delete(regs: &mut Regs) {
     let ptr = regs.arg_int(0);
     if ptr != 0 {
         guest_free(i2d64_core::mem::MutVoidPtr::from_bits(ptr));
     }
     regs.set_ret_int(0);
+}
+
+pub fn s_cpp_delete(_env: &mut Environment, regs: &mut Regs) {
+    b_cpp_delete(regs);
 }
 
 #[repr(C)]
@@ -2211,17 +2310,25 @@ struct SharedControlBlock {
     weak_owners: AtomicI64,
 }
 
-fn s_cpp_add_shared(_env: &mut Environment, regs: &mut Regs) {
+fn b_cpp_add_shared(regs: &mut Regs) {
     let block = unsafe { &*(regs.x[0] as *const SharedControlBlock) };
     block.strong_owners.fetch_add(1, Ordering::Relaxed);
 }
 
-fn s_cpp_add_weak(_env: &mut Environment, regs: &mut Regs) {
+fn s_cpp_add_shared(_env: &mut Environment, regs: &mut Regs) {
+    b_cpp_add_shared(regs);
+}
+
+fn b_cpp_add_weak(regs: &mut Regs) {
     let block = unsafe { &*(regs.x[0] as *const SharedControlBlock) };
     block.weak_owners.fetch_add(1, Ordering::Relaxed);
 }
 
-fn s_cpp_lock_weak(_env: &mut Environment, regs: &mut Regs) {
+fn s_cpp_add_weak(_env: &mut Environment, regs: &mut Regs) {
+    b_cpp_add_weak(regs);
+}
+
+fn b_cpp_lock_weak(regs: &mut Regs) {
     let this = regs.x[0];
     let block = unsafe { &*(this as *const SharedControlBlock) };
     let result = block
@@ -2234,6 +2341,10 @@ fn s_cpp_lock_weak(_env: &mut Environment, regs: &mut Regs) {
             }
         });
     regs.set_ret_int(if result.is_ok() { this } else { 0 });
+}
+
+fn s_cpp_lock_weak(_env: &mut Environment, regs: &mut Regs) {
+    b_cpp_lock_weak(regs);
 }
 
 fn call_shared_destructor(env: &mut Environment, regs: &Regs, slot: u64) {
@@ -2846,7 +2957,7 @@ fn s_libcpp_string_grow_by(env: &mut Environment, regs: &mut Regs) {
 }
 
 /// `std::__1::basic_string<char>::__init(char const*, unsigned long)`
-pub fn s_libcpp_string_init_pkcm(_env: &mut Environment, regs: &mut Regs) {
+fn b_libcpp_string_init_pkcm(regs: &mut Regs) {
     let this = regs.arg_int(0);
     let s_ptr = regs.arg_int(1);
     let sz = (regs.arg_int(2) as usize).min(16 * 1024 * 1024);
@@ -2859,8 +2970,12 @@ pub fn s_libcpp_string_init_pkcm(_env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(this);
 }
 
+pub fn s_libcpp_string_init_pkcm(_env: &mut Environment, regs: &mut Regs) {
+    b_libcpp_string_init_pkcm(regs);
+}
+
 /// `std::__1::basic_string<char>::__init(char const*, unsigned long, unsigned long)`
-pub fn s_libcpp_string_init_pkcmm(_env: &mut Environment, regs: &mut Regs) {
+fn b_libcpp_string_init_pkcmm(regs: &mut Regs) {
     let this = regs.arg_int(0);
     let s_ptr = regs.arg_int(1);
     let sz = (regs.arg_int(2) as usize).min(16 * 1024 * 1024);
@@ -2874,8 +2989,12 @@ pub fn s_libcpp_string_init_pkcmm(_env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(this);
 }
 
+pub fn s_libcpp_string_init_pkcmm(_env: &mut Environment, regs: &mut Regs) {
+    b_libcpp_string_init_pkcmm(regs);
+}
+
 /// `std::__1::basic_string<char>::__init(unsigned long, char)`
-pub fn s_libcpp_string_init_mc(_env: &mut Environment, regs: &mut Regs) {
+fn b_libcpp_string_init_mc(regs: &mut Regs) {
     let this = regs.arg_int(0);
     let n = (regs.arg_int(1) as usize).min(16 * 1024 * 1024);
     let ch = (regs.arg_int(2) & 0xff) as u8;
@@ -2884,7 +3003,11 @@ pub fn s_libcpp_string_init_mc(_env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(this);
 }
 
-pub fn s_libcpp_string_assign_mc(_env: &mut Environment, regs: &mut Regs) {
+pub fn s_libcpp_string_init_mc(_env: &mut Environment, regs: &mut Regs) {
+    b_libcpp_string_init_mc(regs);
+}
+
+fn b_libcpp_string_assign_mc(regs: &mut Regs) {
     let this = regs.arg_int(0);
     let n = (regs.arg_int(1) as usize).min(16 * 1024 * 1024);
     let ch = (regs.arg_int(2) & 0xff) as u8;
@@ -2893,15 +3016,23 @@ pub fn s_libcpp_string_assign_mc(_env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(this);
 }
 
+pub fn s_libcpp_string_assign_mc(_env: &mut Environment, regs: &mut Regs) {
+    b_libcpp_string_assign_mc(regs);
+}
+
 /// `std::__1::basic_string<char>::basic_string(basic_string const&)`
-fn s_libcpp_string_copy_ctor(_env: &mut Environment, regs: &mut Regs) {
+fn b_libcpp_string_copy_ctor(regs: &mut Regs) {
     let this = regs.arg_int(0);
     unsafe { libcpp_string_copy_struct(this, regs.arg_int(1)) };
     regs.set_ret_int(this);
 }
 
+fn s_libcpp_string_copy_ctor(_env: &mut Environment, regs: &mut Regs) {
+    b_libcpp_string_copy_ctor(regs);
+}
+
 /// `std::__1::basic_string<char>::operator=(basic_string const&)`
-pub fn s_libcpp_string_copy(_env: &mut Environment, regs: &mut Regs) {
+fn b_libcpp_string_copy(regs: &mut Regs) {
     let this = regs.arg_int(0);
     let other = regs.arg_int(1);
     if this != other && this >= 0x10000 && other >= 0x10000 {
@@ -2926,8 +3057,12 @@ pub fn s_libcpp_string_copy(_env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(this);
 }
 
+pub fn s_libcpp_string_copy(_env: &mut Environment, regs: &mut Regs) {
+    b_libcpp_string_copy(regs);
+}
+
 /// `std::__1::basic_string<char>::basic_string(basic_string const&, unsigned long, unsigned long, allocator const&)`
-pub fn s_libcpp_string_substr_ctor(_env: &mut Environment, regs: &mut Regs) {
+fn b_libcpp_string_substr_ctor(regs: &mut Regs) {
     let this = regs.arg_int(0);
     let other = regs.arg_int(1);
     let pos = regs.arg_int(2) as usize;
@@ -2943,8 +3078,12 @@ pub fn s_libcpp_string_substr_ctor(_env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(this);
 }
 
+pub fn s_libcpp_string_substr_ctor(_env: &mut Environment, regs: &mut Regs) {
+    b_libcpp_string_substr_ctor(regs);
+}
+
 /// `std::__1::basic_string<char>::~basic_string()`
-pub fn s_libcpp_string_dtor(_env: &mut Environment, regs: &mut Regs) {
+fn b_libcpp_string_dtor(regs: &mut Regs) {
     let this = regs.arg_int(0);
     if this >= 0x10000 {
         unsafe { crate::guest_zero(this, 24) };
@@ -2952,8 +3091,12 @@ pub fn s_libcpp_string_dtor(_env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(this);
 }
 
+pub fn s_libcpp_string_dtor(_env: &mut Environment, regs: &mut Regs) {
+    b_libcpp_string_dtor(regs);
+}
+
 /// `std::__1::basic_string<char>::assign(char const*)`
-pub fn s_libcpp_string_assign_pkc(_env: &mut Environment, regs: &mut Regs) {
+fn b_libcpp_string_assign_pkc(regs: &mut Regs) {
     let this = regs.arg_int(0);
     let s_ptr = regs.arg_int(1);
     let s = unsafe { guest_cstr_view(s_ptr) };
@@ -2961,7 +3104,11 @@ pub fn s_libcpp_string_assign_pkc(_env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(this);
 }
 
-pub fn s_libcpp_string_ctor_pkc(_env: &mut Environment, regs: &mut Regs) {
+pub fn s_libcpp_string_assign_pkc(_env: &mut Environment, regs: &mut Regs) {
+    b_libcpp_string_assign_pkc(regs);
+}
+
+fn b_libcpp_string_ctor_pkc(regs: &mut Regs) {
     let this = regs.arg_int(0);
     let s_ptr = regs.arg_int(1);
     let s = unsafe { guest_cstr_view(s_ptr) };
@@ -2969,8 +3116,12 @@ pub fn s_libcpp_string_ctor_pkc(_env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(this);
 }
 
+pub fn s_libcpp_string_ctor_pkc(_env: &mut Environment, regs: &mut Regs) {
+    b_libcpp_string_ctor_pkc(regs);
+}
+
 /// `std::__1::basic_string<char>::assign(char const*, unsigned long)`
-pub fn s_libcpp_string_assign_pkcm(_env: &mut Environment, regs: &mut Regs) {
+fn b_libcpp_string_assign_pkcm(regs: &mut Regs) {
     let this = regs.arg_int(0);
     let s_ptr = regs.arg_int(1);
     let sz = (regs.arg_int(2) as usize).min(16 * 1024 * 1024);
@@ -2983,8 +3134,12 @@ pub fn s_libcpp_string_assign_pkcm(_env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(this);
 }
 
+pub fn s_libcpp_string_assign_pkcm(_env: &mut Environment, regs: &mut Regs) {
+    b_libcpp_string_assign_pkcm(regs);
+}
+
 /// `std::__1::basic_string<char>::append(char const*)`
-pub fn s_libcpp_string_append_pkc(_env: &mut Environment, regs: &mut Regs) {
+fn b_libcpp_string_append_pkc(regs: &mut Regs) {
     let this = regs.arg_int(0);
     let s_ptr = regs.arg_int(1);
     let mut bytes = unsafe { libcpp_string_read_bytes(this) };
@@ -2995,8 +3150,12 @@ pub fn s_libcpp_string_append_pkc(_env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(this);
 }
 
+pub fn s_libcpp_string_append_pkc(_env: &mut Environment, regs: &mut Regs) {
+    b_libcpp_string_append_pkc(regs);
+}
+
 /// `std::__1::basic_string<char>::append(char const*, unsigned long)`
-pub fn s_libcpp_string_append_pkcm(_env: &mut Environment, regs: &mut Regs) {
+fn b_libcpp_string_append_pkcm(regs: &mut Regs) {
     let this = regs.arg_int(0);
     let s_ptr = regs.arg_int(1);
     let sz = (regs.arg_int(2) as usize).min(16 * 1024 * 1024);
@@ -3048,8 +3207,12 @@ pub fn s_libcpp_string_append_pkcm(_env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(this);
 }
 
+pub fn s_libcpp_string_append_pkcm(_env: &mut Environment, regs: &mut Regs) {
+    b_libcpp_string_append_pkcm(regs);
+}
+
 /// `std::__1::basic_string<char>::append(unsigned long, char)`
-pub fn s_libcpp_string_append_mc(_env: &mut Environment, regs: &mut Regs) {
+fn b_libcpp_string_append_mc(regs: &mut Regs) {
     let this = regs.arg_int(0);
     let n = (regs.arg_int(1) as usize).min(16 * 1024 * 1024);
     let ch = (regs.arg_int(2) & 0xff) as u8;
@@ -3059,8 +3222,12 @@ pub fn s_libcpp_string_append_mc(_env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(this);
 }
 
+pub fn s_libcpp_string_append_mc(_env: &mut Environment, regs: &mut Regs) {
+    b_libcpp_string_append_mc(regs);
+}
+
 /// `std::__1::basic_string<char>::push_back(char)`
-pub fn s_libcpp_string_push_back(_env: &mut Environment, regs: &mut Regs) {
+fn b_libcpp_string_push_back(regs: &mut Regs) {
     let this = regs.arg_int(0);
     let ch = (regs.arg_int(1) & 0xff) as u8;
     // O(1) fast path: append straight into SSO storage or spare heap
@@ -3101,8 +3268,12 @@ pub fn s_libcpp_string_push_back(_env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(0);
 }
 
+pub fn s_libcpp_string_push_back(_env: &mut Environment, regs: &mut Regs) {
+    b_libcpp_string_push_back(regs);
+}
+
 /// `std::__1::basic_string<char>::reserve(unsigned long)`
-pub fn s_libcpp_string_reserve(_env: &mut Environment, regs: &mut Regs) {
+fn b_libcpp_string_reserve(regs: &mut Regs) {
     let this = regs.arg_int(0);
     let cap = (regs.arg_int(1) as usize).min(16 * 1024 * 1024);
     let bytes = unsafe { libcpp_string_read_bytes(this) };
@@ -3110,8 +3281,12 @@ pub fn s_libcpp_string_reserve(_env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(0);
 }
 
+pub fn s_libcpp_string_reserve(_env: &mut Environment, regs: &mut Regs) {
+    b_libcpp_string_reserve(regs);
+}
+
 /// `std::__1::basic_string<char>::resize(unsigned long, char)`
-pub fn s_libcpp_string_resize(_env: &mut Environment, regs: &mut Regs) {
+fn b_libcpp_string_resize(regs: &mut Regs) {
     let this = regs.arg_int(0);
     let n = (regs.arg_int(1) as usize).min(16 * 1024 * 1024);
     let ch = (regs.arg_int(2) & 0xff) as u8;
@@ -3121,8 +3296,12 @@ pub fn s_libcpp_string_resize(_env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(0);
 }
 
+pub fn s_libcpp_string_resize(_env: &mut Environment, regs: &mut Regs) {
+    b_libcpp_string_resize(regs);
+}
+
 /// `std::__1::basic_string<char>::compare(...)`
-pub fn s_libcpp_string_compare_pkc(_env: &mut Environment, regs: &mut Regs) {
+fn b_libcpp_string_compare_pkc(regs: &mut Regs) {
     let this = regs.arg_int(0);
     let s_ptr = regs.arg_int(1);
     let a = unsafe { libcpp_string_view(this) };
@@ -3135,8 +3314,12 @@ pub fn s_libcpp_string_compare_pkc(_env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(ord);
 }
 
+pub fn s_libcpp_string_compare_pkc(_env: &mut Environment, regs: &mut Regs) {
+    b_libcpp_string_compare_pkc(regs);
+}
+
 /// `std::__1::basic_string<char>::insert(unsigned long, char const*)`
-pub fn s_libcpp_string_insert_mpkc(_env: &mut Environment, regs: &mut Regs) {
+fn b_libcpp_string_insert_mpkc(regs: &mut Regs) {
     let this = regs.arg_int(0);
     let pos = regs.arg_int(1) as usize;
     let s_ptr = regs.arg_int(2);
@@ -3149,8 +3332,12 @@ pub fn s_libcpp_string_insert_mpkc(_env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(this);
 }
 
+pub fn s_libcpp_string_insert_mpkc(_env: &mut Environment, regs: &mut Regs) {
+    b_libcpp_string_insert_mpkc(regs);
+}
+
 /// `std::__1::basic_string<char>::insert(unsigned long, char const*, unsigned long)`
-pub fn s_libcpp_string_insert_mpkcm(_env: &mut Environment, regs: &mut Regs) {
+fn b_libcpp_string_insert_mpkcm(regs: &mut Regs) {
     let this = regs.arg_int(0);
     let pos = regs.arg_int(1) as usize;
     let s_ptr = regs.arg_int(2);
@@ -3165,8 +3352,12 @@ pub fn s_libcpp_string_insert_mpkcm(_env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(this);
 }
 
+pub fn s_libcpp_string_insert_mpkcm(_env: &mut Environment, regs: &mut Regs) {
+    b_libcpp_string_insert_mpkcm(regs);
+}
+
 /// `std::__1::basic_string<char>::insert(unsigned long, unsigned long, char)`
-pub fn s_libcpp_string_insert_mmc(_env: &mut Environment, regs: &mut Regs) {
+fn b_libcpp_string_insert_mmc(regs: &mut Regs) {
     let this = regs.arg_int(0);
     let pos = regs.arg_int(1) as usize;
     let n = (regs.arg_int(2) as usize).min(16 * 1024 * 1024);
@@ -3178,8 +3369,12 @@ pub fn s_libcpp_string_insert_mmc(_env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(this);
 }
 
+pub fn s_libcpp_string_insert_mmc(_env: &mut Environment, regs: &mut Regs) {
+    b_libcpp_string_insert_mmc(regs);
+}
+
 /// `std::__1::basic_string<char>::replace(unsigned long, unsigned long, char const*, unsigned long)`
-pub fn s_libcpp_string_replace_mm_pkcm(_env: &mut Environment, regs: &mut Regs) {
+fn b_libcpp_string_replace_mm_pkcm(regs: &mut Regs) {
     let this = regs.arg_int(0);
     let pos = regs.arg_int(1) as usize;
     let len1 = regs.arg_int(2) as usize;
@@ -3198,8 +3393,12 @@ pub fn s_libcpp_string_replace_mm_pkcm(_env: &mut Environment, regs: &mut Regs) 
     regs.set_ret_int(this);
 }
 
+pub fn s_libcpp_string_replace_mm_pkcm(_env: &mut Environment, regs: &mut Regs) {
+    b_libcpp_string_replace_mm_pkcm(regs);
+}
+
 /// `std::__1::basic_string<char>::replace(unsigned long, unsigned long, char const*)`
-pub fn s_libcpp_string_replace_mm_pkc(_env: &mut Environment, regs: &mut Regs) {
+fn b_libcpp_string_replace_mm_pkc(regs: &mut Regs) {
     let this = regs.arg_int(0);
     let pos = regs.arg_int(1) as usize;
     let len1 = regs.arg_int(2) as usize;
@@ -3213,8 +3412,12 @@ pub fn s_libcpp_string_replace_mm_pkc(_env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(this);
 }
 
+pub fn s_libcpp_string_replace_mm_pkc(_env: &mut Environment, regs: &mut Regs) {
+    b_libcpp_string_replace_mm_pkc(regs);
+}
+
 /// `std::__1::basic_string<char>::replace(unsigned long, unsigned long, unsigned long, char)`
-pub fn s_libcpp_string_replace_mm_mc(_env: &mut Environment, regs: &mut Regs) {
+fn b_libcpp_string_replace_mm_mc(regs: &mut Regs) {
     let this = regs.arg_int(0);
     let pos = regs.arg_int(1) as usize;
     let len1 = regs.arg_int(2) as usize;
@@ -3228,8 +3431,12 @@ pub fn s_libcpp_string_replace_mm_mc(_env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(this);
 }
 
+pub fn s_libcpp_string_replace_mm_mc(_env: &mut Environment, regs: &mut Regs) {
+    b_libcpp_string_replace_mm_mc(regs);
+}
+
 /// `std::__1::basic_string<char>::erase(unsigned long, unsigned long)`
-pub fn s_libcpp_string_erase_mm(_env: &mut Environment, regs: &mut Regs) {
+fn b_libcpp_string_erase_mm(regs: &mut Regs) {
     let this = regs.arg_int(0);
     let pos = regs.arg_int(1) as usize;
     let n = regs.arg_int(2) as usize;
@@ -3242,8 +3449,12 @@ pub fn s_libcpp_string_erase_mm(_env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(this);
 }
 
+pub fn s_libcpp_string_erase_mm(_env: &mut Environment, regs: &mut Regs) {
+    b_libcpp_string_erase_mm(regs);
+}
+
 /// `std::__1::basic_string<char>::find(char const*, unsigned long, unsigned long) const`
-pub fn s_libcpp_string_find_pkc_mm(_env: &mut Environment, regs: &mut Regs) {
+fn b_libcpp_string_find_pkc_mm(regs: &mut Regs) {
     let this = regs.arg_int(0);
     let s_ptr = regs.arg_int(1);
     let pos = regs.arg_int(2) as usize;
@@ -3265,6 +3476,10 @@ pub fn s_libcpp_string_find_pkc_mm(_env: &mut Environment, regs: &mut Regs) {
         }
     }
     regs.set_ret_int(u64::MAX);
+}
+
+pub fn s_libcpp_string_find_pkc_mm(_env: &mut Environment, regs: &mut Regs) {
+    b_libcpp_string_find_pkc_mm(regs);
 }
 
 /// Shared search core for the libc++ `find`/`rfind`/`find_*_of` family.
@@ -3452,7 +3667,7 @@ search_family!(
 /// is the sret pointer in `x8` (AArch64 Darwin indirect result), NOT an
 /// argument - reading x2 left the caller's return slot uninitialized and
 /// every `substr(pos)` slice came back as stack garbage.
-pub fn s_libcpp_string_substr_m(_env: &mut Environment, regs: &mut Regs) {
+fn b_libcpp_string_substr_m(regs: &mut Regs) {
     let sret = regs.x[8];
     let this = regs.arg_int(0);
     let pos = regs.arg_int(1) as usize;
@@ -3471,8 +3686,12 @@ pub fn s_libcpp_string_substr_m(_env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(dst);
 }
 
+pub fn s_libcpp_string_substr_m(_env: &mut Environment, regs: &mut Regs) {
+    b_libcpp_string_substr_m(regs);
+}
+
 /// `std::__1::basic_string<char>::find(char, unsigned long) const`
-pub fn s_libcpp_string_find_c_m(_env: &mut Environment, regs: &mut Regs) {
+fn b_libcpp_string_find_c_m(regs: &mut Regs) {
     let this = regs.arg_int(0);
     let ch = (regs.arg_int(1) & 0xff) as u8;
     let pos = regs.arg_int(2) as usize;
@@ -3486,8 +3705,12 @@ pub fn s_libcpp_string_find_c_m(_env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(u64::MAX);
 }
 
+pub fn s_libcpp_string_find_c_m(_env: &mut Environment, regs: &mut Regs) {
+    b_libcpp_string_find_c_m(regs);
+}
+
 /// `std::__1::basic_string<char>::rfind(char, unsigned long) const`
-pub fn s_libcpp_string_rfind_c_m(_env: &mut Environment, regs: &mut Regs) {
+fn b_libcpp_string_rfind_c_m(regs: &mut Regs) {
     let this = regs.arg_int(0);
     let ch = (regs.arg_int(1) & 0xff) as u8;
     let pos = regs.arg_int(2) as usize;
@@ -3502,8 +3725,12 @@ pub fn s_libcpp_string_rfind_c_m(_env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(u64::MAX);
 }
 
+pub fn s_libcpp_string_rfind_c_m(_env: &mut Environment, regs: &mut Regs) {
+    b_libcpp_string_rfind_c_m(regs);
+}
+
 /// `std::__1::basic_string<char>::rfind(char const*, unsigned long, unsigned long) const`
-pub fn s_libcpp_string_rfind_pkc_mm(_env: &mut Environment, regs: &mut Regs) {
+fn b_libcpp_string_rfind_pkc_mm(regs: &mut Regs) {
     let this = regs.arg_int(0);
     let s_ptr = regs.arg_int(1);
     let pos = regs.arg_int(2) as usize;
@@ -3526,8 +3753,12 @@ pub fn s_libcpp_string_rfind_pkc_mm(_env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(u64::MAX);
 }
 
+pub fn s_libcpp_string_rfind_pkc_mm(_env: &mut Environment, regs: &mut Regs) {
+    b_libcpp_string_rfind_pkc_mm(regs);
+}
+
 /// `std::__1::basic_string<char>::at(unsigned long)`
-pub fn s_libcpp_string_at(_env: &mut Environment, regs: &mut Regs) {
+fn b_libcpp_string_at(regs: &mut Regs) {
     let this = regs.arg_int(0);
     let pos = regs.arg_int(1) as usize;
     if this < 0x10000 {
@@ -3541,6 +3772,10 @@ pub fn s_libcpp_string_at(_env: &mut Environment, regs: &mut Regs) {
         this
     };
     regs.set_ret_int(base.wrapping_add(pos as u64));
+}
+
+pub fn s_libcpp_string_at(_env: &mut Environment, regs: &mut Regs) {
+    b_libcpp_string_at(regs);
 }
 
 pub fn s_libcpp_chrono_now(_env: &mut Environment, regs: &mut Regs) {
@@ -3583,15 +3818,19 @@ pub fn s_libcpp_next_prime(_env: &mut Environment, regs: &mut Regs) {
 }
 
 /// `std::__1::basic_string<char>::operator=(char)`
-pub fn s_libcpp_string_assign_c(_env: &mut Environment, regs: &mut Regs) {
+fn b_libcpp_string_assign_c(regs: &mut Regs) {
     let this = regs.arg_int(0);
     let ch = (regs.arg_int(1) & 0xff) as u8;
     unsafe { libcpp_string_write_bytes(this, &[ch], 1) };
     regs.set_ret_int(this);
 }
 
+pub fn s_libcpp_string_assign_c(_env: &mut Environment, regs: &mut Regs) {
+    b_libcpp_string_assign_c(regs);
+}
+
 /// `std::__1::basic_string<char>::append(basic_string const&)`
-pub fn s_libcpp_string_append_str(_env: &mut Environment, regs: &mut Regs) {
+fn b_libcpp_string_append_str(regs: &mut Regs) {
     let this = regs.arg_int(0);
     let other = regs.arg_int(1);
     let mut bytes = unsafe { libcpp_string_read_bytes(this) };
@@ -3601,8 +3840,12 @@ pub fn s_libcpp_string_append_str(_env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(this);
 }
 
+pub fn s_libcpp_string_append_str(_env: &mut Environment, regs: &mut Regs) {
+    b_libcpp_string_append_str(regs);
+}
+
 /// `std::__1::basic_string<char>::append(basic_string const&, unsigned long, unsigned long)`
-pub fn s_libcpp_string_append_substr(_env: &mut Environment, regs: &mut Regs) {
+fn b_libcpp_string_append_substr(regs: &mut Regs) {
     let this = regs.arg_int(0);
     let other = regs.arg_int(1);
     let pos = regs.arg_int(2) as usize;
@@ -3617,8 +3860,12 @@ pub fn s_libcpp_string_append_substr(_env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(this);
 }
 
+pub fn s_libcpp_string_append_substr(_env: &mut Environment, regs: &mut Regs) {
+    b_libcpp_string_append_substr(regs);
+}
+
 /// `std::__1::basic_string<char>::assign(basic_string const&, unsigned long, unsigned long)`
-pub fn s_libcpp_string_assign_substr(_env: &mut Environment, regs: &mut Regs) {
+fn b_libcpp_string_assign_substr(regs: &mut Regs) {
     let this = regs.arg_int(0);
     let other = regs.arg_int(1);
     let pos = regs.arg_int(2) as usize;
@@ -3634,8 +3881,12 @@ pub fn s_libcpp_string_assign_substr(_env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(this);
 }
 
+pub fn s_libcpp_string_assign_substr(_env: &mut Environment, regs: &mut Regs) {
+    b_libcpp_string_assign_substr(regs);
+}
+
 /// `std::__1::basic_string<char>::insert(unsigned long, basic_string const&)`
-pub fn s_libcpp_string_insert_mstr(_env: &mut Environment, regs: &mut Regs) {
+fn b_libcpp_string_insert_mstr(regs: &mut Regs) {
     let this = regs.arg_int(0);
     let pos = regs.arg_int(1) as usize;
     let other = regs.arg_int(2);
@@ -3647,8 +3898,12 @@ pub fn s_libcpp_string_insert_mstr(_env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(this);
 }
 
+pub fn s_libcpp_string_insert_mstr(_env: &mut Environment, regs: &mut Regs) {
+    b_libcpp_string_insert_mstr(regs);
+}
+
 /// `std::__1::basic_string<char>::replace(unsigned long, unsigned long, basic_string const&)`
-pub fn s_libcpp_string_replace_mm_str(_env: &mut Environment, regs: &mut Regs) {
+fn b_libcpp_string_replace_mm_str(regs: &mut Regs) {
     let this = regs.arg_int(0);
     let pos = regs.arg_int(1) as usize;
     let len1 = regs.arg_int(2) as usize;
@@ -3662,8 +3917,12 @@ pub fn s_libcpp_string_replace_mm_str(_env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(this);
 }
 
+pub fn s_libcpp_string_replace_mm_str(_env: &mut Environment, regs: &mut Regs) {
+    b_libcpp_string_replace_mm_str(regs);
+}
+
 /// `std::__1::basic_string<char>::compare(basic_string const&) const`
-pub fn s_libcpp_string_compare_str(_env: &mut Environment, regs: &mut Regs) {
+fn b_libcpp_string_compare_str(regs: &mut Regs) {
     let this = regs.arg_int(0);
     let other = regs.arg_int(1);
     let a = unsafe { libcpp_string_view(this) };
@@ -3676,8 +3935,12 @@ pub fn s_libcpp_string_compare_str(_env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(ord);
 }
 
+pub fn s_libcpp_string_compare_str(_env: &mut Environment, regs: &mut Regs) {
+    b_libcpp_string_compare_str(regs);
+}
+
 /// `std::__1::basic_string<char>::compare(unsigned long, unsigned long, char const*, unsigned long) const`
-pub fn s_libcpp_string_compare_mm_pkcm(_env: &mut Environment, regs: &mut Regs) {
+fn b_libcpp_string_compare_mm_pkcm(regs: &mut Regs) {
     let this = regs.arg_int(0);
     let pos1 = regs.arg_int(1) as usize;
     let n1 = regs.arg_int(2) as usize;
@@ -3699,8 +3962,12 @@ pub fn s_libcpp_string_compare_mm_pkcm(_env: &mut Environment, regs: &mut Regs) 
     regs.set_ret_int(ord);
 }
 
+pub fn s_libcpp_string_compare_mm_pkcm(_env: &mut Environment, regs: &mut Regs) {
+    b_libcpp_string_compare_mm_pkcm(regs);
+}
+
 /// `std::__1::basic_string<char>::compare(unsigned long, unsigned long, char const*) const`
-pub fn s_libcpp_string_compare_mm_pkc(_env: &mut Environment, regs: &mut Regs) {
+fn b_libcpp_string_compare_mm_pkc(regs: &mut Regs) {
     let this = regs.arg_int(0);
     let pos1 = regs.arg_int(1) as usize;
     let n1 = regs.arg_int(2) as usize;
@@ -3717,8 +3984,12 @@ pub fn s_libcpp_string_compare_mm_pkc(_env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(ord);
 }
 
+pub fn s_libcpp_string_compare_mm_pkc(_env: &mut Environment, regs: &mut Regs) {
+    b_libcpp_string_compare_mm_pkc(regs);
+}
+
 /// `std::__1::basic_string<char>::find_first_of(char const*, unsigned long, unsigned long) const`
-pub fn s_libcpp_string_find_first_of_pkc_mm(_env: &mut Environment, regs: &mut Regs) {
+fn b_libcpp_string_find_first_of_pkc_mm(regs: &mut Regs) {
     let this = regs.arg_int(0);
     let s_ptr = regs.arg_int(1);
     let pos = regs.arg_int(2) as usize;
@@ -3736,8 +4007,12 @@ pub fn s_libcpp_string_find_first_of_pkc_mm(_env: &mut Environment, regs: &mut R
     regs.set_ret_int(u64::MAX);
 }
 
+pub fn s_libcpp_string_find_first_of_pkc_mm(_env: &mut Environment, regs: &mut Regs) {
+    b_libcpp_string_find_first_of_pkc_mm(regs);
+}
+
 /// `std::__1::basic_string<char>::find_last_of(char const*, unsigned long, unsigned long) const`
-pub fn s_libcpp_string_find_last_of_pkc_mm(_env: &mut Environment, regs: &mut Regs) {
+fn b_libcpp_string_find_last_of_pkc_mm(regs: &mut Regs) {
     let this = regs.arg_int(0);
     let s_ptr = regs.arg_int(1);
     let pos = regs.arg_int(2) as usize;
@@ -3756,8 +4031,12 @@ pub fn s_libcpp_string_find_last_of_pkc_mm(_env: &mut Environment, regs: &mut Re
     regs.set_ret_int(u64::MAX);
 }
 
+pub fn s_libcpp_string_find_last_of_pkc_mm(_env: &mut Environment, regs: &mut Regs) {
+    b_libcpp_string_find_last_of_pkc_mm(regs);
+}
+
 /// `std::__1::basic_string<char>::find_first_not_of(char const*, unsigned long, unsigned long) const`
-pub fn s_libcpp_string_find_first_not_of_pkc_mm(_env: &mut Environment, regs: &mut Regs) {
+fn b_libcpp_string_find_first_not_of_pkc_mm(regs: &mut Regs) {
     let this = regs.arg_int(0);
     let s_ptr = regs.arg_int(1);
     let pos = regs.arg_int(2) as usize;
@@ -3779,8 +4058,12 @@ pub fn s_libcpp_string_find_first_not_of_pkc_mm(_env: &mut Environment, regs: &m
     regs.set_ret_int(u64::MAX);
 }
 
+pub fn s_libcpp_string_find_first_not_of_pkc_mm(_env: &mut Environment, regs: &mut Regs) {
+    b_libcpp_string_find_first_not_of_pkc_mm(regs);
+}
+
 /// `std::__1::basic_string<char>::find_last_not_of(char const*, unsigned long, unsigned long) const`
-pub fn s_libcpp_string_find_last_not_of_pkc_mm(_env: &mut Environment, regs: &mut Regs) {
+fn b_libcpp_string_find_last_not_of_pkc_mm(regs: &mut Regs) {
     let this = regs.arg_int(0);
     let s_ptr = regs.arg_int(1);
     let pos = regs.arg_int(2) as usize;
@@ -3803,8 +4086,12 @@ pub fn s_libcpp_string_find_last_not_of_pkc_mm(_env: &mut Environment, regs: &mu
     regs.set_ret_int(u64::MAX);
 }
 
+pub fn s_libcpp_string_find_last_not_of_pkc_mm(_env: &mut Environment, regs: &mut Regs) {
+    b_libcpp_string_find_last_not_of_pkc_mm(regs);
+}
+
 /// `std::__1::basic_string<char>::substr(unsigned long, unsigned long) const` -> returns in `x8` (`sret`)
-pub fn s_libcpp_string_substr(_env: &mut Environment, regs: &mut Regs) {
+fn b_libcpp_string_substr(regs: &mut Regs) {
     let sret = regs.x[8];
     let this = regs.arg_int(0);
     let pos = regs.arg_int(1) as usize;
@@ -3825,8 +4112,12 @@ pub fn s_libcpp_string_substr(_env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(dst);
 }
 
+pub fn s_libcpp_string_substr(_env: &mut Environment, regs: &mut Regs) {
+    b_libcpp_string_substr(regs);
+}
+
 /// `std::__1::basic_string<char>::copy(char*, unsigned long, unsigned long) const`
-pub fn s_libcpp_string_copy_out(_env: &mut Environment, regs: &mut Regs) {
+fn b_libcpp_string_copy_out(regs: &mut Regs) {
     let this = regs.arg_int(0);
     let dst = regs.arg_int(1);
     let n = regs.arg_int(2) as usize;
@@ -3843,8 +4134,12 @@ pub fn s_libcpp_string_copy_out(_env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(0);
 }
 
+pub fn s_libcpp_string_copy_out(_env: &mut Environment, regs: &mut Regs) {
+    b_libcpp_string_copy_out(regs);
+}
+
 /// `std::__1::basic_string<char>::pop_back()`
-pub fn s_libcpp_string_pop_back(_env: &mut Environment, regs: &mut Regs) {
+fn b_libcpp_string_pop_back(regs: &mut Regs) {
     let this = regs.arg_int(0);
     let mut bytes = unsafe { libcpp_string_read_bytes(this) };
     bytes.pop();
@@ -3852,11 +4147,19 @@ pub fn s_libcpp_string_pop_back(_env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(0);
 }
 
+pub fn s_libcpp_string_pop_back(_env: &mut Environment, regs: &mut Regs) {
+    b_libcpp_string_pop_back(regs);
+}
+
 /// `std::__1::basic_string<char>::clear()`
-pub fn s_libcpp_string_clear(_env: &mut Environment, regs: &mut Regs) {
+fn b_libcpp_string_clear(regs: &mut Regs) {
     let this = regs.arg_int(0);
     unsafe { libcpp_string_write_bytes(this, &[], 0) };
     regs.set_ret_int(0);
+}
+
+pub fn s_libcpp_string_clear(_env: &mut Environment, regs: &mut Regs) {
+    b_libcpp_string_clear(regs);
 }
 
 /// `std::__1::to_string(int / long / long long)` -> writes to `x8` (`sret`)
@@ -6587,11 +6890,8 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
         ("__cxa_atexit", s_pthread_ok),
         ("__cxa_finalize", s_pthread_ok),
         ("_ZNSt3__111__call_onceERVmPvPFvS2_E", s_cpp_call_once),
-        ("_ZNSt3__119__shared_weak_count10__add_weakEv", s_cpp_add_weak),
-        ("_ZNSt3__119__shared_weak_count12__add_sharedEv", s_cpp_add_shared),
         ("_ZNSt3__119__shared_weak_count14__release_weakEv", s_cpp_release_weak),
         ("_ZNSt3__119__shared_weak_count16__release_sharedEv", s_cpp_release_shared),
-        ("_ZNSt3__119__shared_weak_count4lockEv", s_cpp_lock_weak),
         // The base class owns only the counters and has no destructor work.
         ("_ZNSt3__119__shared_weak_countD2Ev", |_, _| {}),
         // Concrete control blocks override this when they own a deleter.
@@ -6616,29 +6916,11 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
         ("__cxa_end_catch", s_cxa_end_catch),
         ("__cxa_get_exception_ptr", s_cxa_get_exception_ptr),
         ("__cxa_pure_virtual", s_pthread_ok),
-        ("_Znwm", s_cpp_new),
-        ("_Znam", s_cpp_new),
         ("_ZNSt3__16__sortIRNS_6__lessIyyEEPyEEvT0_S5_T_", s_libcpp_sort_u64),
         ("_ZNSt3__16__sortIRNS_6__lessImmEEPmEEvT0_S5_T_", s_libcpp_sort_u64),
         ("_ZNSt3__16__sortIRNS_6__lessIjjEEPjEEvT0_S5_T_", s_libcpp_sort_u32),
         ("_ZnwmSt11align_val_t", s_cpp_new_aligned),
         ("_ZnamSt11align_val_t", s_cpp_new_aligned),
-        ("_ZnwmSt11align_val_tRKSt9nothrow_t", s_cpp_new_aligned_nothrow),
-        ("_ZnamSt11align_val_tRKSt9nothrow_t", s_cpp_new_aligned_nothrow),
-        ("_ZdlPvSt11align_val_t", s_cpp_delete),
-        ("_ZdaPvSt11align_val_t", s_cpp_delete),
-        ("_ZdlPvmSt11align_val_t", s_cpp_delete),
-        ("_ZdaPvmSt11align_val_t", s_cpp_delete),
-        ("_ZdlPvSt11align_val_tRKSt9nothrow_t", s_cpp_delete),
-        ("_ZdaPvSt11align_val_tRKSt9nothrow_t", s_cpp_delete),
-        ("_ZnwmRKSt9nothrow_t", s_cpp_new),
-        ("_ZnamRKSt9nothrow_t", s_cpp_new),
-        ("_ZdlPv", s_cpp_delete),
-        ("_ZdaPv", s_cpp_delete),
-        ("_ZdlPvRKSt9nothrow_t", s_cpp_delete),
-        ("_ZdaPvRKSt9nothrow_t", s_cpp_delete),
-        ("_ZdlPvm", s_cpp_delete),
-        ("_ZdaPvm", s_cpp_delete),
         ("_Unwind_Resume", s_pthread_ok),
         ("__gxx_personality_v0", s_gxx_personality_v0),
         // Darwin libc++ std::__1::basic_string<char>
@@ -6647,156 +6929,8 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
             s_libcpp_string_grow_by,
         ),
         (
-            "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6__initEPKcm",
-            s_libcpp_string_init_pkcm,
-        ),
-        (
-            "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6__initEPKcmm",
-            s_libcpp_string_init_pkcmm,
-        ),
-        (
-            "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6__initEmc",
-            s_libcpp_string_init_mc,
-        ),
-        (
-            "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEC1ERKS5_",
-            s_libcpp_string_copy_ctor,
-        ),
-        (
-            "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEC2ERKS5_",
-            s_libcpp_string_copy_ctor,
-        ),
-        (
-            "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEC1ERKS5_mmRKS4_",
-            s_libcpp_string_substr_ctor,
-        ),
-        (
-            "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEC2ERKS5_mmRKS4_",
-            s_libcpp_string_substr_ctor,
-        ),
-        (
-            "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEaSERKS5_",
-            s_libcpp_string_copy,
-        ),
-        (
-            "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEaSEOS5_",
-            s_libcpp_string_copy,
-        ),
-        (
-            "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEaSEPKc",
-            s_libcpp_string_assign_pkc,
-        ),
-        (
-            "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEaSEc",
-            s_libcpp_string_assign_c,
-        ),
-        (
-            "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEC1Ev",
-            s_libcpp_string_dtor,
-        ),
-        (
-            "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEC2Ev",
-            s_libcpp_string_dtor,
-        ),
-        (
-            "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEC1EPKc",
-            s_libcpp_string_ctor_pkc,
-        ),
-        (
-            "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEC2EPKc",
-            s_libcpp_string_ctor_pkc,
-        ),
-        (
-            "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEC1EPKcm",
-            s_libcpp_string_init_pkcm,
-        ),
-        (
-            "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEC2EPKcm",
-            s_libcpp_string_init_pkcm,
-        ),
-        (
-            "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEC1Emc",
-            s_libcpp_string_init_mc,
-        ),
-        (
-            "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEC2Emc",
-            s_libcpp_string_init_mc,
-        ),
-        (
-            "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEC1EOS5_",
-            s_libcpp_string_copy_ctor,
-        ),
-        (
-            "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEC2EOS5_",
-            s_libcpp_string_copy_ctor,
-        ),
-        (
-            "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEED1Ev",
-            s_libcpp_string_dtor,
-        ),
-        (
-            "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEED2Ev",
-            s_libcpp_string_dtor,
-        ),
-        (
-            "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6assignEPKc",
-            s_libcpp_string_assign_pkc,
-        ),
-        (
-            "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6assignEPKcm",
-            s_libcpp_string_assign_pkcm,
-        ),
-        (
-            "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6assignERKS5_",
-            s_libcpp_string_copy,
-        ),
-        (
-            "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6assignERKS5_mm",
-            s_libcpp_string_assign_substr,
-        ),
-        (
-            "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6appendEPKc",
-            s_libcpp_string_append_pkc,
-        ),
-        (
-            "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6appendEPKcm",
-            s_libcpp_string_append_pkcm,
-        ),
-        (
-            "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6appendEmc",
-            s_libcpp_string_append_mc,
-        ),
-        (
-            "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6appendERKS5_",
-            s_libcpp_string_append_str,
-        ),
-        (
-            "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6appendERKS5_mm",
-            s_libcpp_string_append_substr,
-        ),
-        (
-            "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE9push_backEc",
-            s_libcpp_string_push_back,
-        ),
-        (
-            "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE8pop_backEv",
-            s_libcpp_string_pop_back,
-        ),
-        (
-            "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE5clearEv",
-            s_libcpp_string_clear,
-        ),
-        (
             "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE13shrink_to_fitEv",
             s_pthread_ok,
-        ),
-        (
-            "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE7reserveEm",
-            s_libcpp_string_reserve,
-        ),
-        (
-            "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6resizeEmc",
-            s_libcpp_string_resize,
         ),
         (
             "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6resizeEm",
@@ -6829,66 +6963,6 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
         (
             "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6assignEmc",
             s_string_assign_mc,
-        ),
-        (
-            "_ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE7compareEPKc",
-            s_libcpp_string_compare_pkc,
-        ),
-        (
-            "_ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE7compareERKS5_",
-            s_libcpp_string_compare_str,
-        ),
-        (
-            "_ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE7compareEmmPKc",
-            s_libcpp_string_compare_mm_pkc,
-        ),
-        (
-            "_ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE7compareEmmPKcm",
-            s_libcpp_string_compare_mm_pkcm,
-        ),
-        (
-            "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6insertEmPKc",
-            s_libcpp_string_insert_mpkc,
-        ),
-        (
-            "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6insertEmPKcm",
-            s_libcpp_string_insert_mpkcm,
-        ),
-        (
-            "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6insertEmmc",
-            s_libcpp_string_insert_mmc,
-        ),
-        (
-            "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6insertEmRKS5_",
-            s_libcpp_string_insert_mstr,
-        ),
-        (
-            "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE7replaceEmmPKcm",
-            s_libcpp_string_replace_mm_pkcm,
-        ),
-        (
-            "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE7replaceEmmPKc",
-            s_libcpp_string_replace_mm_pkc,
-        ),
-        (
-            "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE7replaceEmmmc",
-            s_libcpp_string_replace_mm_mc,
-        ),
-        (
-            "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE7replaceEmmRKS5_",
-            s_libcpp_string_replace_mm_str,
-        ),
-        (
-            "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE5eraseEmm",
-            s_libcpp_string_erase_mm,
-        ),
-        (
-            "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6assignEmc",
-            s_libcpp_string_assign_mc,
-        ),
-        (
-            "_ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE4findEPKcmm",
-            s_libcpp_string_find_pkc_mm,
         ),
         (
             "_ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE4findEPKcm",
@@ -6977,54 +7051,6 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
         (
             "_ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE16find_last_not_ofERKS2_mm",
             s_str_last_not_of_str_mm,
-        ),
-        (
-            "_ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6substrEm",
-            s_libcpp_string_substr_m,
-        ),
-        (
-            "_ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE4findEcm",
-            s_libcpp_string_find_c_m,
-        ),
-        (
-            "_ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE5rfindEPKcmm",
-            s_libcpp_string_rfind_pkc_mm,
-        ),
-        (
-            "_ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE5rfindEcm",
-            s_libcpp_string_rfind_c_m,
-        ),
-        (
-            "_ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE13find_first_ofEPKcmm",
-            s_libcpp_string_find_first_of_pkc_mm,
-        ),
-        (
-            "_ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE12find_last_ofEPKcmm",
-            s_libcpp_string_find_last_of_pkc_mm,
-        ),
-        (
-            "_ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE17find_first_not_ofEPKcmm",
-            s_libcpp_string_find_first_not_of_pkc_mm,
-        ),
-        (
-            "_ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE16find_last_not_ofEPKcmm",
-            s_libcpp_string_find_last_not_of_pkc_mm,
-        ),
-        (
-            "_ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6substrEmm",
-            s_libcpp_string_substr,
-        ),
-        (
-            "_ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE4copyEPcmm",
-            s_libcpp_string_copy_out,
-        ),
-        (
-            "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE2atEm",
-            s_libcpp_string_at,
-        ),
-        (
-            "_ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE2atEm",
-            s_libcpp_string_at,
         ),
         // std::__1::to_string & numeric string conversions
         ("_ZNSt3__19to_stringEi", s_libcpp_to_string_signed),
