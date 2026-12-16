@@ -161,9 +161,9 @@ public final class GameConfig {
         // the shared key).
         form.addView(Ui.sectionHeader(a, "SCREEN SCALE"));
         RadioGroup scaleGroup = new RadioGroup(a);
-        int curScaleIdx = p.getInt("render_scale_v2", -1);
+        int curScaleIdx = p.getInt("render_scale", -1);
         String[] scaleLabels = {"Global (" + SettingsScreen.globalScaleLabel(a) + ")",
-                "Auto", "0.5x", "1x", "2x", "3x"};
+                "0.5x", "1x", "2x", "3x"};
         for (int i = 0; i < scaleLabels.length; i++) {
             RadioButton rb = new RadioButton(a);
             rb.setText(scaleLabels[i]);
@@ -176,8 +176,11 @@ public final class GameConfig {
             @Override
             public void onCheckedChanged(RadioGroup group, int checkedId) {
                 int idx = checkedId - 2000;
-                if (idx == 0) p.edit().remove("render_scale_v2").apply();
-                else p.edit().putInt("render_scale_v2", idx - 1).apply();
+                // Shared key with the global picker (an int index into the
+                // 0.5x/1x/2x/3x values) - a float here used to make the
+                // global reader throw ClassCastException.
+                if (idx == 0) p.edit().remove("render_scale").apply();
+                else p.edit().putInt("render_scale", idx - 1).apply();
             }
         });
         form.addView(scaleGroup);

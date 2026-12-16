@@ -13,7 +13,7 @@ use crate::{
 };
 use i2d64_core::abi::{self, HostFn, Regs};
 use i2d64_core::dyld::lookup_symbol;
-use i2d64_core::env::{Environment, GuestSession};
+use i2d64_core::env::Environment;
 use i2d64_core::mem::GuestUSize;
 use i2d64_core::memory::{
     guest_aligned_alloc, guest_free, guest_malloc, DARWIN_EINTR, DARWIN_EINVAL,
@@ -139,12 +139,6 @@ pub struct DispatchPthreadState {
     pub main_queue_ptr: GuestUSize,
     pub global_queue_ptr: GuestUSize,
     pub main_queue_tasks: VecDeque<QueuedBlock>,
-    /// Backlogs for non-main queues (global / custom), drained by one
-    /// worker thread per queue - real GCD semantics instead of funneling
-    /// every block through the main queue (which deadlocks games that
-    /// dispatch loading work to the background and wait for it).
-    pub queue_backlogs: HashMap<GuestUSize, VecDeque<QueuedBlock>>,
-    pub queue_busy: std::collections::HashSet<GuestUSize>,
     heap_blocks: HashMap<GuestUSize, HeapBlock>,
     /// `dispatch_set_target_queue` edges: queue -> target queue. Every
     /// async block in this runtime drains on the main queue, so the
@@ -210,8 +204,6 @@ impl DispatchPthreadState {
             main_queue_ptr: 0,
             global_queue_ptr: 0,
             main_queue_tasks: VecDeque::new(),
-            queue_backlogs: HashMap::new(),
-            queue_busy: std::collections::HashSet::new(),
             heap_blocks: HashMap::new(),
             queue_targets: HashMap::new(),
             queue_labels: HashMap::new(),
@@ -550,144 +542,18 @@ pub fn s_dispatch_sync_f(env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(0);
 }
 
-/// True when `queue` is a genuine background queue (global or a custom
-/// queue whose target chain does not reach the main queue) and the
-/// session can host worker threads. Those run off the main queue, as on
-/// real GCD; everything else keeps draining on the frame tick.
-fn runs_on_background(env: &mut Environment, queue: GuestUSize) -> bool {
-    if queue == 0 {
-        return false;
-    }
-    let st = &crate::state(env).dispatch;
-    if queue == st.main_queue_ptr {
-        return false;
-    }
-    let mut q = queue;
-    for _ in 0..8 {
-        if q == st.main_queue_ptr {
-            return false;
-        }
-        match st.queue_targets.get(&q) {
-            Some(&t) if t != q => q = t,
-            _ => break,
-        }
-    }
-    if q == st.main_queue_ptr {
-        return false;
-    }
-    env.worker_session().is_some()
-}
-
-/// Submit `task` to `queue`'s worker (starting one if idle).
-fn enqueue_background(env: &mut Environment, queue: GuestUSize, task: QueuedBlock) {
-    let Some(session) = env.worker_session() else {
-        crate::state(env).dispatch.main_queue_tasks.push_back(task);
-        return;
-    };
-    {
-        let st = &mut crate::state(env).dispatch;
-        st.queue_backlogs.entry(queue).or_default().push_back(task);
-        if !st.queue_busy.insert(queue) {
-            return;
-        }
-    }
-    spawn_queue_worker(session, queue);
-}
-
-/// One persistent worker thread per busy queue: blocks submitted to the
-/// same queue run in submission order (serial GCD semantics) while
-/// different queues overlap. Each block executes as a guest worker call
-/// with a stable thread identity (same TLS across the queue's blocks).
-fn spawn_queue_worker(session: Arc<GuestSession>, queue: GuestUSize) {
-    static NEXT_HANDLE: std::sync::atomic::AtomicU64 =
-        std::sync::atomic::AtomicU64::new(0x7800_0001);
-    let handle = NEXT_HANDLE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let worker_session = Arc::clone(&session);
-    let spawned = std::thread::Builder::new()
-        .name("ios-gcd-queue".to_string())
-        .spawn(move || {
-            let session = worker_session;
-            crate::perf_cpu::pin_current_thread_to_fastest_cores();
-            loop {
-                let task = {
-                    let env_ptr = session.as_ptr();
-                    let lock = unsafe { (*env_ptr).lock.clone() };
-                    let _guard = lock.lock();
-                    let env = unsafe { &mut *env_ptr };
-                    let st = &mut crate::state(env).dispatch;
-                    match st
-                        .queue_backlogs
-                        .get_mut(&queue)
-                        .and_then(|q| q.pop_front())
-                    {
-                        Some(task) => task,
-                        None => {
-                            st.queue_busy.remove(&queue);
-                            return;
-                        }
-                    }
-                };
-                let (entry, argument) = match task.func {
-                    Some(func) => (func, task.block_or_ctx),
-                    None => (
-                        unsafe { guest_read_u64(task.block_or_ctx + 16) },
-                        task.block_or_ctx,
-                    ),
-                };
-                if entry >= 0x10000 {
-                    let result = session.run_worker(entry, argument, handle, None);
-                    if let Err(err) = &result {
-                        i2d64_log::log_error!("GCD queue {queue:#x} block failed: {err}");
-                    }
-                }
-                let env_ptr = session.as_ptr();
-                let lock = unsafe { (*env_ptr).lock.clone() };
-                let _guard = lock.lock();
-                let env = unsafe { &mut *env_ptr };
-                if task.func.is_none() {
-                    release_block(env, task.block_or_ctx);
-                }
-            }
-        });
-    if spawned.is_err() {
-        // Could not spawn: fall back to the main drain so the block still
-        // runs (slow, but never silently dropped).
-        let env_ptr = session.as_ptr();
-        let lock = unsafe { (*env_ptr).lock.clone() };
-        let _guard = lock.lock();
-        let env = unsafe { &mut *env_ptr };
-        let st = &mut crate::state(env).dispatch;
-        st.queue_busy.remove(&queue);
-        if let Some(mut backlog) = st.queue_backlogs.remove(&queue) {
-            st.main_queue_tasks.append(&mut backlog);
-        }
-    }
-}
-
-/// Route a queued task to `queue`: main (or main-targeted) queues drain
-/// on the frame tick; custom background queues run serially on their own
-/// worker; the global queue runs blocks concurrently (one worker each).
-fn queue_task(env: &mut Environment, queue: GuestUSize, task: QueuedBlock) {
-    if runs_on_background(env, queue) {
-        let concurrent = queue == crate::state(env).dispatch.global_queue_ptr;
-        if concurrent {
-            static NEXT: std::sync::atomic::AtomicU64 =
-                std::sync::atomic::AtomicU64::new(0x8000_0000_0000_0001);
-            let key = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            enqueue_background(env, key, task);
-        } else {
-            enqueue_background(env, queue, task);
-        }
-    } else {
-        crate::state(env).dispatch.main_queue_tasks.push_back(task);
-    }
-}
-
+/// All queued blocks drain on the main frame tick. (Worker-thread queue
+/// routing was tried and reverted: threads + the shared env lock cost more
+/// frame time than they saved and broke input timing in Minecraft.)
 pub fn s_dispatch_async(env: &mut Environment, regs: &mut Regs) {
-    let queue = regs.arg_int(0);
+    let _queue = regs.arg_int(0);
     let task = queued_block(env, regs.arg_int(1));
-    queue_task(env, queue, task);
+    crate::state(env).dispatch.main_queue_tasks.push_back(task);
     regs.set_ret_int(0);
+}
+
+fn queue_task(env: &mut Environment, _queue: GuestUSize, task: QueuedBlock) {
+    crate::state(env).dispatch.main_queue_tasks.push_back(task);
 }
 
 pub fn s_dispatch_async_f(env: &mut Environment, regs: &mut Regs) {

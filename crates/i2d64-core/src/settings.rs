@@ -390,12 +390,10 @@ pub struct Settings {
     /// Custom render resolution; 0 means "use the device's native size".
     pub render_width: u32,
     pub render_height: u32,
-    /// Screen scale the GAME sees (TouchHLE-style scale hack), as an
-    /// absolute points-to-pixels ratio: `0.0` = Auto (the device's real
-    /// scale), otherwise the picked value (0.5 / 1 / 2 / 3) is reported
-    /// through `UIScreen.scale` and sizes the EAGL/Metal framebuffers
-    /// (`points * render_scale`), so games that render at
-    /// `bounds * scale` follow the setting.
+    /// Internal render scale: the EAGL/UIKit/Metal framebuffers are
+    /// sized `base_resolution * render_scale` (clamped to sane bounds)
+    /// and scaled to the display at present time. `UIScreen.scale`
+    /// keeps reporting the device's real scale.
     pub render_scale: f64,
     pub output_scaling: OutputScaling,
     /// VRAM/driver-cache usage mode ([VramMode]).
@@ -476,8 +474,7 @@ impl Default for Settings {
             device_model_id: DEVICE_MODELS[0].id.to_string(),
             render_width: 0,
             render_height: 0,
-            // 0.0 = Auto (follow the device's native screen scale).
-            render_scale: 0.0,
+            render_scale: 1.0,
             output_scaling: OutputScaling::Fit,
             vram_mode: VramMode::Aggressive,
             perf_overlay: false,
@@ -509,44 +506,21 @@ impl Settings {
         DeviceModel::by_id(&self.device_model_id).unwrap_or(&DEVICE_MODELS[0])
     }
 
-    /// Screen scale in pixels-per-point reported to the guest and used to
-    /// size the drawables: the picked absolute scale, or the device's
-    /// native scale on Auto (`render_scale == 0`).
-    pub fn screen_scale_value(&self) -> f64 {
-        if self.render_scale > 0.0 {
-            self.render_scale.clamp(0.25, 4.0)
+    /// Base render size in pixels before the render scale is applied.
+    pub fn base_resolution(&self) -> (u32, u32) {
+        if self.render_width > 0 && self.render_height > 0 {
+            (self.render_width, self.render_height)
         } else {
-            self.device_model().scale
+            self.device_model().native_pixels
         }
     }
 
-    /// Logical points the guest sees. With a custom resolution the typed
-    /// pixel size is divided by the screen scale, so
-    /// `points * screen_scale == (render_width, render_height)` and the
-    /// guest's `bounds * scale` framebuffers land exactly on the typed
-    /// size. Otherwise the emulated device's own point grid.
-    pub fn screen_points(&self) -> (f64, f64) {
-        if self.render_width >= 160 && self.render_height >= 160 {
-            let scale = self.screen_scale_value();
-            (
-                (self.render_width as f64 / scale).max(160.0),
-                (self.render_height as f64 / scale).max(160.0),
-            )
-        } else {
-            self.device_model().screen_points
-        }
-    }
-
-    /// EAGL/Metal drawable size in pixels (`points * screen scale`), or
-    /// exactly the typed custom resolution when one is set.
+    /// EAGL drawable size after the internal render scale.
     pub fn effective_resolution(&self) -> (u32, u32) {
-        if self.render_width >= 160 && self.render_height >= 160 {
-            return (self.render_width, self.render_height);
-        }
-        let (w, h) = self.device_model().screen_points;
-        let scale = self.screen_scale_value();
-        let scaled = |v: f64| -> u32 {
-            let s = (v * scale).round();
+        let (w, h) = self.base_resolution();
+        let scale = self.render_scale.clamp(0.25, 4.0);
+        let scaled = |v: u32| -> u32 {
+            let s = (v as f64 * scale).round();
             s.clamp(160.0, 4096.0) as u32
         };
         (scaled(w), scaled(h))
@@ -658,37 +632,18 @@ mod tests {
     #[test]
     fn effective_resolution_scales_and_clamps() {
         // Pinned to a fixed model so this is independent of the default.
-        // TouchHLE-style scale hack: render_scale is the ABSOLUTE screen
-        // scale, so 0.5 renders at half of the device's points grid.
         let mut settings = Settings {
             device_model_id: "iphone15promax".to_string(),
             render_scale: 0.5,
             ..Settings::default()
         };
-        let (pw, ph) = settings.device_model().screen_points;
-        assert_eq!(
-            settings.effective_resolution(),
-            ((pw * 0.5).round() as u32, (ph * 0.5).round() as u32)
-        );
-        // Extreme values clamp the scale to [0.25, 4].
+        assert_eq!(settings.effective_resolution(), (590, 1278));
         settings.render_scale = 99.0;
-        assert_eq!(
-            settings.effective_resolution(),
-            ((pw * 4.0).round() as u32, (ph * 4.0).round() as u32)
-        );
-        // Custom resolution: the typed pixels ARE the drawable, and the
-        // guest's points grid divides them by the scale.
+        assert_eq!(settings.effective_resolution(), (4096, 4096));
         settings.render_width = 800;
         settings.render_height = 600;
         settings.render_scale = 1.0;
         assert_eq!(settings.effective_resolution(), (800, 600));
-        assert_eq!(settings.screen_points(), (800.0, 600.0));
-        // Auto (0.0) follows the device's native scale.
-        settings.render_width = 0;
-        settings.render_height = 0;
-        settings.render_scale = 0.0;
-        assert_eq!(settings.effective_resolution(), settings.device_model().native_pixels);
-        assert_eq!(settings.screen_scale_value(), settings.device_model().scale);
     }
 
     #[test]

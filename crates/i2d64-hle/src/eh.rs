@@ -605,6 +605,368 @@ fn eh_frame_visit(addr: u64, size: u64, mut f: impl FnMut(EhEntry)) -> EhWalk {
 }
 
 /// Validation-only walk (kept for tests and diagnostics).
+// ---- compact unwind (`__TEXT,__unwind_info`) --------------------------------
+
+// ld64 covers most arm64 functions with COMPACT unwind entries (kept in
+// `__TEXT,__unwind_info`) and emits real DWARF FDEs in `__eh_frame` only
+// for functions with exception tables. The host unwinder never sees the
+// compact entries (the guest image is not registered with dyld), so a
+// throw from such a function had no unwind info and the r57 guard
+// contained it (the JSON::ParseError class in Angry Birds Star Wars II).
+// This module parses the section and synthesizes a plain DWARF FDE for
+// every compact entry, registering each one through the same per-FDE
+// route as real FDEs. The CFI rules mirror Apple's own compact
+// unwinder (LLVM libunwind `CompactUnwinder_arm64`):
+//
+//   FRAME (0x04xxxxxx):   CFA = fp + 16; x29 at [fp], x30 at [fp+8];
+//                         saved pairs stack downwards from fp - 8.
+//   FRAMELESS (0x02xxxxxx): CFA = sp + stackSize - 8 * saved_regs;
+//                         x30 stays in the LR register; saved pairs
+//                         stack downwards from sp + stackSize.
+//   DWARF (0x03xxxxxx):   a real FDE already exists in `__eh_frame`
+//                         (registered above) - always skipped here.
+
+/// Big-endian u32 at `off`.
+fn be_u32(data: &[u8], off: usize) -> Option<u32> {
+    let b = data.get(off..off.checked_add(4)?)?;
+    Some(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+/// Big-endian u16 at `off`.
+fn be_u16(data: &[u8], off: usize) -> Option<u16> {
+    let b = data.get(off..off.checked_add(2)?)?;
+    Some(u16::from_be_bytes([b[0], b[1]]))
+}
+
+fn uleb(out: &mut Vec<u8>, mut v: u64) {
+    loop {
+        let byte = (v & 0x7f) as u8;
+        v >>= 7;
+        if v == 0 {
+            out.push(byte);
+            return;
+        }
+        out.push(byte | 0x80);
+    }
+}
+
+fn sleb(out: &mut Vec<u8>, mut v: i64) {
+    loop {
+        let byte = (v & 0x7f) as u8;
+        v >>= 7;
+        let sign = byte & 0x40 != 0;
+        if (v == 0 && !sign) || (v == -1 && sign) {
+            out.push(byte);
+            return;
+        }
+        out.push(byte | 0x80);
+    }
+}
+
+/// Synthesize the CFI instructions for one compact encoding, mirroring
+/// the recovery rules of Apple's compact unwinder. `None` = the form is
+/// not confidently decodable (or carries no unwind info) - the entry is
+/// skipped and any throw there keeps hitting the containment guard.
+fn encoding_to_cfi(enc: u32) -> Option<Vec<u8>> {
+    // (mask, dwarf reg) for the five saved X pairs and four saved D
+    // pairs. DWARF AArch64 numbers: x0-x30 = 0-30, sp = 31, d0-d31
+    // = 64-95 (so d8..d15 = 72..79).
+    const X_PAIRS: [(u32, u8, u8); 5] = [
+        (0x0000_0001, 19, 20),
+        (0x0000_0002, 21, 22),
+        (0x0000_0004, 23, 24),
+        (0x0000_0008, 25, 26),
+        (0x0000_0010, 27, 28),
+    ];
+    const D_PAIRS: [(u32, u8, u8); 4] = [
+        (0x0000_0100, 72, 73),
+        (0x0000_0200, 74, 75),
+        (0x0000_0400, 76, 77),
+        (0x0000_0800, 78, 79),
+    ];
+    let mut pairs_in_order: Vec<(u8, u8)> = Vec::new();
+    for (mask, a, b) in X_PAIRS {
+        if enc & mask != 0 {
+            pairs_in_order.push((a, b));
+        }
+    }
+    for (mask, a, b) in D_PAIRS {
+        if enc & mask != 0 {
+            pairs_in_order.push((a, b));
+        }
+    }
+    match enc & 0x0F00_0000 {
+        // FRAMELESS: saved pairs stack downwards starting one slot
+        // above sp + stackSize - 8 * saved (see CompactUnwinder_arm64).
+        0x0200_0000 => {
+            let units = ((enc & 0x00FF_F000) >> 12) as i64;
+            if units == 0 {
+                return None;
+            }
+            let stack_size = units * 16;
+            let saved = (pairs_in_order.len() * 2) as i64;
+            let cfa = stack_size - 8 * saved;
+            if cfa < 0 {
+                return None;
+            }
+            let mut out = Vec::new();
+            out.push(0x0c); // DW_CFA_def_cfa
+            out.push(31); // sp
+            uleb(&mut out, cfa as u64);
+            out.push(0x08); // DW_CFA_same_value
+            out.push(30); // x30 stays in the LR register
+            out.push(0x08); // DW_CFA_same_value
+            out.push(29); // x29 not saved
+            for (k, (a, b)) in pairs_in_order.iter().enumerate() {
+                // x19 at [CFA + 8 * saved], x20 at [CFA + 8 * saved - 8], ...
+                for (j, reg) in [*a, *b].into_iter().enumerate() {
+                    let off = 2 * k as i64 + j as i64 - saved;
+                    out.push(0x11); // DW_CFA_offset_extended_sf
+                    out.push(reg);
+                    sleb(&mut out, off);
+                }
+            }
+            Some(out)
+        }
+        // FRAME: fp/lr pair at [fp], saved pairs stack downwards from
+        // fp - 8. CFA = fp + 16.
+        0x0400_0000 => {
+            let mut out = Vec::new();
+            out.push(0x0c); // DW_CFA_def_cfa
+            out.push(29); // x29
+            uleb(&mut out, 16);
+            out.push(0x9d); // DW_CFA_offset x29, 2 -> [CFA-16]
+            uleb(&mut out, 2);
+            out.push(0x9e); // DW_CFA_offset x30, 1 -> [CFA-8]
+            uleb(&mut out, 1);
+            let mut off = 3u64; // x19 at [fp-8] = [CFA-24]
+            for (a, b) in pairs_in_order {
+                for reg in [a, b] {
+                    out.push(0x80 | reg); // DW_CFA_offset reg, off
+                    uleb(&mut out, off);
+                    off += 1;
+                }
+            }
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
+/// Parse a `__TEXT,__unwind_info` section into `(func_start, func_end,
+/// encoding)` triples. Pure - works on a byte slice so it is unit
+/// testable; the runtime wrapper copies the guest section first.
+fn parse_unwind_entries(data: &[u8], text_base: u64) -> Vec<(u64, u64, u32)> {
+    let mut starts: Vec<(u64, u32)> = Vec::new();
+    if be_u32(data, 0) != Some(1) {
+        // Only version 1 is documented (UNWIND_SECTION_VERSION).
+        return Vec::new();
+    }
+    let (Some(common_off), Some(common_cnt)) = (be_u32(data, 4), be_u32(data, 8)) else {
+        return Vec::new();
+    };
+    let (Some(index_off), Some(index_cnt)) = (be_u32(data, 20), be_u32(data, 24)) else {
+        return Vec::new();
+    };
+    if index_cnt == 0 || index_cnt > 1_000_000 {
+        return Vec::new();
+    }
+    let common: Vec<u32> = (0..common_cnt.min(16_384))
+        .filter_map(|i| be_u32(data, common_off as usize + 4 * i as usize))
+        .collect();
+    for e in 0..index_cnt {
+        let base = index_off as usize + 12 * e as usize;
+        let (Some(func_off), Some(pages_off), Some(_lsda)) =
+            (be_u32(data, base), be_u32(data, base + 4), be_u32(data, base + 8))
+        else {
+            continue;
+        };
+        let page = pages_off as usize;
+        let Some(kind) = be_u32(data, page) else {
+            continue;
+        };
+        let (Some(entry_off), Some(entry_cnt)) = (be_u16(data, page + 4), be_u16(data, page + 6))
+        else {
+            continue;
+        };
+        match kind {
+            // UNWIND_SECOND_LEVEL_REGULAR: (functionOffset, encoding).
+            2 => {
+                for i in 0..entry_cnt as usize {
+                    let eo = page + entry_off as usize + 8 * i;
+                    let (Some(fo), Some(enc)) = (be_u32(data, eo), be_u32(data, eo + 4)) else {
+                        break;
+                    };
+                    starts.push((text_base.wrapping_add(fo as u64), enc));
+                }
+            }
+            // UNWIND_SECOND_LEVEL_COMPRESSED: 32-bit (idx << 24 | delta),
+            // functionOffset = page base + delta.
+            3 => {
+                let (Some(enc_off), Some(enc_cnt)) =
+                    (be_u16(data, page + 8), be_u16(data, page + 10))
+                else {
+                    continue;
+                };
+                for i in 0..entry_cnt as usize {
+                    let eo = page + entry_off as usize + 4 * i;
+                    let Some(ent) = be_u32(data, eo) else {
+                        break;
+                    };
+                    let idx = (ent >> 24) & 0xFF;
+                    let delta = ent & 0x00FF_FFFF;
+                    let enc = if idx < common_cnt {
+                        common.get(idx as usize).copied()
+                    } else {
+                        let local = idx - common_cnt;
+                        if local < enc_cnt as u32 {
+                            be_u32(data, page + enc_off as usize + 4 * local as usize)
+                        } else {
+                            None
+                        }
+                    };
+                    let Some(enc) = enc else {
+                        continue;
+                    };
+                    starts.push((
+                        text_base
+                            .wrapping_add(func_off as u64)
+                            .wrapping_add(delta as u64),
+                        enc,
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    if starts.is_empty() {
+        return Vec::new();
+    }
+    starts.sort_unstable();
+    starts.dedup_by_key(|&mut (start, _)| start);
+    let mut ranges = Vec::with_capacity(starts.len());
+    for i in 0..starts.len() {
+        let (start, enc) = starts[i];
+        let end = starts
+            .get(i + 1)
+            .map(|&(next, _)| next)
+            .unwrap_or_else(|| start.wrapping_add(0x1000));
+        if end > start {
+            ranges.push((start, end, enc));
+        }
+    }
+    ranges
+}
+
+/// Build one synthetic CIE (minimal DWARF32: augmentation "", return
+/// address register x30) plus one FDE per decodable entry. Returns the
+/// blob and the offsets of the FDEs inside it. The CIE pointer fields
+/// are relative (FDE id field address - CIE address), so the blob is
+/// position independent and only the FDE pc ranges carry runtime
+/// addresses.
+fn build_fde_blob(entries: &[(u64, u64, u32)]) -> (Vec<u8>, Vec<usize>) {
+    let mut blob: Vec<u8> = Vec::new();
+    // CIE: len32, id=0, version=1, augmentation "", code_align=1,
+    // data_align=-8, return_address_register=30 (v1: one byte).
+    blob.extend_from_slice(&9u32.to_le_bytes());
+    blob.extend_from_slice(&0u32.to_le_bytes());
+    blob.extend_from_slice(&[1, 0, 1, 0x78, 30]);
+    let mut fdes = Vec::new();
+    for &(start, end, enc) in entries {
+        let Some(cfi) = encoding_to_cfi(enc) else {
+            continue;
+        };
+        // Pad the instructions to 4 bytes inside the entry.
+        let mut instr = cfi;
+        while (20 + instr.len()) % 4 != 0 {
+            instr.push(0x00); // DW_CFA_nop
+        }
+        let fde_off = blob.len();
+        // length covers everything after the length word: id(4) +
+        // initial_location(8) + address_range(8) + instructions.
+        let total = 20 + instr.len();
+        blob.extend_from_slice(&(total as u32).to_le_bytes());
+        // CIE pointer: backward offset from the id WORD (fde+4) to the
+        // CIE - the convention the eh_frame walker and LLVM's decodeFDE
+        // both use (`cie = id_field_addr - cie_id`).
+        let cie_ptr = (fde_off + 4) as u64;
+        blob.extend_from_slice(&(cie_ptr as u32).to_le_bytes());
+        blob.extend_from_slice(&start.to_le_bytes());
+        blob.extend_from_slice(&(end.wrapping_sub(start)).to_le_bytes());
+        blob.extend_from_slice(&instr);
+        fdes.push(fde_off);
+    }
+    (blob, fdes)
+}
+
+/// Register synthetic FDEs for every decodable compact-unwind entry of
+/// one image. Called once per image right after `__eh_frame`
+/// registration; a missing/odd section is normal and silently ignored.
+pub fn register_compact_unwind(addr: u64, size: u64, text_base: u64) {
+    if addr < 0x10000 || size < 28 || size > (64 << 20) || text_base < 0x10000 {
+        return;
+    }
+    let Some(eh) = host_eh() else {
+        return;
+    };
+    let Some(add_fde) = eh.register_frame else {
+        return;
+    };
+    // SAFETY: the caller passes a mapped Mach-O section range (same
+    // contract as `register_eh_frame`); copying it first keeps every
+    // later parse bounds-checked on the copy.
+    let data: Vec<u8> =
+        unsafe { std::slice::from_raw_parts(addr as *const u8, size as usize) }.to_vec();
+    let entries = parse_unwind_entries(&data, text_base);
+    let mut decodable = 0usize;
+    let mut dwarf = 0usize;
+    let mut empty = 0usize;
+    let mut targets: Vec<(u64, u64, u32)> = Vec::with_capacity(entries.len());
+    for (start, end, enc) in entries {
+        if enc & 0x00FF_FFFF == 0 && enc & 0x0F00_0000 == 0 {
+            empty += 1;
+            continue;
+        }
+        if enc & 0x0F00_0000 == 0x0300_0000 {
+            // DWARF mode: the real FDE lives in __eh_frame and was
+            // registered by `register_eh_frame`.
+            dwarf += 1;
+            continue;
+        }
+        if encoding_to_cfi(enc).is_some() {
+            targets.push((start, end, enc));
+            decodable += 1;
+        }
+    }
+    if targets.is_empty() {
+        return;
+    }
+    let (blob, fdes) = build_fde_blob(&targets);
+    if fdes.is_empty() {
+        return;
+    }
+    // Leak the blob: the unwinder keeps these FDE pointers forever.
+    let leaked: &'static [u8] = Box::leak(blob.into_boxed_slice());
+    let base = leaked.as_ptr() as u64;
+    for off in &fdes {
+        // SAFETY: `off` indexes the leaked blob, which holds a complete
+        // synthetic FDE at that offset (built above, 4-byte aligned).
+        unsafe { add_fde(base.wrapping_add(*off as u64) as *const u8) };
+    }
+    let mut ranges = PC_RANGES.lock().unwrap_or_else(|e| e.into_inner());
+    for &(start, end, _) in &targets {
+        ranges.push((start, end));
+    }
+    drop(ranges);
+    FDES_REGISTERED.fetch_add(decodable as u64, Ordering::Relaxed);
+    RANGES_PARSED.fetch_add(decodable as u64, Ordering::Relaxed);
+    let line = format!(
+        "unwind_info {addr:#x} ({size} B): {decodable} compact entries synthesized into FDEs ({dwarf} dwarf-mode skipped, {empty} empty)"
+    );
+    i2d64_log::note_eh_registration(line.clone());
+    i2d64_log::log_info!("{line}");
+}
+
 #[cfg(test)]
 fn eh_frame_walk(addr: u64, size: u64) -> EhWalk {
     eh_frame_visit(addr, size, |_| {})
@@ -642,6 +1004,162 @@ mod tests {
         // terminator at 41
         blob[41..45].copy_from_slice(&0u32.to_le_bytes());
         blob
+    }
+
+
+    // ---- compact unwind synthesis --------------------------------------
+
+    #[test]
+    fn uleb_sleb_round_trip_shapes() {
+        let mut b = Vec::new();
+        uleb(&mut b, 0);
+        uleb(&mut b, 16);
+        uleb(&mut b, 300);
+        assert_eq!(b, vec![0x00, 0x10, 0xAC, 0x02]);
+        let mut b = Vec::new();
+        sleb(&mut b, -8);
+        sleb(&mut b, -72);
+        sleb(&mut b, 3);
+        assert_eq!(b, vec![0x78, 0xB8, 0x7F, 0x03]);
+    }
+
+    #[test]
+    fn compact_encoding_cfi_frameless() {
+        // frameless, stack size 2*16, x19/x20 + x27/x28 saved.
+        let enc = 0x0200_0000 | (2 << 12) | 0x01 | 0x10;
+        let cfi = encoding_to_cfi(enc).expect("decodable");
+        // CFA = sp + 32 - 4*8 = 0; x30/x29 same_value; x19 at CFA+32
+        // (sf offset -4), x20 at CFA+24 (-3), x27 at CFA+16 (-2), x28
+        // at CFA+8 (-1).
+        assert_eq!(
+            cfi,
+            vec![
+                0x0c, 31, 0x00, // def_cfa sp, 0
+                0x08, 30, // same_value x30
+                0x08, 29, // same_value x29
+                0x11, 19, 0x7c, // offset_extended_sf x19, -4
+                0x11, 20, 0x7d, // offset_extended_sf x20, -3
+                0x11, 27, 0x7e, // offset_extended_sf x27, -2
+                0x11, 28, 0x7f, // offset_extended_sf x28, -1
+            ]
+        );
+        // A zero stack size or a negative CFA is not decodable.
+        assert!(encoding_to_cfi(0x0200_0000).is_none());
+        assert!(encoding_to_cfi(0x0200_0000 | (1 << 12) | 0x1f).is_none());
+    }
+
+    #[test]
+    fn compact_encoding_cfi_frame() {
+        // frame-based, x19/x20 pair.
+        let enc = 0x0400_0000 | 0x01;
+        let cfi = encoding_to_cfi(enc).expect("decodable");
+        assert_eq!(
+            cfi,
+            vec![
+                0x0c, 29, 0x10, // def_cfa x29, 16
+                0x9d, 0x02, // offset x29, 2
+                0x9e, 0x01, // offset x30, 1
+                0x93, 0x03, // offset x19, 3
+                0x94, 0x04, // offset x20, 4
+            ]
+        );
+        assert!(encoding_to_cfi(0x0300_0000 | 0x1234).is_none());
+        assert!(encoding_to_cfi(0).is_none());
+    }
+
+    #[test]
+    fn compact_unwind_parse_regular_and_compressed() {
+        // Hand-built version-1 section: 1 common encoding (frameless 16
+        // B), one regular page (2 entries), one compressed page (2
+        // entries, one using common[0], one page-local).
+        let mut s: Vec<u8> = Vec::new();
+        fn push32(s: &mut Vec<u8>, v: u32) {
+            s.extend_from_slice(&v.to_be_bytes());
+        }
+        fn push16(s: &mut Vec<u8>, v: u16) {
+            s.extend_from_slice(&v.to_be_bytes());
+        }
+        push32(&mut s, 1); // version
+        push32(&mut s, 28); // commonEncodingsArraySectionOffset
+        push32(&mut s, 1); // commonEncodingsArrayCount
+        push32(&mut s, 32); // personalityArraySectionOffset
+        push32(&mut s, 0); // personalityArrayCount
+        push32(&mut s, 32); // indexSectionOffset
+        push32(&mut s, 2); // indexCount
+        push32(&mut s, 0x0200_1000); // common[0]: frameless, 1*16
+        // index[0] -> regular page at 56
+        push32(&mut s, 0x1000); // functionOffset (base of page 0)
+        push32(&mut s, 56);
+        push32(&mut s, 0);
+        // index[1] -> compressed page at 80 (right behind the regular
+        // page's two 8-byte entries)
+        push32(&mut s, 0x2000);
+        push32(&mut s, 80);
+        push32(&mut s, 0);
+        // regular page at 56: kind=2, entryPageOffset=8, entryCount=2
+        push32(&mut s, 2);
+        push16(&mut s, 8);
+        push16(&mut s, 2);
+        push32(&mut s, 0x1000); // fn at text+0x1000
+        push32(&mut s, 0x0400_0000 | 1); // frame, x19/x20
+        push32(&mut s, 0x1800);
+        push32(&mut s, 0x0200_2000); // frameless, 2*16
+        // compressed page at 80: kind=3, entryPageOffset=12,
+        // entryCount=2, encodingsPageOffset=20, encodingsCount=1
+        push32(&mut s, 3);
+        push16(&mut s, 12);
+        push16(&mut s, 2);
+        push16(&mut s, 20);
+        push16(&mut s, 1);
+        push32(&mut s, (0 << 24) | 0x000); // text+0x2000, common[0]
+        push32(&mut s, (1 << 24) | 0x400); // text+0x2400, page-enc[0]
+        push32(&mut s, 0x0400_0000); // page-local: frame, no pairs
+        let entries = parse_unwind_entries(&s, 0x1000_0000);
+        assert_eq!(
+            entries,
+            vec![
+                (0x1000_1000, 0x1000_1800, 0x0400_0000 | 1),
+                (0x1000_1800, 0x1000_2000, 0x0200_2000),
+                (0x1000_2000, 0x1000_2400, 0x0200_1000),
+                (0x1000_2400, 0x1000_3400, 0x0400_0000),
+            ]
+        );
+    }
+
+    #[test]
+    fn synthetic_blob_survives_the_eh_frame_walk() {
+        let entries = [
+            (0x1000_1000u64, 0x1000_1800u64, 0x0400_0000u32 | 1),
+            (0x1000_1800, 0x1000_2000, 0x0200_1000),
+        ];
+        let (blob, fdes) = build_fde_blob(&entries);
+        assert_eq!(fdes.len(), 2);
+        // The same bounds-checked walk used on real __eh_frame must
+        // accept the synthetic blob and resolve both FDEs' CIEs inside
+        // it, with the encoded pc ranges intact.
+        let mut seen = Vec::new();
+        let walk = eh_frame_visit(blob.as_ptr() as u64, blob.len() as u64, |e| {
+            if e.cie_id != 0 {
+                let cie = e.id_field_addr.wrapping_sub(e.cie_id);
+                assert_eq!(cie, blob.as_ptr() as u64);
+                let lo = u64::from_le_bytes(
+                    blob[(e.id_field_addr + 4 - blob.as_ptr() as u64) as usize..][..8]
+                        .try_into()
+                        .unwrap(),
+                );
+                let len = u64::from_le_bytes(
+                    blob[(e.id_field_addr + 12 - blob.as_ptr() as u64) as usize..][..8]
+                        .try_into()
+                        .unwrap(),
+                );
+                seen.push((lo, lo + len));
+            }
+        });
+        assert_eq!(walk, EhWalk::Complete);
+        assert_eq!(
+            seen,
+            vec![(0x1000_1000, 0x1000_1800), (0x1000_1800, 0x1000_2000)]
+        );
     }
 
     #[test]

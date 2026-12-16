@@ -80,12 +80,11 @@ public final class SettingsScreen {
         if (drvStatusView != null) refreshDriverStatus(a, drvStatusView);
     }
 
-    // TouchHLE-style scale hack: the picked value is the screen scale the
-    // game sees (absolute), and "Auto" follows the device's native scale.
-    // The pref key changed (render_scale_v2) so old multiplier-era values
-    // cannot be misread as absolute scales.
-    private static final String[] SCALE_LABELS = {"Auto", "0.5x", "1x", "2x", "3x"};
-    private static final double[] SCALES = {0.0, 0.5, 1.0, 2.0, 3.0};
+    // Resolution scale = framebuffer MULTIPLIER (proven semantics):
+    // the EAGL/Metal drawable is sized base*scale and scaled to the
+    // display at present time. UIScreen.scale keeps the device value.
+    private static final String[] SCALE_LABELS = {"0.5x", "1x", "2x", "3x"};
+    private static final float[] SCALES = {0.5f, 1.0f, 2.0f, 3.0f};
     private static final String[] VRAM_LABELS = {
             "Aggressive (default)", "Conservative (safer, slower)"};
     private static final String[] VRAM_KEYS = {"aggressive", "conservative"};
@@ -115,8 +114,8 @@ public final class SettingsScreen {
     private SettingsScreen() {}
 
     private static int scaleChoice(SharedPreferences prefs) {
-        int i = prefs.getInt("render_scale_v2", 0);
-        return i >= 0 && i < SCALES.length ? i : 0;
+        int i = prefs.getInt("render_scale", 1);
+        return i >= 0 && i < SCALES.length ? i : 1;
     }
 
     private static int vramChoice(SharedPreferences prefs) {
@@ -218,9 +217,7 @@ public final class SettingsScreen {
 
     public static String globalScaleLabel(Context c) {
         SharedPreferences prefs = c.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
-        int choice = scaleChoice(prefs);
-        if (choice == 0) return "Auto";
-        double v = SCALES[choice];
+        double v = SCALES[scaleChoice(prefs)];
         if (v == Math.floor(v)) return (int) v + "x";
         return v + "x";
     }
@@ -273,7 +270,7 @@ public final class SettingsScreen {
         scaleGroup.setOnCheckedChangeListener(new RadioGroup.OnCheckedChangeListener() {
             @Override
             public void onCheckedChanged(RadioGroup group, int checkedId) {
-                prefs.edit().putInt("render_scale_v2", checkedId - 1).apply();
+                prefs.edit().putInt("render_scale", checkedId).apply();
                 applyNow(a);
             }
         });
