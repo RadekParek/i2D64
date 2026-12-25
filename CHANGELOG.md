@@ -1,3 +1,28 @@
+## Round 62 — compact-unwind frame fix and unwind diagnostics
+
+Crash logs from Angry Birds Star Wars II showed the guest C++ exception
+(`util::JSON::ParseError`) contained with "no registered unwind entry
+covers" - the compact-unwind synthesis from earlier rounds contributed
+zero entries (the global FDE count stayed at the `__eh_frame` three).
+
+- **Frameless compact-unwind CFI was wrong.** The CFA was emitted as
+  `sp + stackSize - 8*saved` instead of `sp + stackSize` (upstream
+  CompactUnwinder_arm64: the first saved pair sits exactly at
+  `sp + stackSize`). Every frameless function with saved registers
+  restored the wrong caller SP, so a throw could not be unwound through
+  it. Offsets are now `2k + j` from the CFA; the unit test pins the
+  upstream byte sequence.
+- **No more silent early returns** in `register_compact_unwind`: the
+  bounds check, a missing host EH runtime, a missing `__register_frame`,
+  and "decodable but no FDE" each write a log line. An image without a
+  `__TEXT,__unwind_info` section logs that too.
+
+Known open issue (not changed here): `pthread_create` returns success
+without running the start routine (worker threads are not executed by
+design since the R59 regressions). Unity's crash in Angry Birds
+Reloaded follows a `pthread_create` call directly; the worker-thread
+model is the next thing to address, separately and with a device check.
+
 ## Round 61 — fastest run and load
 
 ## Performance — bare (lock-free) dispatch for the whole hot HLE set

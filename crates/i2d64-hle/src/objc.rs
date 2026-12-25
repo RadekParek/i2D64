@@ -924,11 +924,13 @@ pub fn on_image_loaded(env: &mut Environment, image_index: usize) {
     // normal for data-only images.
     if let Some(img) = env.images.get(image_index) {
         let slide = img.slide as u64;
+        let mut saw_unwind_info = false;
         for sect in img.macho.all_sections() {
             if sect.name == "__eh_frame" && sect.segment == "__TEXT" && sect.size > 0 {
                 crate::eh::register_eh_frame(sect.addr.wrapping_add(slide), sect.size);
             }
             if sect.name == "__unwind_info" && sect.segment == "__TEXT" && sect.size > 0 {
+                saw_unwind_info = true;
                 // Compact-unwind entries: synthesize FDEs so throws from
                 // functions the linker covered only here can unwind (see
                 // `eh.rs`).
@@ -938,6 +940,11 @@ pub fn on_image_loaded(env: &mut Environment, image_index: usize) {
                     img.macho.preferred_base().wrapping_add(slide),
                 );
             }
+        }
+        if !saw_unwind_info {
+            i2d64_log::log_info!(
+                "unwind_info: no __TEXT,__unwind_info section in this image (compact unwind unavailable)"
+            );
         }
     }
     let (slide, macho_clone) = {

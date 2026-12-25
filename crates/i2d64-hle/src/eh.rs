@@ -696,31 +696,35 @@ fn encoding_to_cfi(enc: u32) -> Option<Vec<u8>> {
         }
     }
     match enc & 0x0F00_0000 {
-        // FRAMELESS: saved pairs stack downwards starting one slot
-        // above sp + stackSize - 8 * saved (see CompactUnwinder_arm64).
+        // FRAMELESS: CFA = sp + stackSize; saved pairs sit at the top of
+        // the frame, first pair at CFA (see CompactUnwinder_arm64).
         0x0200_0000 => {
+            // Upstream CompactUnwinder_arm64: the caller's SP is
+            // sp + stackSize (the CFA), and the first saved pair sits
+            // exactly there: reg 0 at CFA, reg 1 at CFA - 8, then the
+            // next pair one slot lower again.
             let units = ((enc & 0x00FF_F000) >> 12) as i64;
             if units == 0 {
                 return None;
             }
             let stack_size = units * 16;
             let saved = (pairs_in_order.len() * 2) as i64;
-            let cfa = stack_size - 8 * saved;
-            if cfa < 0 {
+            if 8 * saved > stack_size {
+                // The saved registers would lie below sp: not a valid frame.
                 return None;
             }
             let mut out = Vec::new();
             out.push(0x0c); // DW_CFA_def_cfa
             out.push(31); // sp
-            uleb(&mut out, cfa as u64);
+            uleb(&mut out, stack_size as u64);
             out.push(0x08); // DW_CFA_same_value
             out.push(30); // x30 stays in the LR register
             out.push(0x08); // DW_CFA_same_value
             out.push(29); // x29 not saved
             for (k, (a, b)) in pairs_in_order.iter().enumerate() {
-                // x19 at [CFA + 8 * saved], x20 at [CFA + 8 * saved - 8], ...
                 for (j, reg) in [*a, *b].into_iter().enumerate() {
-                    let off = 2 * k as i64 + j as i64 - saved;
+                    // Factored offset n: saved at CFA + n * (-8).
+                    let off = 2 * k as i64 + j as i64;
                     out.push(0x11); // DW_CFA_offset_extended_sf
                     out.push(reg);
                     sleb(&mut out, off);
@@ -905,13 +909,26 @@ fn build_fde_blob(entries: &[(u64, u64, u32)]) -> (Vec<u8>, Vec<usize>) {
 /// one image. Called once per image right after `__eh_frame`
 /// registration; a missing/odd section is normal and silently ignored.
 pub fn register_compact_unwind(addr: u64, size: u64, text_base: u64) {
+    let note = |msg: String| {
+        i2d64_log::note_eh_registration(msg.clone());
+        i2d64_log::log_info!("{msg}");
+    };
     if addr < 0x10000 || size < 28 || size > (64 << 20) || text_base < 0x10000 {
+        note(format!(
+            "unwind_info {addr:#x} ({size} B, text base {text_base:#x}): rejected by bounds check"
+        ));
         return;
     }
     let Some(eh) = host_eh() else {
+        note(format!(
+            "unwind_info {addr:#x} ({size} B): host EH runtime unavailable - NOT registered"
+        ));
         return;
     };
     let Some(add_fde) = eh.register_frame else {
+        note(format!(
+            "unwind_info {addr:#x} ({size} B): host __register_frame missing - NOT registered"
+        ));
         return;
     };
     // SAFETY: the caller passes a mapped Mach-O section range (same
@@ -954,6 +971,9 @@ pub fn register_compact_unwind(addr: u64, size: u64, text_base: u64) {
     }
     let (blob, fdes) = build_fde_blob(&targets);
     if fdes.is_empty() {
+        note(format!(
+            "unwind_info {addr:#x} ({size} B): {decodable} entries decodable but no FDE was built"
+        ));
         return;
     }
     // Leak the blob: the unwinder keeps these FDE pointers forever.
@@ -1039,22 +1059,23 @@ mod tests {
         // frameless, stack size 2*16, x19/x20 + x27/x28 saved.
         let enc = 0x0200_0000 | (2 << 12) | 0x01 | 0x10;
         let cfi = encoding_to_cfi(enc).expect("decodable");
-        // CFA = sp + 32 - 4*8 = 0; x30/x29 same_value; x19 at CFA+32
-        // (sf offset -4), x20 at CFA+24 (-3), x27 at CFA+16 (-2), x28
-        // at CFA+8 (-1).
+        // CFA = sp + 32 (the caller's sp); x30/x29 same_value; x19 at
+        // CFA+0, x20 at CFA-8, x27 at CFA-16, x28 at CFA-24 (factored
+        // offsets 0..3 with data_align -8).
         assert_eq!(
             cfi,
             vec![
-                0x0c, 31, 0x00, // def_cfa sp, 0
+                0x0c, 31, 0x20, // def_cfa sp, 32
                 0x08, 30, // same_value x30
                 0x08, 29, // same_value x29
-                0x11, 19, 0x7c, // offset_extended_sf x19, -4
-                0x11, 20, 0x7d, // offset_extended_sf x20, -3
-                0x11, 27, 0x7e, // offset_extended_sf x27, -2
-                0x11, 28, 0x7f, // offset_extended_sf x28, -1
+                0x11, 19, 0x00, // offset_extended_sf x19, 0
+                0x11, 20, 0x01, // offset_extended_sf x20, 1
+                0x11, 27, 0x02, // offset_extended_sf x27, 2
+                0x11, 28, 0x03, // offset_extended_sf x28, 3
             ]
         );
-        // A zero stack size or a negative CFA is not decodable.
+        // A zero stack size, or saved registers that do not fit in it,
+        // is not decodable.
         assert!(encoding_to_cfi(0x0200_0000).is_none());
         assert!(encoding_to_cfi(0x0200_0000 | (1 << 12) | 0x1f).is_none());
     }
