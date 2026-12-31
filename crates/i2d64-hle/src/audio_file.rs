@@ -679,7 +679,10 @@ fn read_url_path(env: &mut Environment, url: GuestUSize) -> String {
     if url < 0x1000 {
         return String::new();
     }
-    let s = crate::state(env).objc.read_nsstring(url).unwrap_or_default();
+    let path = crate::state(env).objc.objects.get(&url)
+        .and_then(|object| object.props.get("path").copied())
+        .unwrap_or(url);
+    let s = crate::state(env).objc.read_nsstring(path).unwrap_or_default();
     if s.is_empty() {
         return String::new();
     }
@@ -706,20 +709,25 @@ fn asbd_write(b: &mut [u8], rate: f64, channels: u32) {
     if b.len() < 40 {
         return;
     }
-    b[0..8].copy_from_slice(&rate.to_be_bytes());
-    b[8..12].copy_from_slice(b"lpcm");
-    b[12..16].copy_from_slice(&12u32.to_be_bytes());
-    b[16..20].copy_from_slice(&(2 * channels).to_be_bytes());
-    b[20..24].copy_from_slice(&1u32.to_be_bytes());
-    b[24..28].copy_from_slice(&(2 * channels).to_be_bytes());
-    b[28..32].copy_from_slice(&channels.to_be_bytes());
-    b[32..36].copy_from_slice(&16u32.to_be_bytes());
-    b[36..40].copy_from_slice(&0u32.to_be_bytes());
+    b[0..8].copy_from_slice(&rate.to_le_bytes());
+    b[8..12].copy_from_slice(&u32::from_be_bytes(*b"lpcm").to_le_bytes());
+    b[12..16].copy_from_slice(&12u32.to_le_bytes());
+    b[16..20].copy_from_slice(&(2 * channels).to_le_bytes());
+    b[20..24].copy_from_slice(&1u32.to_le_bytes());
+    b[24..28].copy_from_slice(&(2 * channels).to_le_bytes());
+    b[28..32].copy_from_slice(&channels.to_le_bytes());
+    b[32..36].copy_from_slice(&16u32.to_le_bytes());
+    b[36..40].copy_from_slice(&0u32.to_le_bytes());
 }
 
 /// `AudioFileOpenURL(inURL, inPermissions, inFileTypeHint, outAudioFile)`
 pub fn s_AudioFileOpenURL(env: &mut Environment, regs: &mut Regs) {
     let out = regs.arg_int(3);
+    if out < 0x1000 {
+        regs.set_ret_i32(-50);
+        return;
+    }
+    unsafe { crate::guest_write_u64(out, 0) };
     let path = read_url_path(env, regs.arg_int(0));
     let pcm = if path.is_empty() {
         None
@@ -749,6 +757,13 @@ pub fn s_AudioFileOpenURL(env: &mut Environment, regs: &mut Regs) {
             regs.set_ret_i32(-50); // paramErr-ish
         }
     }
+}
+
+/// `ExtAudioFileOpenURL(inURL, outExtAudioFile)` uses a two-argument ABI.
+pub fn s_ExtAudioFileOpenURL(env: &mut Environment, regs: &mut Regs) {
+    // Reuse decoding and handle ownership after adapting the output argument.
+    regs.x[3] = regs.arg_int(1);
+    s_AudioFileOpenURL(env, regs);
 }
 
 /// `AudioFileClose(inAudioFile)`
@@ -1256,7 +1271,7 @@ pub fn register(tables: &mut Vec<(&'static str, i2d64_core::abi::HostFn)>) {
         ),
         (
             "ExtAudioFileOpenURL",
-            s_AudioFileOpenURL as i2d64_core::abi::HostFn,
+            s_ExtAudioFileOpenURL as i2d64_core::abi::HostFn,
         ),
         (
             "ExtAudioFileWrapAudioFileID",
@@ -1313,6 +1328,39 @@ pub fn register(tables: &mut Vec<(&'static str, i2d64_core::abi::HostFn)>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn asbd_matches_arm64_memory_layout() {
+        let mut bytes = [0u8; 40];
+        asbd_write(&mut bytes, 44100.0, 2);
+        assert_eq!(f64::from_le_bytes(bytes[0..8].try_into().unwrap()), 44100.0);
+        assert_eq!(u32::from_le_bytes(bytes[8..12].try_into().unwrap()), u32::from_be_bytes(*b"lpcm"));
+        assert_eq!(u32::from_le_bytes(bytes[12..16].try_into().unwrap()), 12);
+        assert_eq!(u32::from_le_bytes(bytes[28..32].try_into().unwrap()), 2);
+    }
+
+    #[test]
+    fn ext_open_writes_its_second_argument() {
+        let mut env = Environment::new(Default::default());
+        let path = std::env::temp_dir().join(format!("i2d64-audio-{}.wav", std::process::id()));
+        std::fs::write(&path, tiny_wav()).unwrap();
+        let string = crate::state(&mut env).objc.alloc_nsstring(path.to_str().unwrap());
+        let url = crate::state(&mut env).objc.alloc_object("NSURL");
+        crate::state(&mut env).objc.objects.get_mut(&url).unwrap().props.insert("path".into(), string);
+        let mut output = 0u64;
+        let mut unrelated = 0x1234u64;
+        let mut regs = Regs::new();
+        regs.x[0] = url;
+        regs.x[1] = &mut output as *mut u64 as u64;
+        regs.x[3] = &mut unrelated as *mut u64 as u64;
+        s_ExtAudioFileOpenURL(&mut env, &mut regs);
+        assert_eq!(regs.x[0], 0);
+        assert_ne!(output, 0);
+        assert_eq!(unrelated, 0x1234);
+        regs.x[0] = output;
+        s_AudioFileClose(&mut env, &mut regs);
+        std::fs::remove_file(path).unwrap();
+    }
 
     /// Minimal 16-bit mono WAV with 4 samples.
     fn tiny_wav() -> Vec<u8> {
